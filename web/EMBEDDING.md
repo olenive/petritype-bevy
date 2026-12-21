@@ -11,9 +11,9 @@ and a hosting page, version 1.
 
 - `browser.js`, an ES module: the glue that loads the WebAssembly and
   exports the functions below. About 0.12 MB, 0.02 MB compressed.
-- `browser_bg.wasm`, the viewer. About 20.5 MB, 5.7 MB with gzip and
-  3.8 MB with brotli. Serve it as `application/wasm`, or the browser
-  compiles it more slowly and logs a warning.
+- `browser_bg.wasm`, the viewer. About 22 MB, about 6 MB compressed.
+  Serve it as `application/wasm`, or the browser compiles it more slowly
+  and logs a warning.
 - `manifest.json`, which says what was built:
 
   ```json
@@ -343,21 +343,21 @@ each is drawn; Activate sends `start`, and leaving it `stop`. A `fire` or
 stream. A launch control's press sends `press`, which launches its
 transition's oldest reservation with its widget's value. The inspector's Launch sends
 `launch`, which the server has no route for as built: it is answered
-`unsupported` and the status line says so. A body's note, the text a
-landing carries (`landed`'s `note`), is shown as text on the canvas: on the
-status line beside the count of landings, with the transition's last
-landing in the inspector, and in the history's caption.
+`unsupported` and the status line says so. A transition function's note,
+the text a landing carries (`landed`'s `note`), is shown as text on the
+canvas: on the status line beside the count of landings, with the
+transition's last landing in the inspector, and in the history's caption.
 
 ## Read-only
 
 In a read-only view nothing that changes the net is sent: no `fire`,
 `step`, `launch`, start, stop, reset, inject, switch on, switch off or
 press, from any key, button, row of the legend, or anything else. The
-buttons that would change it are not drawn, and the legend's rows are
-dimmed. What showing the net needs still goes: the state, the tokens, the
-token filter's queries. `set_read_only` switches it at any time; a Fire,
-Step or run under way when the view becomes read-only stops where it is,
-and the net itself goes on as the server runs it.
+bar's buttons that would change it are not drawn; the legend's rows and the
+inspector's Launch are dimmed. What showing the net needs still goes: the
+state, the tokens, the token filter's queries. `set_read_only` switches it
+at any time; a Fire, Step or run under way when the view becomes read-only
+stops where it is, and the net itself goes on as the server runs it.
 
 The bundle offers nothing that means nothing in a page: there is no button
 that opens an inner net in a window of the operating system's, and no

@@ -103,7 +103,7 @@ use crate::histories::{Histories, NetHistory, Opening};
 use crate::history_view::HiddenForHistory;
 use crate::history_view::{HistoryDisc, HistoryToken};
 use crate::inner_nets::{Holder, InnerNets, InnerNetsMut, Inners, InnersMut, Peeked};
-use crate::inner_views::{Hovered, InnerWindows, SidePanel};
+use crate::inner_views::{Hovered, InnerWindows, OpensWindows, SidePanel};
 use crate::key_sheet::{self, KeySheet, SHEET_KEY, SheetHeading, SheetRow};
 use crate::legend::{Legend, LegendDraft};
 use crate::mirror::{LayoutRes, MirrorSystems};
@@ -910,7 +910,8 @@ fn sync_clock_controls(
 }
 
 /// Spawns or removes the buttons about inner nets to match what is shown:
-/// for a remote net Panel, Descend and Window always, and Up while the
+/// for a remote net Panel and Descend always, Window where the viewer opens
+/// windows of the operating system's ([`OpensWindows`]), and Up while the
 /// canvas shows an inner net. They go just before the filter banner, if
 /// there is one, and the status line.
 #[allow(clippy::type_complexity)]
@@ -918,6 +919,7 @@ fn sync_nest_controls(
     mut commands: Commands,
     theme: Res<Theme>,
     inner: InnerNets,
+    opens_windows: Res<OpensWindows>,
     bar: Query<(Entity, &Children), With<ControlBar>>,
     status: Query<(), Or<(With<StatusText>, With<FilterBanner>)>>,
     shown: Query<(Entity, &ControlButton), With<NestControl>>,
@@ -934,7 +936,7 @@ fn sync_nest_controls(
     let up = inner.shown().is_some();
     // A page opens no window of the operating system's, so there Window
     // is not offered.
-    let windows = cfg!(not(target_arch = "wasm32"));
+    let windows = opens_windows.0;
     let wanted: Vec<(ControlButton, &str)> = [
         (true, ControlButton::Panel, "Panel"),
         (true, ControlButton::Descend, "Descend"),
@@ -3798,8 +3800,12 @@ mod tests {
 
     /// The bar, the keyboard and the mirror, headless, on `remote`.
     fn bar_app_on(remote: RemoteNet, view_mode: ViewMode) -> App {
+        bar_app_with(App::new(), remote, view_mode)
+    }
+
+    /// The same on `app`, which keeps the resources it was given.
+    fn bar_app_with(mut app: App, remote: RemoteNet, view_mode: ViewMode) -> App {
         use crate::mirror::MirrorPlugin;
-        let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .add_plugins(MirrorPlugin)
             .insert_resource(remote)
@@ -3846,6 +3852,24 @@ mod tests {
         ControlButton::Descend,
         ControlButton::Window,
     ];
+
+    /// Where the viewer opens no window of the operating system's, as in a
+    /// page, the bar offers Panel and Descend and no Window.
+    #[test]
+    fn the_bar_offers_no_window_where_the_viewer_opens_none() {
+        use crate::inner_views::OpensWindows;
+        let (remote, _handle) = crate::remote::testing::live_city(3);
+        let mut app = App::new();
+        app.insert_resource(OpensWindows(false));
+        let mut app = bar_app_with(app, remote, ViewMode::ReadOnly);
+        let shown = buttons(&mut app);
+        assert_eq!(
+            shown,
+            READ_ONLY_REMOTE[..READ_ONLY_REMOTE.len() - 1],
+            "Panel and Descend, and no Window"
+        );
+        assert!(!shown.contains(&ControlButton::Window));
+    }
 
     #[test]
     fn enter_descends_and_backspace_ascends_with_their_buttons_even_read_only() {

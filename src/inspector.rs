@@ -47,7 +47,7 @@ use crate::filter::{TokenFilter, filter_label, guard_label, key_text, query_text
 use crate::groups::{group_count, group_members};
 use crate::histories::{Histories, NetHistory};
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked, Shield};
-use crate::inner_views::{InnerWindows, SidePanel};
+use crate::inner_views::{InnerWindows, OpensWindows, SidePanel};
 use crate::mirror::{LayoutRes, MirrorSystems, placed, taken};
 use crate::pane::{OuterNotes, Pane, fired_text};
 use crate::reader::{
@@ -112,8 +112,9 @@ struct PanelText;
 /// (DESIGN §3.5), or a transition's oldest reservation.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 enum RowButtons {
-    /// Descend, Window and Panel, for the net numbered so.
-    Net(usize),
+    /// Descend, Window where the viewer opens windows of the operating
+    /// system's (`window`), and Panel, for the net numbered `net`.
+    Net { net: usize, window: bool },
     /// Launch, for the transition of the net of the inner view, or of the
     /// loaded net or the net in process for `None`.
     Launch(Option<InnerViewId>, TransitionId),
@@ -198,10 +199,14 @@ impl RowKind {
         }
     }
 
-    /// The buttons the row carries.
-    fn buttons(self) -> Option<RowButtons> {
+    /// The buttons the row carries: a net's with Window where the viewer
+    /// opens windows of the operating system's (`windows`).
+    fn buttons(self, windows: bool) -> Option<RowButtons> {
         match self {
-            RowKind::Net(net, true) => Some(RowButtons::Net(net)),
+            RowKind::Net(net, true) => Some(RowButtons::Net {
+                net,
+                window: windows,
+            }),
             RowKind::Launch(within, transition) => Some(RowButtons::Launch(within, transition)),
             _ => None,
         }
@@ -337,7 +342,12 @@ fn refresh_panel(
     ),
     index: Res<ViewIndex>,
     token_filter: Res<TokenFilter>,
-    (side_panel, inner_nets, panes): (Res<SidePanel>, InnerNets, Query<&Pane>),
+    (side_panel, inner_nets, panes, opens_windows): (
+        Res<SidePanel>,
+        InnerNets,
+        Query<&Pane>,
+        Res<OpensWindows>,
+    ),
     views: Query<&TransitionView>,
     roots: Query<Entity, With<InspectorRoot>>,
     mut rows: Query<(Entity, &PanelRow, &mut Node, &Children), Without<InspectorRoot>>,
@@ -484,6 +494,7 @@ fn refresh_panel(
             &mut rows,
             &mut texts,
             &buttons,
+            opens_windows.0,
         );
         return;
     }
@@ -499,6 +510,7 @@ fn refresh_panel(
             &mut rows,
             &mut texts,
             &buttons,
+            opens_windows.0,
         );
         return;
     }
@@ -540,6 +552,7 @@ fn refresh_panel(
         &mut rows,
         &mut texts,
         &buttons,
+        opens_windows.0,
     );
 }
 
@@ -838,7 +851,9 @@ pub(crate) fn token_fate(
 }
 
 /// Writes `content` into the panel's rows: each row's text, size, colour,
-/// margin and buttons, the rows it needs made and the rest hidden.
+/// margin and buttons, the rows it needs made and the rest hidden. A net's
+/// row has Window where the viewer opens windows of the operating system's
+/// (`windows`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn write_rows(
     commands: &mut Commands,
@@ -848,6 +863,7 @@ fn write_rows(
     rows: &mut Query<(Entity, &PanelRow, &mut Node, &Children), Without<InspectorRoot>>,
     texts: &mut Query<(&mut Text, &mut TextFont, &mut TextColor, &mut Paint), With<PanelText>>,
     buttons: &Query<&RowButtons>,
+    windows: bool,
 ) {
     let palette = theme.palette();
     let mut used = vec![false; content.len()];
@@ -884,7 +900,7 @@ fn write_rows(
         let held = children
             .iter()
             .find_map(|child| buttons.get(child).ok().map(|had| (child, *had)));
-        match (held, wanted.kind.buttons()) {
+        match (held, wanted.kind.buttons(windows)) {
             (Some((_, had)), Some(wanted)) if had == wanted => {}
             (held, wanted) => {
                 if let Some((child, _)) = held {
@@ -928,14 +944,15 @@ fn write_rows(
             },
             ChildOf(row),
         ));
-        if let Some(buttons) = wanted.kind.buttons() {
+        if let Some(buttons) = wanted.kind.buttons(windows) {
             spawn_row_buttons(commands, row, buttons, &palette);
         }
     }
 }
 
 /// The buttons of a row, under its text: a net's Descend, Window and
-/// Panel, or a transition's Launch.
+/// Panel, with no Window where the viewer opens no window of the operating
+/// system's, or a transition's Launch.
 fn spawn_row_buttons(
     commands: &mut Commands,
     row: Entity,
@@ -954,43 +971,50 @@ fn spawn_row_buttons(
             ChildOf(row),
         ))
         .id();
-    let labels: &[&str] = match buttons {
-        RowButtons::Net(_) => &["Descend", "Window", "Panel"],
-        RowButtons::Launch(..) => &["Launch"],
-    };
-    for (k, label) in labels.iter().enumerate() {
-        let mut button = commands.spawn((
-            Button,
-            Node {
-                padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
-                ..default()
-            },
-            BackgroundColor(palette.button_idle),
-            ChildOf(strip),
-        ));
-        match buttons {
-            RowButtons::Net(net) => {
-                button.insert(
-                    [
-                        NetButton::Descend(net),
-                        NetButton::Window(net),
-                        NetButton::Panel(net),
-                    ][k],
-                );
-            }
-            RowButtons::Launch(within, transition) => {
-                button.insert(LaunchButton(within, transition));
+    match buttons {
+        RowButtons::Net { net, window } => {
+            let offered = [
+                (true, "Descend", NetButton::Descend(net)),
+                (window, "Window", NetButton::Window(net)),
+                (true, "Panel", NetButton::Panel(net)),
+            ];
+            for (_, label, button) in offered.into_iter().filter(|(on, _, _)| *on) {
+                spawn_row_button(commands, strip, label, palette).insert(button);
             }
         }
-        button.with_children(|b| {
-            b.spawn((
-                Text::new(*label),
-                TextFont::from_font_size(12.0),
-                TextColor(palette.button_text),
-                Paint::ButtonText,
-            ));
-        });
+        RowButtons::Launch(within, transition) => {
+            spawn_row_button(commands, strip, "Launch", palette)
+                .insert(LaunchButton(within, transition));
+        }
     }
+}
+
+/// One button of a row's strip, with its label; the caller says what it
+/// does.
+fn spawn_row_button<'a>(
+    commands: &'a mut Commands,
+    strip: Entity,
+    label: &str,
+    palette: &crate::theme::Palette,
+) -> EntityCommands<'a> {
+    let mut button = commands.spawn((
+        Button,
+        Node {
+            padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+            ..default()
+        },
+        BackgroundColor(palette.button_idle),
+        ChildOf(strip),
+    ));
+    button.with_children(|b| {
+        b.spawn((
+            Text::new(label),
+            TextFont::from_font_size(12.0),
+            TextColor(palette.button_text),
+            Paint::ButtonText,
+        ));
+    });
+    button
 }
 
 /// Acts on a net's buttons, for the token selected on the canvas: Descend
@@ -3017,6 +3041,84 @@ mod tests {
                 .descend_blocker(PlaceId::new(0), TokenId::new(1))
                 .as_deref(),
             Some("this token holds no nets")
+        );
+    }
+
+    /// A net's row offers Descend, Window and Panel where the viewer opens
+    /// windows of the operating system's, and Descend and Panel where it
+    /// opens none, as in a page, each button under its own label.
+    #[test]
+    fn a_nets_row_offers_no_window_where_the_viewer_opens_none() {
+        use std::time::Duration;
+
+        use petritype::{Net, NetBuilder};
+
+        use crate::inner_views::OpensWindows;
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::Pace;
+        use crate::thumbnail::{ThumbnailPlugin, ThumbnailSystems};
+
+        let offered = |opens_windows: bool| -> Vec<Vec<(String, NetButton)>> {
+            let mut inner = NetBuilder::new();
+            let cargo = inner.place::<u32>("Cargo");
+            inner.seed(cargo, [1, 2]);
+            let inner = inner.build().expect("the inner net builds");
+            let mut b = NetBuilder::new();
+            let yard = b.place_nested::<Net>("Yard");
+            b.seed(yard, [inner]);
+            let net = b.build().expect("the net builds");
+            let token = net.tokens(yard.id()).next().expect("a token").0;
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(OpensWindows(opens_windows))
+                .add_plugins((MirrorPlugin, ThumbnailPlugin))
+                .insert_resource(NetRes(net))
+                .insert_resource(Executor::Blocking)
+                .insert_resource(Pace {
+                    step_tween: Duration::ZERO,
+                    activate_tween: Duration::ZERO,
+                })
+                .init_resource::<Theme>()
+                .add_systems(Update, refresh_panel.after(ThumbnailSystems));
+            app.world_mut().spawn((InspectorRoot, Node::default()));
+            app.insert_resource(Inspector { open: true });
+            *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+                place: yard.id(),
+                token,
+            };
+            app.update();
+            app.update();
+            let mut strips = app.world_mut().query::<(&RowButtons, &Children)>();
+            strips
+                .iter(app.world())
+                .map(|(_, buttons)| {
+                    buttons
+                        .iter()
+                        .filter_map(|button| {
+                            let kind = *app.world().get::<NetButton>(button)?;
+                            let label = app.world().get::<Children>(button)?[0];
+                            Some((app.world().get::<Text>(label)?.0.clone(), kind))
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(
+            offered(true),
+            [vec![
+                ("Descend".to_string(), NetButton::Descend(0)),
+                ("Window".to_string(), NetButton::Window(0)),
+                ("Panel".to_string(), NetButton::Panel(0)),
+            ]],
+            "on a desktop"
+        );
+        assert_eq!(
+            offered(false),
+            [vec![
+                ("Descend".to_string(), NetButton::Descend(0)),
+                ("Panel".to_string(), NetButton::Panel(0)),
+            ]],
+            "in a page"
         );
     }
 

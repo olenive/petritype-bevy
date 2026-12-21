@@ -421,6 +421,24 @@ pub struct OpenSubnetWindow {
     pub place: PlaceId,
 }
 
+/// Whether the viewer opens windows of the operating system's: on a
+/// desktop it does, and in a page it does not, since a page draws on the
+/// one canvas it was given. Where it does not, nothing offers a window on
+/// an inner net: the bar has no Window button, and a net's row in the
+/// inspector has none.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpensWindows(pub(crate) bool);
+
+#[allow(
+    clippy::derivable_impls,
+    reason = "the same as the derived one only on a target that opens no windows"
+)]
+impl Default for OpensWindows {
+    fn default() -> Self {
+        Self(cfg!(not(target_arch = "wasm32")))
+    }
+}
+
 /// The inner windows open: one per inner net, each holding an inner view
 /// and a [`Pane`] of its own (DESIGN §3.5). A net in process's inner nets
 /// have windows as a remote net's do.
@@ -529,6 +547,7 @@ impl InnerWindows {
 pub(crate) fn build(app: &mut App) {
     app.init_resource::<SidePanel>()
         .init_resource::<InnerWindows>()
+        .init_resource::<OpensWindows>()
         .init_resource::<Hovered>()
         .init_resource::<PaneSlots>()
         .init_resource::<OuterNotes>()

@@ -359,9 +359,8 @@ example `browser`, built by `just build-browser` into
 `manifest.json`); it needs the `wasm-bindgen` command at exactly the
 version of the `wasm-bindgen` crate in `Cargo.lock`. Its functions are a
 contract with the hosting page, `web/EMBEDDING.md`, which is all a page's
-author needs. In a page the bar offers no Window button, the settings no
-Save record, and there is no clock control; the event stream closes while
-the page is hidden.
+author needs. A page has no Window button, no Save record in the settings
+and no clock control; the event stream closes while the page is hidden.
 
 The test page is `web/test-page`, served with the bundle by the example
 `test_server`, a stand-in for petritype-server on the loopback address
