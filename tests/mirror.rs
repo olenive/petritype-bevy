@@ -27,7 +27,7 @@ use petritype_bevy::{
     ArcView, Departing, Direction, Epoch, Executor, FiringStats, Generation, GhostSide, GhostView,
     Ghosting, GroupView, GroupsAtStart, Layout, LayoutNode, LayoutRes, MirrorPlugin, MirrorSystems,
     NetFactory, NetRes, Pace, Paint, Palette, PlaceState, PlaceView, Point, ResetNet, RunMode,
-    Selection, Stepper, TOKEN_CAPACITY, Theme, ThemePlugin, ToBevy, TokenOverflow, TokenView,
+    Selection, Stepper, TOKENS_DRAWN, Theme, ThemePlugin, ToBevy, TokenOverflow, TokenView,
     TransitionState, TransitionView, Tween, ViaGhost, ViewFilter, ViewIndex,
 };
 use serde_json::json;
@@ -430,10 +430,10 @@ fn a_full_place_draws_nineteen_tokens_and_hides_the_rest() {
     update(&mut app);
 
     assert_eq!(count_of::<TokenView>(&mut app), 25);
-    assert_eq!(count_of::<TokenOverflow>(&mut app), 25 - TOKEN_CAPACITY);
+    assert_eq!(count_of::<TokenOverflow>(&mut app), 25 - TOKENS_DRAWN);
 
     let layout = layout(&app);
-    let slots: Vec<Vec2> = (0..TOKEN_CAPACITY)
+    let slots: Vec<Vec2> = (0..TOKENS_DRAWN)
         .map(|k| layout.token_offset(k).unwrap().to_bevy())
         .collect();
     assert_eq!(slots[0], Vec2::ZERO, "the first token sits at the centre");
@@ -449,7 +449,7 @@ fn a_full_place_draws_nineteen_tokens_and_hides_the_rest() {
             );
         }
     }
-    assert_eq!(layout.token_offset(TOKEN_CAPACITY), None);
+    assert_eq!(layout.token_offset(TOKENS_DRAWN), None);
 }
 
 #[test]

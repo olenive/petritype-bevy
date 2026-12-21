@@ -520,7 +520,7 @@ pub use pane_render::{
 pub use petritype_layout::{
     ArrowEnd, Bounds, Direction, GhostSide, Ghosting, GroupBox, Layout, LayoutNode, LayoutPlace,
     LayoutTransition, MergedArrow, PlaceKind, Placement, Point, PortCircle, SubnetBox,
-    TOKEN_CAPACITY,
+    TOKENS_DRAWN,
 };
 pub use reader::{
     AbandonedFiring, ArcSummary, ControlInfo, Epoch, FilterSummary, FiringLimits, GuardSummary,

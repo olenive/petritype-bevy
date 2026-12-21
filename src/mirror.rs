@@ -2187,8 +2187,8 @@ fn layout_tokens(
 /// Sends every token of `places` to its slot: a new [`Tween`] from where
 /// it is now, unless it is already there or already heading there. Only
 /// the drawn tokens take slots: a token the token filter hides
-/// ([`FilteredOut`]) waits at the place's centre, as one past the place's
-/// capacity does.
+/// ([`FilteredOut`]) waits at the place's centre, as one past the tokens
+/// its place draws does.
 ///
 /// A token that has just come out of a transition takes its [`Inbound`]
 /// route along the arrow and on to its slot. One already on such a route

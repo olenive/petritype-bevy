@@ -41,7 +41,7 @@ use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use petritype::style::Fill;
 use petritype::{Batch, PlaceId, TokenId};
-use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, Point, PortCircle, TOKEN_CAPACITY};
+use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, Point, PortCircle, TOKENS_DRAWN};
 
 use crate::abandoned::{Abandoned, Within};
 use crate::arcs::{self, arc_colour, draw_arc, mark_visuals};
@@ -2124,7 +2124,7 @@ fn recolour_materials(
 /// and a unit apart, so with the default layout this is half a unit past
 /// the token's edge.
 pub(crate) fn token_room(layout: &Layout) -> f32 {
-    let slots: Vec<Vec2> = (0..TOKEN_CAPACITY)
+    let slots: Vec<Vec2> = (0..TOKENS_DRAWN)
         .filter_map(|slot| layout.token_offset(slot))
         .map(|offset| offset.to_bevy())
         .collect();
@@ -2992,7 +2992,7 @@ fn light_holders(
 /// [`Palette::held_reserved`] for a reservation, so that the two read apart
 /// by more than their colour; and outlines each transition
 /// [`HoldersLit`] names in the colour of the hovered token's ring. A token
-/// not drawn (filtered out, past its place's capacity) is not ringed.
+/// not drawn (filtered out, or past the tokens its place draws) is not ringed.
 #[allow(clippy::too_many_arguments)]
 fn draw_held_marks(
     mut gizmos: Gizmos,
@@ -3728,7 +3728,7 @@ mod tests {
         assert!(reach(&assets.nets_ring_mesh) <= room + 1e-4);
         assert!(reach(&assets.token_mesh) <= room + 1e-4);
         // Every two slots of a place are two rooms apart or more.
-        let slots: Vec<Vec2> = (0..TOKEN_CAPACITY)
+        let slots: Vec<Vec2> = (0..TOKENS_DRAWN)
             .map(|k| layout.token_offset(k).expect("a slot").to_bevy())
             .collect();
         for (k, a) in slots.iter().enumerate() {

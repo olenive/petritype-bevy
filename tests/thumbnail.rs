@@ -693,12 +693,12 @@ fn a_step_under_repeat_step_adds_a_bin_that_counts_it_and_the_ring_drops_the_old
         let mut settings = record_settings(&mut app);
         settings.bin = Duration::from_millis(100);
         settings.length = Duration::from_secs(1);
-        assert_eq!(settings.capacity(), 10);
+        assert_eq!(settings.bins(), 10);
     }
     app.update();
     let recorder = shown(&app).recorder().expect("recording by default");
     assert_eq!(
-        (recorder.bin_width(), recorder.capacity()),
+        (recorder.bin_width(), recorder.bin_limit()),
         (Duration::from_millis(100), Some(10)),
         "started afresh by the new settings"
     );
@@ -813,7 +813,7 @@ fn the_record_flip_off_drops_the_recorders_and_a_new_bin_clears_them() {
     assert_eq!(cleared.bin_width(), Duration::from_millis(50));
     assert!(cleared.len() <= 1, "started afresh: {}", cleared.len());
     assert_eq!(
-        cleared.capacity(),
+        cleared.bin_limit(),
         Some(12_000),
         "ten minutes of 50 ms bins"
     );

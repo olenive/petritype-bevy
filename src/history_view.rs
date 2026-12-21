@@ -16,8 +16,8 @@
 //! with its entity, its tween and its `Departing` state kept, so that the
 //! step machine, which waits on tweens, goes on as before; and each place
 //! shown holds a [`HistoryDisc`] per token the fold counts there, at the
-//! slots the live tokens take at rest, as many as a place has room to draw
-//! ([`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY)), with no label, ring or badge.
+//! slots the live tokens take at rest, as many as a place draws
+//! ([`TOKENS_DRAWN`](crate::TOKENS_DRAWN)), with no label, ring or badge.
 //! When it stops, the discs go and the live tokens show where they are.
 //! [`RenderPlugin`](crate::RenderPlugin) gives each disc the theme's plain
 //! token disc, and a disc fading in or out a material of its own.
@@ -107,7 +107,7 @@ const LEG: f32 = 0.4;
 /// A disc the canvas draws in a place while its drawing follows the
 /// [`History`]: one per token the history's fold counts in the place, at
 /// the slot the `slot`th token takes at rest, up to the
-/// [`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY) a place has room for. A disc
+/// [`TOKENS_DRAWN`](crate::TOKENS_DRAWN) a place draws. A disc
 /// whose token the history names at the moment shown stands for it, with
 /// a [`HistoryToken`]: drawn in the fill it had, ringed when it held
 /// nets then, its label in the tooltip, and picked by a click as a live
@@ -2358,7 +2358,7 @@ mod tests {
 
         // A landing in a full place: the disc it takes on has no slot to
         // go to, and the transition takes it as the pause ends.
-        let full = petritype_layout::TOKEN_CAPACITY;
+        let full = petritype_layout::TOKENS_DRAWN;
         let (layout, index, fold) = little((0, full + 1), false);
         let firing = FiringId::new(1);
         let mut all = vec![held(t, firing)];
@@ -3454,7 +3454,7 @@ mod tests {
         }
 
         fn disc_spec_strategy() -> impl Strategy<Value = DiscSpec> {
-            let max_slot = petritype_layout::TOKEN_CAPACITY + 2;
+            let max_slot = petritype_layout::TOKENS_DRAWN + 2;
             prop_oneof![
                 4 => (0u32..6, 0usize..=max_slot).prop_map(|(p, s)| DiscSpec::Place(p, s)),
                 2 => (0u32..6, 1u64..=3).prop_map(|(t, f)| DiscSpec::Transition(t, f)),
@@ -3629,7 +3629,7 @@ mod tests {
         }
 
         fn entry_spec_strategy() -> impl Strategy<Value = EntrySpec> {
-            let max_count = petritype_layout::TOKEN_CAPACITY + 6;
+            let max_count = petritype_layout::TOKENS_DRAWN + 6;
             prop_oneof![
                 2 => (1u64..=3, 0u32..6, prop::option::of(0u32..6), prop::option::of(0u32..6))
                     .prop_map(|(firing, transition, extra_take, read_place)| EntrySpec::Reserved {
@@ -3671,7 +3671,7 @@ mod tests {
         }
 
         fn step_spec_strategy() -> impl Strategy<Value = StepSpec> {
-            let max_count = petritype_layout::TOKEN_CAPACITY + 6;
+            let max_count = petritype_layout::TOKENS_DRAWN + 6;
             (
                 entry_spec_strategy(),
                 any::<bool>(),
@@ -3847,7 +3847,7 @@ mod tests {
             fn plan_and_settle_maintain_exact_slot_bijection_and_no_hidden_transition_discs(
                 flags in (any::<bool>(), any::<bool>(), any::<bool>()),
                 init_state in (
-                    prop::array::uniform6(0usize..=(petritype_layout::TOKEN_CAPACITY + 6)),
+                    prop::array::uniform6(0usize..=(petritype_layout::TOKENS_DRAWN + 6)),
                     prop::array::uniform6(any::<bool>()),
                 ),
                 init_discs in prop::collection::vec(disc_spec_strategy(), 0..=20),

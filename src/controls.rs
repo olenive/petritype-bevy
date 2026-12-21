@@ -1939,9 +1939,9 @@ impl WaitingWords {
     }
 }
 
-/// The tokens the tooltip can pick: drawn ones, never one past its place's
-/// capacity or one the token filter hides, each with whether its badge is
-/// drawn.
+/// The tokens the tooltip can pick: drawn ones, never one past the tokens
+/// its place draws or one the token filter hides, each with whether its
+/// badge is drawn.
 /// The canvas's history discs that stand for a token, where they are
 /// drawn: what a hover picks while the drawing follows the history.
 type DrawnDiscs<'w, 's> = Query<

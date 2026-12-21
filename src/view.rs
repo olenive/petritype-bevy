@@ -342,7 +342,7 @@ pub struct InPane(
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct CountShown;
 
-/// A token past the [`TOKEN_CAPACITY`](crate::TOKEN_CAPACITY)th in its place:
+/// A token past the [`TOKENS_DRAWN`](crate::TOKENS_DRAWN)th in its place:
 /// it sits at the place's centre and is not drawn. The place's count says it
 /// is there.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Default)]

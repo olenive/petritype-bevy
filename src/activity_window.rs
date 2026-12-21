@@ -1285,7 +1285,7 @@ mod tests {
             Some((true, "Replay moves tokens")),
             "under the drawing's row, on by default"
         );
-        assert_eq!(record.capacity(), 6000, "ten minutes of 100 ms bins");
+        assert_eq!(record.bins(), 6000, "ten minutes of 100 ms bins");
         assert_eq!(
             RowKey::Record(3).slider(shown).map(|s| s.1),
             Some("100000".to_owned())
