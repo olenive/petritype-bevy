@@ -68,8 +68,9 @@ pub(crate) struct Outranker {
 }
 
 /// What a net as a whole waits for, as its source answers it: the answer's
-/// words, for people, shown as they come, and the instant it waits for on
-/// the clock, read from the answer's fields and never from the words.
+/// words, for people, a runner's as they come and a net in process's with
+/// each net inside named as a runner names it, and the instant it waits for
+/// on the clock, read from the answer's fields and never from the words.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NetWaits {
     /// The words.
@@ -80,15 +81,16 @@ pub(crate) struct NetWaits {
 }
 
 impl NetWaits {
-    /// The library's answer ([`Net::waiting`](petritype::Net::waiting)).
-    pub(crate) fn of_local(waiting: &petritype::Waiting) -> Self {
+    /// The library's answer of `net` ([`Net::waiting`](petritype::Net::waiting)),
+    /// its words as a runner sends them ([`waiting`](crate::said::waiting)).
+    pub(crate) fn of_local(net: &petritype::Net, waiting: &petritype::Waiting) -> Self {
         let at = match waiting {
             petritype::Waiting::Clock(clock) => Some(clock.at),
             petritype::Waiting::Launch(launch) => launch.clock.as_ref().map(|clock| clock.at),
             _ => None,
         };
         NetWaits {
-            words: waiting.words().to_string(),
+            words: crate::said::waiting(net, waiting),
             at,
         }
     }

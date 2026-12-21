@@ -1877,7 +1877,7 @@ never executes a control.
   the counts. A press of a control that fires, launches or cancels and
   cannot is such an error, with the reason's code (`not_enabled`,
   `outranked`, `not_reserved`, ...), in the library's words in process,
-  each node named by its name alone, and the runner's on a runner; never
+  said as a runner sends them (§3.20), and the runner's on a runner; never
   `nothing`. A `pressed` says nothing: the net's events show what it did.
 
 ### 3.12 Subnet places
@@ -2841,6 +2841,16 @@ is protocol §5, §6.3 and §7.
   (reason `waiting`) or an `idle`'s; until such a line comes (a change of
   any net, a reload, a gap, and an `enabled` or a `clock` for any wait but
   a launch), or a clock that moves reads its instant.
+- **One wording for both sources** (2026-12-21). A net in process says
+  its refusals, its failures and what it waits for as a runner sends
+  them: the library's words for a reader outside the process
+  (`NetError::message_naming`, `Net::drain_events_naming`), each net
+  named as PROTOCOL.md §3 names it, and itself `the net in process`,
+  where a runner says its load name. The library names the nets of a
+  refusal and of a wait its own way, so `said.rs` finds each by the
+  answer's paths and writes its name in place, as the Rust runner does.
+  A runner's refusal begins with the request refused (`launching "Sit"
+  is refused: `); a net in process has none.
 - **Open.** The cut can drop the instant or the transition the words
   name; keeping them would need the words without where they are, or
   their length, as a field. A running count, `in flight: firing 7, 3.2

@@ -589,8 +589,10 @@ impl PressAnswer {
     /// answer alike. A control that fired or launched is answered at its
     /// launch, and one that cancelled with the reservation failed; one
     /// whose transition could not do it is refused with the reason, in the
-    /// library's words, as the protocol runner answers it.
-    pub(crate) fn of_local(control: &str, result: &Result<Pressed, PressError>) -> Self {
+    /// library's words as the protocol runner sends them
+    /// ([`press_refusal`](crate::said::press_refusal)), `net` the net
+    /// pressed.
+    pub(crate) fn of_local(net: &Net, control: &str, result: &Result<Pressed, PressError>) -> Self {
         let (status, reason) = match result {
             Ok(Pressed::Nothing(reason)) => (PressStatus::Nothing, Some(reason.clone())),
             Ok(_) => (PressStatus::Pressed, None),
@@ -618,10 +620,7 @@ impl PressAnswer {
                     // The control's function refused in its own words.
                     _ => "internal",
                 };
-                let reason = match error {
-                    PressError::Fire(NetError::Outranked(outranked)) => outranked.to_string(),
-                    other => by_name(&other.to_string()),
-                };
+                let reason = crate::said::press_refusal(net, error);
                 (PressStatus::Error(code.to_string()), Some(reason))
             }
         };
@@ -652,68 +651,6 @@ pub(crate) struct LaunchRefused {
     pub(crate) code: String,
     /// Why, in the net's words.
     pub(crate) message: String,
-}
-
-/// The library's words with no raw id in them: each place and transition
-/// named by its name alone, as a runner tells them on the wire, `transition
-/// "Serve" (TransitionId(1)) is not enabled` becoming `transition "Serve" is
-/// not enabled`; a token by its number, as the viewer writes one, `token
-/// TokenId(3)` becoming `token #3`; and a net no template built, which the
-/// library names by its id, as the viewer names a net it knows only by
-/// that, `net "NetId(2)"` and `the net NetId(2)` becoming `the net of
-/// nested id 2`.
-pub(crate) fn by_name(text: &str) -> String {
-    let named = without_ids(text);
-    let named = numbered(&named, "the net \"NetId(", ")\"", "the net of nested id ");
-    let named = numbered(&named, "the net NetId(", ")", "the net of nested id ");
-    let named = numbered(&named, "net \"NetId(", ")\"", "the net of nested id ");
-    let named = numbered(&named, "net NetId(", ")", "the net of nested id ");
-    numbered(&named, "token TokenId(", ")", "token #")
-}
-
-/// `text` with each `open`, digits and `close` written as `with` and the
-/// digits.
-fn numbered(text: &str, open: &str, close: &str, with: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(open) {
-        let after = &rest[at + open.len()..];
-        let digits = after.chars().take_while(char::is_ascii_digit).count();
-        if digits > 0 && after[digits..].starts_with(close) {
-            out.push_str(&rest[..at]);
-            out.push_str(with);
-            out.push_str(&after[..digits]);
-            rest = &after[digits + close.len()..];
-        } else {
-            out.push_str(&rest[..at + open.len()]);
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `text` with each ` (TransitionId(1))` and ` (PlaceId(1))` left out.
-fn without_ids(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((at, kind)) = ["TransitionId(", "PlaceId("]
-        .iter()
-        .filter_map(|kind| rest.find(&format!(" ({kind}")).map(|at| (at, *kind)))
-        .min()
-    {
-        let after = &rest[at + 2 + kind.len()..];
-        let digits = after.chars().take_while(char::is_ascii_digit).count();
-        if digits > 0 && after[digits..].starts_with("))") {
-            out.push_str(&rest[..at]);
-            rest = &after[digits + 2..];
-        } else {
-            out.push_str(&rest[..at + 1]);
-            rest = &rest[at + 1..];
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The protocol's code for a refusal of the net's (§3, §6.3, §6.6), as the
@@ -1886,7 +1823,10 @@ impl<'a> NetView<'a> {
     /// mirror, whose source does not say it.
     pub(crate) fn waiting(&self) -> Option<NetWaits> {
         match self.source {
-            Source::Local(net) => net.waiting().as_ref().map(NetWaits::of_local),
+            Source::Local(net) => net
+                .waiting()
+                .as_ref()
+                .map(|waiting| NetWaits::of_local(net, waiting)),
             Source::Mirror { .. } => None,
         }
     }
@@ -3309,7 +3249,7 @@ impl NetEvents<'_> {
     pub fn drain(&mut self) -> Vec<Event> {
         match (self.local.as_mut(), self.remote.as_mut()) {
             (Some(local), None) => {
-                let events: Vec<Event> = local.0.drain_events().collect();
+                let events = crate::said::drain(&mut local.0);
                 match self.views.as_mut() {
                     Some(views) => views.route(&local.0, &events).unwrap_or(events),
                     None => events,
@@ -3371,7 +3311,7 @@ impl NetEvents<'_> {
         match (self.local.as_mut(), self.remote.as_mut()) {
             (Some(local), None) => {
                 let pressed = local.0.press(control, value);
-                let mut answer = PressAnswer::of_local(control, &pressed);
+                let mut answer = PressAnswer::of_local(&local.0, control, &pressed);
                 if let Ok(Pressed::Fired(firing) | Pressed::Launched(firing)) = &pressed
                     && !firing.is_reserved()
                 {
@@ -3382,7 +3322,7 @@ impl NetEvents<'_> {
                         && let Err(error) = local.0.wait(std::slice::from_ref(firing))
                     {
                         info!("{error}");
-                        answer.reason = Some(by_name(&error.to_string()));
+                        answer.reason = Some(crate::said::refusal(&local.0, &local.0, &error));
                     }
                     if let Some(launches) = self.launches.as_mut() {
                         launches.pressed(control, firing.clone());
@@ -3445,8 +3385,9 @@ impl NetEvents<'_> {
     /// for a net inside ([`RemoteNet::launch`]); a refusal comes with a
     /// later pump, and [`launch_refusals`](NetEvents::launch_refusals) hands
     /// it over. `Some` is a refusal at once: the net's, with the protocol's
-    /// code and the net's words, or the viewer's, for a launch it could not
-    /// send.
+    /// code and the net's words as a runner sends them
+    /// ([`refusal`](crate::said::refusal)), or the viewer's, for a launch it
+    /// could not send.
     ///
     /// # Panics
     ///
@@ -3512,7 +3453,18 @@ impl NetEvents<'_> {
                         }
                         None
                     }
-                    Err(error) => Some(refused(net_code(&error), by_name(&error.to_string()))),
+                    Err(error) => {
+                        // The net asked: the view's, which the launch
+                        // reached, or the net in process.
+                        let asked = within
+                            .zip(self.views.as_deref())
+                            .and_then(|(view, views)| views.resolve(&local.0, view))
+                            .unwrap_or(&local.0);
+                        Some(refused(
+                            net_code(&error),
+                            crate::said::refusal(&local.0, asked, &error),
+                        ))
+                    }
                 }
             }
             (None, Some(remote)) => remote
@@ -3557,48 +3509,6 @@ impl NetEvents<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The library's words lose every raw id: a place and a transition keep
-    /// their names, a token is said by its number and a net no template
-    /// built by its nested id, as the viewer says each elsewhere; a name
-    /// that merely looks like an id is left as it is.
-    #[test]
-    fn the_librarys_words_are_said_with_no_raw_id() {
-        let cases = [
-            (
-                "transition \"Serve\" (TransitionId(1)) is not enabled",
-                "transition \"Serve\" is not enabled",
-            ),
-            (
-                "cannot step the nets of a token of place \"Shelf\" (PlaceId(0)): token \
-                 TokenId(3) is being read by the firing of transition \"Inspect\"",
-                "cannot step the nets of a token of place \"Shelf\": token #3 is being read by \
-                 the firing of transition \"Inspect\"",
-            ),
-            (
-                "a firing of transition \"Inspect\" is in flight in net \"NetId(2)\", a net \
-                 inside net \"NetId(1)\", which a token it would take at place \"Yard\" carries",
-                "a firing of transition \"Inspect\" is in flight in the net of nested id 2, a \
-                 net inside the net of nested id 1, which a token it would take at place \
-                 \"Yard\" carries",
-            ),
-            (
-                "transition \"Hold\" of the net NetId(4) has no firing reserved",
-                "transition \"Hold\" of the net of nested id 4 has no firing reserved",
-            ),
-            (
-                "in flight in net \"Cabin\" (in the net of token TokenId(12) of place \"Tills\")",
-                "in flight in net \"Cabin\" (in the net of token #12 of place \"Tills\")",
-            ),
-            (
-                "place \"TokenId(3)\" (PlaceId(2)) of net \"NetId(x)\"",
-                "place \"TokenId(3)\" of net \"NetId(x)\"",
-            ),
-        ];
-        for (words, said) in cases {
-            assert_eq!(by_name(words), said);
-        }
-    }
 
     /// A transition of a net in process is read with its auto-concurrency,
     /// its enabling degree, which counts what launches would start up to
@@ -4031,7 +3941,8 @@ mod tests {
             [(FiringId::new(1), dry, Some(FailureKind::TimedOut), true)]
         );
 
-        let answer = PressAnswer::of_local("dry", &net.press("dry", Value::None));
+        let pressed = net.press("dry", Value::None);
+        let answer = PressAnswer::of_local(&net, "dry", &pressed);
         assert_eq!(
             answer.status,
             PressStatus::Error("function_still_running".into())
@@ -4110,7 +4021,8 @@ mod tests {
             declared(sound)
         );
 
-        let answer = PressAnswer::of_local("work", &net.press("work", Value::None));
+        let pressed = net.press("work", Value::None);
+        let answer = PressAnswer::of_local(&net, "work", &pressed);
         assert_eq!(answer.status, PressStatus::Error("outranked".into()));
         assert!(
             answer.reason.as_deref().is_some_and(
@@ -4582,7 +4494,8 @@ mod tests {
         b.seed(shelf, [9]);
         b.control(Control::inject("add", "Add", shelf, |_, _| 1));
         let mut net = b.build().expect("the net builds");
-        let answer = PressAnswer::of_local("add", &net.press("add", Value::None));
+        let pressed = net.press("add", Value::None);
+        let answer = PressAnswer::of_local(&net, "add", &pressed);
         assert_eq!(answer.status, PressStatus::Error("place_full".into()));
         assert!(
             answer
@@ -4715,7 +4628,8 @@ mod tests {
         }
         b.control(Control::button("idle", "", |_, _| Ok(None)));
         let mut net = b.build().expect("the net builds");
-        let answer = PressAnswer::of_local("idle", &net.press("idle", Value::None));
+        let pressed = net.press("idle", Value::None);
+        let answer = PressAnswer::of_local(&net, "idle", &pressed);
         assert_eq!(
             (answer.status, answer.reason.as_deref()),
             (PressStatus::Nothing, Some("idle has nothing to do"))
@@ -4730,7 +4644,8 @@ mod tests {
                 started.wait();
             }
             let name = control.name();
-            let answer = PressAnswer::of_local(name, &net.press(name, Value::None));
+            let pressed = net.press(name, Value::None);
+            let answer = PressAnswer::of_local(&net, name, &pressed);
             assert_eq!(answer.status, PressStatus::Error((*code).into()), "{name}");
             assert!(answer.reason.is_some(), "{answer:?}");
         }
@@ -4746,7 +4661,8 @@ mod tests {
     /// A control's command that would send away a token whose net has a
     /// firing reserved, a removal, a replacement or a set of its place's
     /// tokens, is answered `carrier_busy`, as a runner answers it, in the
-    /// library's words: the token stays.
+    /// library's words, the token's net named as the wire names it: the
+    /// token stays.
     #[test]
     fn a_controls_command_that_would_send_a_busy_carrier_away_is_answered_carrier_busy() {
         use petritype::control::Control;
@@ -4786,24 +4702,29 @@ mod tests {
         }
         let mut net = b.build().expect("the dock builds");
         let token = first(&net);
+        let worker = net.nested(dock.id(), token).expect("the worker's net")[0]
+            .1
+            .id();
         net.nested_scope(dock.id(), token, |nets| {
             nets[0].1.fire(work).expect("Work reserves").expect("named")
         })
         .expect("the worker's net");
         for control in &cases {
             let name = control.name();
-            let answer = PressAnswer::of_local(name, &net.press(name, Value::None));
+            let pressed = net.press(name, Value::None);
+            let answer = PressAnswer::of_local(&net, name, &pressed);
             assert_eq!(
                 answer.status,
                 PressStatus::Error("carrier_busy".into()),
                 "{name}"
             );
-            assert!(
-                answer
-                    .reason
-                    .as_deref()
-                    .is_some_and(|why| why.contains("transition \"Work\" is reserved")),
-                "{answer:?}"
+            assert_eq!(
+                answer.reason,
+                Some(format!(
+                    "transition \"Work\" is reserved in the net with nested_id {worker}, which \
+                     token 0 at place \"Dock\" carries"
+                )),
+                "{name}"
             );
         }
         assert_eq!(
@@ -5429,11 +5350,12 @@ mod tests {
                 ],
                 "the library's PressError"
             );
-            let answered = |error: PressError| match PressAnswer::of_local("c", &Err(error)).status
-            {
-                PressStatus::Error(code) => code,
-                other => panic!("refused, not {other:?}"),
-            };
+            let asked = NetBuilder::new().build().expect("a net");
+            let answered =
+                |error: PressError| match PressAnswer::of_local(&asked, "c", &Err(error)).status {
+                    PressStatus::Error(code) => code,
+                    other => panic!("refused, not {other:?}"),
+                };
             let commands: [(&str, Command, Codes); 6] = [
                 ("Fire", PressError::Fire, &[]),
                 ("Launch", PressError::Launch, &[]),

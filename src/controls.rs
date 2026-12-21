@@ -1702,9 +1702,9 @@ fn style_buttons(
 /// is named before those last hints: `filter: class in {"Bird", "Mammal"}`, and
 /// `, projected` while the connection projects the net through it. A net in
 /// process with nothing of its own in flight says what it waits for, if
-/// anything ([`WaitingWords`]): `waiting: ` and the library's words, with no
-/// raw id and cut where long; a remote net says it waits for a launch or for the
-/// clock once its run stopped for that. Until a function the engine abandoned
+/// anything ([`WaitingWords`]): `waiting: ` and the library's words, each net
+/// inside named as a runner names it, cut where long; a remote net says what
+/// its wire last told. Until a function the engine abandoned
 /// returns, the line says so first, and for a moment when it does
 /// ([`Abandoned::standing`], [`Abandoned::returned_note`]); for a moment before
 /// that, a fault, one that went wrong as it ended ([`Abandoned::late_note`]).
@@ -3239,9 +3239,9 @@ mod tests {
         );
 
         let free = "transition \"Board Depot\" waits for a free token: a firing of transition \
-                    \"Sit\" is in flight in net \"cabin\", which a token it would take at place \
-                    \"Depot\" carries, until it lands, and every arc passes over a token whose \
-                    net, at any depth, has a firing in flight";
+                    \"Sit\" is in flight in net \"Cabin\" (nested_id 7), which a token it would \
+                    take at place \"Depot\" carries, until it lands, and every arc passes over a \
+                    token whose net, at any depth, has a firing in flight";
         tell(
             "idle",
             json!({"idle_since": "2026-12-08T10:00:00.000Z", "marking_version": 3,
@@ -4255,7 +4255,15 @@ mod tests {
         );
         assert_eq!(fired(&app), 0, "nothing launched");
         let line = text_of::<StatusText>(&mut app).expect("the status line");
-        let said = waiting_said(why.words());
+        let ship = net(&mut app).nested(yard.id(), carrier).expect("the ship")[0]
+            .1
+            .id();
+        let said = waiting_said(&format!(
+            "transition \"Unload\" waits for a free token: a firing of transition \"Inspect\" \
+             is in flight in the net with nested_id {ship}, which a token it would take at place \
+             \"Yard\" carries, until it lands"
+        ));
+        assert_eq!(said.chars().count(), WAITING_CHARS + 3, "cut: {said}");
         assert!(
             line.starts_with(&format!("waiting: {said}   fired: 0   ")),
             "{line}"
@@ -4492,9 +4500,9 @@ mod tests {
     fn says_it_waits(net: petritype::Net, said: &str) -> petritype::Waiting {
         let why = net.waiting().expect("the net waits");
         assert_eq!(
-            waiting_said(why.words()),
+            waiting_said(&crate::said::waiting(&net, &why)),
             said,
-            "the library's words: {why}"
+            "the library's words, each net named as the wire names it: {why}"
         );
         let own_in_flight = !net.in_flight().is_empty();
         let mut app = bar_app_on_net(net, ViewMode::Interactive);
@@ -4815,8 +4823,8 @@ mod tests {
     }
 
     /// A transition whose token carries a net with a firing in flight, in
-    /// the net and in a net inside: the net is said as the library names
-    /// one no template built, by its id, and the words, two hundred
+    /// the net and in a net inside: the net is said as the wire names one
+    /// no template built, by its nested id, and the words, two hundred
     /// characters and more, are cut; the token and the firing in flight
     /// are in the fields.
     #[test]
@@ -4869,10 +4877,11 @@ mod tests {
             let at = if inside { IN_TILLS } else { "" };
             let whole = format!(
                 "transition \"Unload\" waits for a free token: a firing of transition \"Inspect\" \
-                 is in flight in net \"{ship_net:?}\", which a token it would take at place \
-                 \"Yard\" carries, until it lands, and every arc passes over a token whose net, \
-                 at any depth, has a firing in flight, so that the firing lands in a net no \
-                 firing of the net around it has. Fire it again once that firing has landed{at}"
+                 is in flight in the net with nested_id {ship_net}, which a token it would take \
+                 at place \"Yard\" carries, until it lands, and every arc passes over a token \
+                 whose net, at any depth, has a firing in flight, so that the firing lands in a \
+                 net no firing of the net around it has. Fire it again once that firing has \
+                 landed{at}"
             );
             let said = truncate(&whole, WAITING_CHARS);
             assert!(said.ends_with("..."), "{said}");

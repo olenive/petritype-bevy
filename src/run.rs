@@ -673,8 +673,8 @@ fn stopping(firing: &Firing) -> Option<FiringFailed> {
 /// they were, and the net would choose it again; but not one whose failure
 /// switched its transition off. A press's firing that fails leaves the mode
 /// as it is and says so on the status line, with the control's label and
-/// its transition by name ([`by_name`](crate::reader::by_name)), as a
-/// press refused does. The note, and Repeat Fire's stop, wait until the
+/// its failure in the words a runner sends ([`refusal`](crate::said::refusal)),
+/// as a press refused does. The note, and Repeat Fire's stop, wait until the
 /// failure is drawn, once the tokens its firing took are in
 /// ([`HeldFailures`]); Activate stops at once.
 pub(crate) fn catch_up(
@@ -706,7 +706,10 @@ pub(crate) fn catch_up(
             held.note_press(
                 firing.id(),
                 firing.transition(),
-                format!("{label}: {}", crate::reader::by_name(&failed.to_string())),
+                format!(
+                    "{label}: {}",
+                    crate::said::refusal(&net.0, &net.0, &NetError::FiringFailed(failed))
+                ),
             );
         }
         false
@@ -806,7 +809,7 @@ pub(crate) fn activate(
             return;
         }
         Err(error) => {
-            refused(&mut mode, &mut notes, &error, "Activate stopped");
+            refused(&mut mode, &mut notes, &net.0, &error, "Activate stopped");
             return;
         }
     };
@@ -822,7 +825,7 @@ pub(crate) fn activate(
     let launched = std::iter::once(firing).chain(match net.0.step_with(launch) {
         Ok(firings) => firings,
         Err(error) => {
-            refused(&mut mode, &mut notes, &error, "Activate stopped");
+            refused(&mut mode, &mut notes, &net.0, &error, "Activate stopped");
             Vec::new()
         }
     });
@@ -881,7 +884,7 @@ pub(crate) fn step(
                         Action::Fire => "Fire fired nothing",
                         Action::Step => "Step fired nothing",
                     };
-                    refused(&mut mode, &mut notes, &error, what);
+                    refused(&mut mode, &mut notes, &net.0, &error, what);
                     return;
                 }
             };
@@ -1026,8 +1029,9 @@ pub(crate) fn wanted_rate(request: ClockRequest, rate: Option<f64>) -> Option<f6
 
 /// Does what the controls of a simulated clock ask of a net in process:
 /// [`Net::advance`], or [`Net::set_clock_rate`]. A refusal is said on the
-/// status line in the library's words, `due_first` and
-/// `clock_not_simulated` among them, as a launch refused is.
+/// status line in the library's words as a runner sends them
+/// ([`refusal`](crate::said::refusal)), `due_first` and `clock_not_simulated`
+/// among them, as a launch refused is.
 pub(crate) fn move_clock(
     mut requests: MessageReader<ClockRequest>,
     mut net: ResMut<NetRes>,
@@ -1043,7 +1047,7 @@ pub(crate) fn move_clock(
         };
         if let Err(error) = done {
             info!("{error}");
-            notes.note_launch(crate::reader::by_name(&error.to_string()));
+            notes.note_launch(crate::said::refusal(&net.0, &net.0, &error));
         }
     }
 }
@@ -1063,18 +1067,18 @@ pub(crate) fn waits_for_moving_clock(net: &Net) -> bool {
 
 /// A launch of the net's choice that the net refused, which it would
 /// refuse again next frame, so the mode stops, as a runner's running net
-/// stops. Every refusal is said on the status line in the library's words,
-/// each place and transition by its name ([`by_name`](crate::reader::by_name)),
+/// stops. Every refusal of `net` is said on the status line in the
+/// library's words as a runner sends them ([`refusal`](crate::said::refusal)),
 /// and logged after `what`: one that refuses every launch
 /// ([`refuses_every_launch`]) as news, any other, a choice the net cannot
 /// make (`NetError::SelectionFailed`) among them, as a warning.
-fn refused(mode: &mut RunMode, notes: &mut OuterNotes, error: &NetError, what: &str) {
+fn refused(mode: &mut RunMode, notes: &mut OuterNotes, net: &Net, error: &NetError, what: &str) {
     if refuses_every_launch(error) {
         info!("{error}");
     } else {
         warn!("{what}: {error}");
     }
-    notes.note_launch(crate::reader::by_name(&error.to_string()));
+    notes.note_launch(crate::said::refusal(net, net, error));
     *mode = RunMode::Idle;
 }
 
@@ -1120,6 +1124,45 @@ pub(crate) fn clear_highlights(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A launch the net refuses is noted for the status line in the
+    /// library's words as a runner sends them, a net inside named as the
+    /// wire names it, and stops the mode.
+    #[test]
+    fn a_launch_refused_is_noted_as_a_runner_sends_it_and_stops_the_mode() {
+        use petritype::{Lent, Net, NetBuilder, Priority, TakeArc};
+        let mut wheel = NetBuilder::new();
+        let spokes = wheel.place::<u32>("Spokes");
+        wheel.seed(spokes, [1]);
+        wheel
+            .transition(
+                "Turn",
+                (TakeArc::new(spokes).named("spokes"),),
+                (),
+                |_: Lent<u32>| (),
+            )
+            .priority(Priority::function("wobble", ("spokes",), |_: &u32| {
+                f64::NAN
+            }));
+        let mut b = NetBuilder::new();
+        let wheels = b.place_nested::<Net>("Wheels");
+        b.seed(wheels, [wheel.build().expect("a wheel")]);
+        let mut cart = b.build().expect("a cart");
+        let token = cart.tokens(wheels.id()).next().expect("the wheel").0;
+        let wheel = cart.nested(wheels.id(), token).expect("its net")[0].1.id();
+        let error = cart.fire(None).expect_err("no choice can be made");
+        let (mut mode, mut notes) = (RunMode::Activate, OuterNotes::default());
+        refused(&mut mode, &mut notes, &cart, &error, "Activate stopped");
+        assert_eq!(mode, RunMode::Idle);
+        assert_eq!(
+            notes.launch_note().map(str::to_string),
+            Some(format!(
+                "the priority of transition \"Turn\" inside the net with nested_id {wheel} is \
+                 NaN, which ranks neither above nor below any other, so no transition can be \
+                 chosen by it. A priority is a finite number"
+            ))
+        );
+    }
 
     /// The firings the viewer keeps go when they end, and so do those of a
     /// net an app has taken out of `NetRes`, which nothing will end.

@@ -480,6 +480,13 @@ fn the_status_line_tells_a_simulated_clock_and_what_is_next_due() {
     assert_eq!(clock_words(None, wall), None);
 }
 
+/// Why `bakery`, its clock standing still at 06:10 with `Stir` due and not
+/// fired, refuses to advance: the library's words, which the status line
+/// says of the net in process and of the same net on a runner alike.
+const STIR_DUE: &str = "the clock stands still, and transition \"Stir\" is due to fire at \
+                        2026-12-12T06:10:00.000Z, the clock's reading, and has not been chosen: \
+                        that happens when its net next chooses, once nothing holds it up";
+
 /// E1, E2. The controls of a simulated clock step its rate through the
 /// ladder, stand it still or take a rate typed; a net in process moves its
 /// clock at once, and a refusal, `due_first` or `clock_not_simulated`, is
@@ -532,10 +539,40 @@ fn a_net_in_process_moves_its_clock_and_a_refusal_is_told_in_words() {
         (at("06:10"), Some(0.5), None)
     );
     let (_, note) = moved(net, &[ClockRequest::StandStill, ClockRequest::Advance]);
-    let note = note.expect("refused: Stir is due and has not fired");
-    assert!(
-        note.starts_with("the clock stands still, and transition \"Stir\" is due to fire"),
-        "{note}"
+    assert_eq!(
+        note.as_deref(),
+        Some(STIR_DUE),
+        "refused: Stir is due and has not fired"
+    );
+    // A transition due in a net inside is said with its net, as the wire
+    // names one no template built: by its nested id.
+    let mut till = NetBuilder::new();
+    let bell = till.place::<u32>("Bell");
+    till.seed(bell, [1]);
+    till.transition(
+        "Ring",
+        (TakeArc::new(bell).named("bell"),),
+        (),
+        |_: Lent<u32>| (),
+    )
+    .inline()
+    .timing(Timing::after(Duration::from_secs(600)));
+    let mut b = NetBuilder::new();
+    b.clock(Clock::simulated(six()));
+    let tills = b.place_nested::<petritype::Net>("Tills");
+    b.seed(tills, [till.build().expect("a till")]);
+    let net = b.build().expect("tills");
+    let token = net.tokens(tills.id()).next().expect("the till").0;
+    let till = net.nested(tills.id(), token).expect("its net")[0].1.id();
+    let (_, note) = moved(net, &[ClockRequest::Advance, ClockRequest::Advance]);
+    assert_eq!(
+        note,
+        Some(format!(
+            "the clock stands still, and transition \"Ring\" in the net with nested_id {till}, \
+             which token 0 at place \"Tills\" carries, is due to fire at \
+             2026-12-12T06:10:00.000Z, the clock's reading, and has not been chosen: that \
+             happens when its net next chooses, once nothing holds it up"
+        ))
     );
     let mut b = NetBuilder::new();
     b.place::<u32>("Nothing");
@@ -591,10 +628,10 @@ fn a_remote_net_is_sent_the_clocks_requests_and_a_relay_is_offered_no_controls()
         .resource::<OuterNotes>()
         .launch_note()
         .map(str::to_string);
-    assert!(
-        note.as_deref()
-            .is_some_and(|note| note.contains("\"Stir\" is due to fire")),
-        "{note:?}"
+    assert_eq!(
+        note.as_deref(),
+        Some(STIR_DUE),
+        "as the net in process says it"
     );
 
     /// A relay's word on the clock: it has no route for it.

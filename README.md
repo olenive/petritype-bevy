@@ -693,7 +693,8 @@ launches anything wherever such a function is firable.
 A transition can be enabled and unable to launch, every token it would
 take being read by a firing in flight or carrying a net with one in
 flight; with nothing of the net's own in flight, the status line says
-what it waits for (`waiting: ` and the library's words). A remote net
+what it waits for (`waiting: ` and the library's words, a net inside
+named as a runner names it, `the net with nested_id 9`). A remote net
 says what its runner last told, in a state, a stop or an `idle`, until
 something it hears may change it.
 

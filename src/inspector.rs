@@ -6371,8 +6371,8 @@ mod tests {
             ]
         );
         let (id, _, _) = handle.sent_requests().pop().expect("the second launch");
-        let words = "launching 'Sit' is refused: transition 'Sit' of net 'cabin' has no firing \
-                     reserved; a launch launches a firing that waits for it";
+        let words = "launching 'Sit' is refused: transition 'Sit' of net 'Cabin' (nested_id 7) \
+                     does not wait for its launch; its firings launch as they are chosen";
         handle.push(
             serde_json::json!({"id": id, "error": {"code": "not_reserved", "message": words}})
                 .to_string(),
