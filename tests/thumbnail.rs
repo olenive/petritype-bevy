@@ -617,7 +617,14 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
 
     // Stage launches without waiting: its transition function, held at the
     // gate, is in flight on its thread while frames go by, as the remote
-    // net's is between its `launched` and its `landed`.
+    // net's is between its `launched` and its `landed`. Its return is told.
+    let (returned, heard) = std::sync::mpsc::channel();
+    here.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .wake_on_return(move || {
+            let _ = returned.send(());
+        });
     here.world_mut()
         .resource_mut::<NetRes>()
         .0
@@ -641,23 +648,12 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
     there.update();
     same_picture(&here, &there, "Stage in flight");
 
-    // Its function returns, which frees its thread before the net lands it:
-    // the next frame lands it, as the remote net's next line does.
+    // Its function returns before the net lands it: the next frame lands
+    // it, as the remote net's next line does.
     gate.open();
-    let started = std::time::Instant::now();
-    while !here
-        .world()
-        .resource::<NetRes>()
-        .0
-        .threads_in_use()
-        .is_empty()
-    {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "Stage's transition function returns"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    heard
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Stage's transition function returns");
     notify(
         &handle,
         "landed",
