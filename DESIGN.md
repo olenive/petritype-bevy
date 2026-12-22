@@ -288,10 +288,10 @@ beside the outer one, over one connection, and shows each four ways.
   places it touched; one that names no firing is a change from outside.
 - **A net in process has the same views**, kept in `LocalViews` and reached
   with the remote ones through `InnerNets`. Each is a mirror of the remote
-  kind, read whole from the inner net whenever its counter moves, because a
-  firing that holds a token holds its nets out of reach, and a view on one
-  would otherwise have nothing to draw; the cost is one read per change, for
-  open views only. The local run modes step it by the net's choice, so each
+  kind, read whole from the inner net whenever its counter, its holders or
+  the tree's threads in use move, because a firing that holds a token holds
+  its nets out of reach, and a view on one would otherwise have nothing to
+  draw; the cost is one read per change, for open views only. The local run modes step it by the net's choice, so each
   place fires its nets by its own stepping rule and the viewer has no order
   of its own.
 - **The panels' widths** are set by dragging the line at the side panel's
