@@ -176,7 +176,7 @@ impl<'a> Inners<'a> {
             Inners::Remote(remote) => NetView::of_remote(remote),
             Inners::Local { views, net } => views
                 .canvas_net_view(net)
-                .unwrap_or_else(|| NetView::of_local(net)),
+                .unwrap_or_else(|| views.outer_view(net)),
         }
     }
 
@@ -263,7 +263,7 @@ impl<'a> Inners<'a> {
         match (within, self) {
             (Some(id), _) => self.net_view(id),
             (None, Inners::Remote(remote)) => Some(NetView::of_outer(remote)),
-            (None, Inners::Local { net, .. }) => Some(NetView::of_local(net)),
+            (None, Inners::Local { views, net }) => Some(views.outer_view(net)),
         }
     }
 

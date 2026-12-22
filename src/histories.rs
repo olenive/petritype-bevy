@@ -1450,7 +1450,7 @@ pub(crate) fn record(
     let mut shown: Vec<(NetName, NetView)> = vec![(
         None,
         match inner {
-            Inners::Local { net, .. } => NetView::of_local(net),
+            Inners::Local { views, net } => views.outer_view(net),
             Inners::Remote(remote) => NetView::of_outer(remote),
         },
     )];

@@ -39,6 +39,13 @@ through `NetView::local`, anything only a remote one through `remote`.
   viewer reads an id's digits. An id that does not parse is a gap (§4.3).
 - **The layout is fed from either source** (`Layout::compute_from`), since
   the core's `Topology` cannot be built outside it.
+- **A net in process is asked for its statuses once for each change of
+  it** (`KeptStatuses`): a move of its version, another net in its place,
+  or its clock coming to something due. Each asking is a piece of work in
+  which a guard that failed is asked again and its panic printed, which
+  every system asking afresh did several times a frame. A transition that
+  reads external state is asked again then, or at its recheck instant, as
+  a waiting run asks it.
 
 ## 3. The remote net
 

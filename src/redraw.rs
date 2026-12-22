@@ -351,6 +351,7 @@ struct Moving<'w, 's> {
     sleep: Option<Res<'w, ClockSleep>>,
     stepper: Option<Res<'w, Stepper>>,
     net: Option<Res<'w, NetRes>>,
+    views: Option<Res<'w, crate::local_views::LocalViews>>,
     remote: Option<Res<'w, RemoteNet>>,
     history: Option<Res<'w, History>>,
     record: Option<Res<'w, RecordSettings>>,
@@ -489,7 +490,10 @@ impl Moving<'_, '_> {
     /// ahead.
     fn until_due(&self, now: std::time::SystemTime) -> Option<Duration> {
         let view = match (&self.net, &self.remote) {
-            (Some(net), _) => NetView::of_local(&net.0),
+            (Some(net), _) => match &self.views {
+                Some(views) => views.outer_view(&net.0),
+                None => NetView::of_local(&net.0),
+            },
             (None, Some(remote)) => NetView::of_remote(remote),
             (None, None) => return None,
         };

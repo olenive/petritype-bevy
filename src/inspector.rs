@@ -2790,6 +2790,114 @@ mod tests {
         );
     }
 
+    /// A guard that fails is asked, and its panic printed, once for each
+    /// change of the net in process and question of the library, whatever
+    /// the viewer's systems read, the inspector open on its transition among
+    /// them: never while the net stands, and on a change once for the net's
+    /// statuses, which every system shares, and once for what the net waits
+    /// for, which the status line says; each is a piece of work of its own,
+    /// in which a guard that failed is asked again.
+    #[test]
+    fn a_guard_that_fails_is_asked_once_for_each_change_of_the_net() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use bevy::input::ButtonInput;
+        use petritype::{Guard, Lent, NetBuilder, TakeArc};
+
+        use crate::camera::{UiPointer, ViewCamera};
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace, ViewMode};
+        use crate::thumbnail::{ThumbnailPlugin, ThumbnailSystems};
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let mut b = NetBuilder::new();
+        // Exposed, so that the test changes it from outside.
+        b.exposed();
+        let odd = b.place::<u32>("Odd");
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(odd, [7]);
+        b.seed(jobs, [1]);
+        let broken = b
+            .transition(
+                "Broken",
+                (TakeArc::new(odd).named("odd"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .guard(Guard::function(
+                "broken",
+                ("odd",),
+                move |_: &u32| -> bool {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    panic!("the guard fails")
+                },
+            ))
+            .id();
+        b.transition(
+            "Work",
+            (TakeArc::new(jobs).named("job"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins((
+                MirrorPlugin,
+                ThumbnailPlugin,
+                crate::legend::LegendPlugin,
+                crate::redraw::DrawOnChangePlugin::default(),
+            ))
+            .insert_resource(NetRes(b.build().expect("it builds")))
+            .insert_resource(Executor::Blocking)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .insert_resource(ViewMode::Interactive)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Theme>()
+            .init_resource::<ViewCamera>()
+            .init_resource::<UiPointer>()
+            .add_systems(Update, refresh_panel.after(ThumbnailSystems));
+        crate::controls::build(&mut app);
+        app.world_mut().spawn((InspectorRoot, Node::default()));
+        app.insert_resource(Inspector { open: true });
+        *app.world_mut().resource_mut::<Selection>() = Selection::Transition(broken);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(
+            drawn_rows(&mut app)
+                .into_iter()
+                .find(|row| row.starts_with("state: "))
+                .as_deref(),
+            Some("state: its guard or a filter failed"),
+            "the inspector reads it"
+        );
+
+        asked.store(0, Ordering::SeqCst);
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "while the net stands");
+
+        let net = &mut app.world_mut().resource_mut::<NetRes>().into_inner().0;
+        let odd = net.place_ref::<u32>("Odd").expect("Odd");
+        net.put(odd, 9);
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            2,
+            "a change: the statuses, and what the net waits for"
+        );
+    }
+
     /// A transition whose firing timed out says so under its state while
     /// its abandoned function has not returned, and no more once it returns.
     #[test]

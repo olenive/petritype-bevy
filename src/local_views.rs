@@ -43,7 +43,7 @@ use petritype::{Does, Event, FiringId, Net, NetId, PlaceId, TokenId, TransitionI
 use petritype_layout::PlaceKind;
 
 use crate::mirror::{placed, taken};
-use crate::reader::{Epoch, NetView, ThreadLimit};
+use crate::reader::{Epoch, KeptStatuses, NetView, ThreadLimit};
 use crate::remote::{Followed, GONE, InnerStatus, InnerViewId, Mirror, OuterTouch, PathStep, Peek};
 
 /// Why a view of a place's subnet would not open: the place holds none.
@@ -116,11 +116,15 @@ struct LocalView {
 
 /// The inner views of a net in process: what [`RemoteNet`]'s are for a
 /// remote one, kept by [`MirrorPlugin`](crate::MirrorPlugin) beside the
-/// `NetRes` (DESIGN §3.5).
+/// `NetRes` (DESIGN §3.5); and the statuses of the net in process itself,
+/// kept for each change of it ([`KeptStatuses`]).
 ///
 /// [`RemoteNet`]: crate::RemoteNet
 #[derive(Resource, Debug, Default)]
 pub(crate) struct LocalViews {
+    /// The statuses of the net in process, which every view of it the
+    /// viewer's systems take reads.
+    statuses: KeptStatuses,
     views: BTreeMap<InnerViewId, LocalView>,
     /// Views whose net is gone that a presentation still holds: why, and
     /// how many holds are left.
@@ -397,6 +401,12 @@ pub(crate) fn peek_of(net: &Net) -> Peek {
 }
 
 impl LocalViews {
+    /// A view of `net`, the net in process, reading the statuses kept of
+    /// it ([`KeptStatuses`]).
+    pub(crate) fn outer_view<'a>(&'a self, net: &'a Net) -> NetView<'a> {
+        NetView::of_local_kept(net, &self.statuses)
+    }
+
     /// The views from the outermost down to `id`.
     fn chain(&self, id: InnerViewId) -> Vec<InnerViewId> {
         let mut chain = vec![id];

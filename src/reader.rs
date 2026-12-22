@@ -1432,13 +1432,28 @@ enum Source<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct NetView<'a> {
     source: Source<'a>,
+    /// For a net in process, its statuses kept for each change of it, which
+    /// the view reads rather than asking the net again; `None` to ask it.
+    kept: Option<&'a KeptStatuses>,
 }
 
 impl<'a> NetView<'a> {
-    /// A view of a net in process.
+    /// A view of a net in process, which asks the net for its statuses
+    /// each time they are read.
     pub(crate) fn of_local(net: &'a Net) -> Self {
         Self {
             source: Source::Local(net),
+            kept: None,
+        }
+    }
+
+    /// A view of the net in process whose statuses `kept` keeps, as every
+    /// system of the viewer reads it: the net is asked for them once for
+    /// each change of it ([`KeptStatuses`]).
+    pub(crate) fn of_local_kept(net: &'a Net, kept: &'a KeptStatuses) -> Self {
+        Self {
+            source: Source::Local(net),
+            kept: Some(kept),
         }
     }
 
@@ -1467,6 +1482,7 @@ impl<'a> NetView<'a> {
                 },
                 resettable: remote.is_live(),
             },
+            kept: None,
         }
     }
 
@@ -1483,6 +1499,26 @@ impl<'a> NetView<'a> {
                 epoch,
                 resettable: outer.is_some_and(Net::is_resettable),
             },
+            kept: None,
+        }
+    }
+
+    /// The statuses of a net in process, in declaration order: as kept
+    /// since its last change ([`KeptStatuses`]), or asked of it now.
+    fn statuses(&self, net: &Net) -> std::sync::Arc<[TransitionStatus]> {
+        match self.kept {
+            Some(kept) => kept.of(net),
+            None => net.transition_statuses().into(),
+        }
+    }
+
+    /// The status of `transition` of a net in process, as
+    /// [`statuses`](NetView::statuses) tells it; `None` for one it does
+    /// not have.
+    fn status(&self, net: &Net, transition: TransitionId) -> Option<TransitionStatus> {
+        match self.kept {
+            Some(kept) => kept.of(net).get(transition.index() as usize).cloned(),
+            None => net.transition_status(transition),
         }
     }
 
@@ -1584,8 +1620,8 @@ impl<'a> NetView<'a> {
     /// `None` for one not enabled or not timed.
     pub(crate) fn enabled_since(&self, transition: TransitionId) -> Option<LaunchTime> {
         match self.source {
-            Source::Local(net) => net
-                .transition_status(transition)
+            Source::Local(net) => self
+                .status(net, transition)
                 .and_then(|status| status.enabled_since),
             Source::Mirror { net, .. } => net
                 .mirror
@@ -1600,9 +1636,7 @@ impl<'a> NetView<'a> {
     /// one not enabled, not timed, or whose timing failed.
     pub(crate) fn due(&self, transition: TransitionId) -> Option<LaunchTime> {
         match self.source {
-            Source::Local(net) => net
-                .transition_status(transition)
-                .and_then(|status| status.due),
+            Source::Local(net) => self.status(net, transition).and_then(|status| status.due),
             Source::Mirror { net, .. } => net.mirror.transition(transition).and_then(|t| t.due),
         }
     }
@@ -1613,8 +1647,8 @@ impl<'a> NetView<'a> {
     /// the remote net's `timing_failed`.
     pub(crate) fn timing_failed(&self, transition: TransitionId) -> bool {
         match self.source {
-            Source::Local(net) => net
-                .transition_status(transition)
+            Source::Local(net) => self
+                .status(net, transition)
                 .is_some_and(|status| status.timing_failed),
             Source::Mirror { net, .. } => net
                 .mirror
@@ -1648,9 +1682,9 @@ impl<'a> NetView<'a> {
         };
         let reading = clock.reading(now);
         let dues: Vec<LaunchTime> = match self.source {
-            Source::Local(net) => net
-                .transition_statuses()
-                .into_iter()
+            Source::Local(net) => self
+                .statuses(net)
+                .iter()
                 .filter_map(|status| status.due)
                 .collect(),
             Source::Mirror { net, .. } => net
@@ -1918,9 +1952,9 @@ impl<'a> NetView<'a> {
     pub fn transitions(&self) -> Vec<TransitionSummary> {
         match self.source {
             Source::Local(net) => {
-                let statuses = net.transition_statuses();
+                let statuses = self.statuses(net);
                 net.transitions()
-                    .zip(&statuses)
+                    .zip(statuses.iter())
                     .map(|((id, info), status)| transition_summary(id, info, status))
                     .collect()
             }
@@ -1933,7 +1967,7 @@ impl<'a> NetView<'a> {
         match self.source {
             Source::Local(net) => {
                 let (id, info) = net.transitions().find(|(t, _)| *t == id)?;
-                let status = net.transition_status(id)?;
+                let status = self.status(net, id)?;
                 Some(transition_summary(id, info, &status))
             }
             Source::Mirror { net, .. } => net.mirror.transition_summary(id),
@@ -2565,8 +2599,8 @@ impl<'a> NetView<'a> {
     /// status's `waiting_for_free_token`, [`Net::transition_status`]).
     pub fn is_waiting_for_free_token(&self, transition: TransitionId) -> bool {
         match self.source {
-            Source::Local(net) => net
-                .transition_status(transition)
+            Source::Local(net) => self
+                .status(net, transition)
                 .is_some_and(|status| status.waiting_for_free_token),
             Source::Mirror { net, .. } => net
                 .mirror
@@ -2657,7 +2691,7 @@ impl<'a> NetView<'a> {
     /// notifications said.
     pub fn enabled(&self) -> Vec<TransitionId> {
         match self.source {
-            Source::Local(net) => local_enabled(net),
+            Source::Local(net) => ids_where(&self.statuses(net), |status| status.enabled),
             Source::Mirror { net, .. } => net.mirror.enabled(),
         }
     }
@@ -2680,7 +2714,7 @@ impl<'a> NetView<'a> {
     /// enabled, due by then, and neither outranked nor failed.
     pub(crate) fn firable_at(&self, now: std::time::SystemTime) -> Vec<TransitionId> {
         match self.source {
-            Source::Local(net) => local_firable(net),
+            Source::Local(net) => ids_where(&self.statuses(net), |status| status.firable),
             Source::Mirror { net, .. } => {
                 let reading = self.reading_at(now);
                 self.enabled()
@@ -2719,8 +2753,8 @@ impl<'a> NetView<'a> {
     /// §5.2), so a remote net's is `None` for both.
     pub fn priority_of(&self, transition: TransitionId) -> Option<f64> {
         match self.source {
-            Source::Local(net) => net
-                .transition_status(transition)
+            Source::Local(net) => self
+                .status(net, transition)
                 .and_then(|status| local_priority(net, transition, &status)),
             Source::Mirror { net, .. } => {
                 net.mirror.transition(transition).and_then(|t| t.priority)
@@ -2736,8 +2770,8 @@ impl<'a> NetView<'a> {
     /// `priority_failed`.
     pub(crate) fn priority_failed(&self, transition: TransitionId) -> bool {
         match self.source {
-            Source::Local(net) => net
-                .transition_status(transition)
+            Source::Local(net) => self
+                .status(net, transition)
                 .is_some_and(|status| status.priority_failed),
             Source::Mirror { net, .. } => net
                 .mirror
@@ -2762,8 +2796,8 @@ impl<'a> NetView<'a> {
                 .collect()
         };
         match self.source {
-            Source::Local(net) => ids(net
-                .transition_statuses()
+            Source::Local(net) => ids(self
+                .statuses(net)
                 .iter()
                 .map(|status| status.enabling_failed)
                 .collect()),
@@ -2782,8 +2816,8 @@ impl<'a> NetView<'a> {
     /// outranks.
     pub(crate) fn outranked_by(&self, transition: TransitionId) -> Option<Outranker> {
         match self.source {
-            Source::Local(net) => net
-                .transition_status(transition)
+            Source::Local(net) => self
+                .status(net, transition)
                 .and_then(|status| local_outranker(net, &status)),
             Source::Mirror { net, .. } => net
                 .mirror
@@ -2889,9 +2923,12 @@ fn pick<'a>(
     views: Option<&'a LocalViews>,
 ) -> NetView<'a> {
     match (local, remote) {
-        (Some(local), None) => views
-            .and_then(|views| views.canvas_net_view(&local.0))
-            .unwrap_or_else(|| NetView::of_local(&local.0)),
+        (Some(local), None) => match views {
+            Some(views) => views
+                .canvas_net_view(&local.0)
+                .unwrap_or_else(|| views.outer_view(&local.0)),
+            None => NetView::of_local(&local.0),
+        },
         (None, Some(remote)) => NetView::of_remote(remote),
         (None, None) => panic!("{NO_SOURCE}"),
         (Some(_), Some(_)) => panic!("{BOTH_SOURCES}"),
@@ -3234,18 +3271,6 @@ fn mirror_firable(net: &Followed, transition: TransitionId, reading: LaunchTime)
     })
 }
 
-/// The firable transitions of a net in process, in declaration order, as a
-/// reader tells them ([`Net::transition_statuses`]): a transition whose
-/// priority function fails is not firable and holds nothing back.
-pub(crate) fn local_firable(net: &Net) -> Vec<TransitionId> {
-    net.transition_statuses()
-        .iter()
-        .enumerate()
-        .filter(|(_, status)| status.firable)
-        .filter_map(|(index, _)| u32::try_from(index).ok().map(TransitionId::new))
-        .collect()
-}
-
 /// What a net in process waits for, the library's answer
 /// ([`Net::waiting`]), or `None` where a guard or a filter the answer asks
 /// fails: the failure goes no further, as the Rust runner reads it, and the
@@ -3261,12 +3286,81 @@ pub(crate) fn local_waiting(net: &Net) -> Option<petritype::Waiting> {
 /// guard or a filter fails is not enabled, and the failure goes no further,
 /// where [`Net::enabled`] would let it go on.
 pub(crate) fn local_enabled(net: &Net) -> Vec<TransitionId> {
-    net.transition_statuses()
+    ids_where(&net.transition_statuses(), |status| status.enabled)
+}
+
+/// The transitions whose status `holds`, in declaration order.
+fn ids_where(
+    statuses: &[TransitionStatus],
+    holds: impl Fn(&TransitionStatus) -> bool,
+) -> Vec<TransitionId> {
+    statuses
         .iter()
         .enumerate()
-        .filter(|(_, status)| status.enabled)
+        .filter(|(_, status)| holds(status))
         .filter_map(|(index, _)| u32::try_from(index).ok().map(TransitionId::new))
         .collect()
+}
+
+/// The statuses of the net in process, kept for each change of it, so that
+/// every system that reads them, in a frame and in the frames while the net
+/// stands, shares one asking of the net ([`Net::transition_statuses`]).
+/// Each asking is a piece of work of the library's, in which a guard or a
+/// filter that failed before is asked again, its panic printed again, and
+/// a transition that reads external state is asked again. A change is a
+/// move of the net's version ([`Net::state_counter`]), which moves with
+/// every change of the net and of every net inside it; another net in its
+/// place; or its clock's reading coming to the next instant something is
+/// due at, as the statuses or [`Net::next_due`] tell it, a timed
+/// transition coming due or a transition that reads external state to be
+/// asked again. Kept beside the net, in [`LocalViews`], and read by every
+/// view of it the viewer's systems take ([`NetView::of_local_kept`]).
+#[derive(Debug, Default)]
+pub(crate) struct KeptStatuses(std::sync::Mutex<Option<Kept>>);
+
+/// Statuses kept, and the change they stand until.
+#[derive(Debug)]
+struct Kept {
+    /// The net they are of.
+    net: petritype::NetId,
+    /// Its version when they were read.
+    version: u64,
+    /// The first instant after the reading they were read at that
+    /// something is due at; `None` where nothing is due later.
+    until: Option<LaunchTime>,
+    statuses: std::sync::Arc<[TransitionStatus]>,
+}
+
+impl KeptStatuses {
+    /// The statuses of `net`, as kept since its last change, or read now.
+    fn of(&self, net: &Net) -> std::sync::Arc<[TransitionStatus]> {
+        let mut kept = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reading = net.now();
+        if let Some(kept) = kept.as_ref().filter(|kept| {
+            kept.net == net.id()
+                && kept.version == net.state_counter()
+                && kept.until.is_none_or(|until| reading < until)
+        }) {
+            return std::sync::Arc::clone(&kept.statuses);
+        }
+        let statuses: std::sync::Arc<[TransitionStatus]> = net.transition_statuses().into();
+        let until = statuses
+            .iter()
+            .filter_map(|status| status.due)
+            .chain(net.next_due())
+            .filter(|due| *due > reading)
+            .min();
+        *kept = Some(Kept {
+            net: net.id(),
+            version: net.state_counter(),
+            until,
+            statuses: std::sync::Arc::clone(&statuses),
+        });
+        statuses
+    }
 }
 
 /// The template that built a net in process, which the core keeps only
@@ -3366,7 +3460,11 @@ impl NetReader<'_> {
     ///
     /// If there is no source, or two.
     pub fn outer(&self) -> NetView<'_> {
-        pick_outer(self.local.as_deref(), self.remote.as_deref())
+        pick_outer(
+            self.local.as_deref(),
+            self.remote.as_deref(),
+            self.views.as_deref(),
+        )
     }
 
     /// Whether the canvas shows the outer net, so that the outer net's ids
@@ -3376,14 +3474,22 @@ impl NetReader<'_> {
     }
 }
 
-/// A view of the outer net of whichever source is present.
+/// A view of the outer net of whichever source is present, a net in
+/// process's read through the statuses `views` keeps of it.
 ///
 /// # Panics
 ///
 /// If neither or both are.
-fn pick_outer<'a>(local: Option<&'a NetRes>, remote: Option<&'a RemoteNet>) -> NetView<'a> {
+fn pick_outer<'a>(
+    local: Option<&'a NetRes>,
+    remote: Option<&'a RemoteNet>,
+    views: Option<&'a LocalViews>,
+) -> NetView<'a> {
     match (local, remote) {
-        (Some(local), None) => NetView::of_local(&local.0),
+        (Some(local), None) => match views {
+            Some(views) => views.outer_view(&local.0),
+            None => NetView::of_local(&local.0),
+        },
         (None, Some(remote)) => NetView::of_outer(remote),
         (None, None) => panic!("{NO_SOURCE}"),
         (Some(_), Some(_)) => panic!("{BOTH_SOURCES}"),
@@ -3463,7 +3569,11 @@ impl NetEvents<'_> {
     ///
     /// If there is no source, or two.
     pub fn outer(&self) -> NetView<'_> {
-        pick_outer(self.local.as_deref(), self.remote.as_deref())
+        pick_outer(
+            self.local.as_deref(),
+            self.remote.as_deref(),
+            self.views.as_deref(),
+        )
     }
 
     /// Presses the outer net's control named `control` with `value`, the
