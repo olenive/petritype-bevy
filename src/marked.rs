@@ -752,8 +752,10 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
                 .plain(format!(" waits for a thread: {why}"))
         }
         NetError::FunctionStillRunning(running) => {
+            // Around the net asked, beside it in the tree, or in a net it
+            // replaced, as the library says it.
             let place = if running.around {
-                Marked::of_plain(" in a net around this one")
+                Marked::of_plain(" (outside this net and the nets inside it)")
             } else {
                 in_net(&way(&running.path)?)
             };
@@ -1008,6 +1010,81 @@ mod tests {
         );
         gate.open();
         net.wait(&[firing]).expect("Grab lands");
+    }
+
+    /// A launch in a subnet refused while a function abandoned outside it,
+    /// in its sibling or in the net around, has not returned, is composed
+    /// saying that function is outside the net asked and the nets inside
+    /// it, as the library says: it is in no net around the sibling.
+    #[test]
+    fn a_function_abandoned_outside_the_net_asked_is_said_to_be_outside_it() {
+        use petritype::{Lent, NetBuilder, TakeArc, TransitionId};
+        for name in ["Work", "Own"] {
+            let gate = crate::gate::Gate::default();
+            let room = |held: Option<crate::gate::Gate>| -> (Net, TransitionId) {
+                let mut b = NetBuilder::new();
+                let jobs = b.place::<u32>("Jobs");
+                b.seed(jobs, [1]);
+                let work = b
+                    .transition(
+                        "Work",
+                        (TakeArc::new(jobs).named("job"),),
+                        (),
+                        move |_: Lent<u32>| {
+                            if let Some(held) = &held {
+                                held.wait();
+                            }
+                        },
+                    )
+                    .id();
+                (b.build().expect("a room"), work)
+            };
+            let (working, work) = room(Some(gate.clone()));
+            let (idle, other) = room(None);
+            let mut b = NetBuilder::new();
+            let first = b.subnet_place("First", working);
+            let second = b.subnet_place("Second", idle);
+            let jobs = b.place::<u32>("Jobs");
+            b.seed(jobs, [1]);
+            let held = gate.clone();
+            let own = b
+                .transition(
+                    "Own",
+                    (TakeArc::new(jobs).named("job"),),
+                    (),
+                    move |_: Lent<u32>| held.wait(),
+                )
+                .id();
+            let mut net = b.build().expect("a house");
+            if name == "Work" {
+                net.subnet_scope(first.id(), |room| room.fire(work))
+                    .expect("the first room")
+                    .expect("Work launches");
+            } else {
+                net.fire(own).expect("Own launches");
+            }
+            net.cancel_in_flight();
+            let refused = net
+                .subnet_scope(second.id(), |room| room.fire(other))
+                .expect("the second room")
+                .expect_err("refused for the function");
+            assert!(
+                matches!(&refused, NetError::FunctionStillRunning(running) if running.around),
+                "{name}: {refused}"
+            );
+            let asked = net.subnet(second.id()).expect("the second room");
+            assert_eq!(
+                refusal_line(&net, asked, &refused)
+                    .expect("composed")
+                    .text(),
+                format!(
+                    "nothing launches until the function of firing 1 of {name} (outside this \
+                     net and the nets inside it) returns"
+                ),
+                "{name}"
+            );
+            gate.open();
+        }
     }
 
     /// A refusal of a net in process that says why a transition cannot

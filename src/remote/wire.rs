@@ -3423,8 +3423,9 @@ pub(crate) enum Notification {
     ExecutionStopped {
         /// Why.
         reason: String,
-        /// The kind of failure, for a failure: Rust's `"error"`, or the
-        /// Python exception's class (§6.3).
+        /// The kind of failure, for a failure: Rust's `"error"`,
+        /// `"selection"` or `"panic"`, or the Python exception's class
+        /// (§6.3).
         #[serde(default)]
         error_type: Option<String>,
         /// The failure's text.
