@@ -1206,7 +1206,7 @@ fn style_rows(
     mut borders: Query<(&LegendWidget, &Interaction, &mut BorderColor)>,
     mut thumbs: Query<(&LegendThumb, &mut Node)>,
     mut texts: Query<(&LegendBoxText, &mut Text, &mut TextColor)>,
-    mut lit: Local<Option<(((u64, u64, usize), bool), Vec<RowLight>)>>,
+    mut lit: Local<Option<((crate::reader::EnabledKey, bool), Vec<RowLight>)>>,
 ) {
     let palette = theme.palette();
     let outer = net.outer();

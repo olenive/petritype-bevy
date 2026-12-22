@@ -175,7 +175,7 @@ impl Ready {
                 }
             } else if net.is_waiting_for_free_token(transition) {
                 waiting.insert(transition, WaitReason::FreeToken);
-            } else if net.is_waiting_for_thread(transition) {
+            } else if net.is_waiting_for_thread_at(transition, now) {
                 waiting.insert(transition, WaitReason::Thread);
             }
         }
@@ -713,5 +713,148 @@ mod tests {
             ],
             "held by a firing in flight"
         );
+    }
+
+    /// The loaded net's `enabled` telling its `threads` alone, at `version`.
+    fn tell_threads(handle: &crate::remote::ScriptedHandle, threads: Value, version: u64) {
+        handle.push(
+            json!({"method": "enabled", "params": {"transitions": {}, "threads": threads,
+                                                    "marking_version": version,
+                                                    "running": false}})
+            .to_string(),
+        );
+    }
+
+    /// While the loaded net's `threads` says the system refuses a thread,
+    /// every firable transition whose function runs on a thread waits for
+    /// one, drawn waiting and said as one at the thread limit is, whatever
+    /// its own entry says; an inline function, and a transition that is
+    /// not firable, do not. A state says it, and the loaded net's `enabled`,
+    /// carrying `threads` alone, begins and ends it. The inspector says it
+    /// beside what is in use.
+    #[test]
+    fn while_the_system_refuses_a_thread_each_firable_function_on_one_waits() {
+        use TransitionState::{Enabled, Idle, Waiting};
+        let mut refusing = state(
+            [json!(0.0), json!(0.0), json!(0.0)],
+            [
+                told(true, false, true, None),
+                told(true, false, true, None),
+                told(false, false, false, None),
+            ],
+        );
+        refusing["topology"]["transitions"][1]["runs"] = json!("inline");
+        refusing["threads"] = json!({"limit": 4, "in_use": [[1, 1]], "refused": true});
+        let (mut remote, handle) = live_on(refusing);
+        let ids: Vec<TransitionId> = (0..3).map(TransitionId::new).collect();
+        let drawn = |remote: &crate::remote::RemoteNet| {
+            let view = NetView::of_remote(remote);
+            let ready = Ready::of(&view);
+            let said: Vec<Option<String>> = ids
+                .iter()
+                .map(|&id| reason(&view, id).map(|why| why.to_string()))
+                .collect();
+            (states(&view, &ready, &ids), said)
+        };
+        let thread = Some("waiting for a thread".to_string());
+        assert_eq!(
+            drawn(&remote),
+            (
+                vec![Waiting, Enabled, Idle],
+                vec![thread.clone(), None, None]
+            ),
+            "as the state says"
+        );
+        let threads = NetView::of_remote(&remote)
+            .thread_limit()
+            .expect("the state says");
+        assert_eq!(
+            crate::inspector::thread_limit_rows(&threads),
+            [
+                "threads: 1 of 4 in use",
+                "functions on threads: 1 at 1 per thread",
+                "the system refuses a thread"
+            ]
+        );
+
+        tell_threads(&handle, json!({"limit": 4, "in_use": []}), 3);
+        remote.pump();
+        assert_eq!(
+            drawn(&remote),
+            (vec![Enabled, Enabled, Idle], vec![None, None, None]),
+            "the refusal ended"
+        );
+        assert_eq!(
+            crate::inspector::thread_limit_rows(
+                &NetView::of_remote(&remote).thread_limit().expect("said")
+            ),
+            ["threads: 0 of 4 in use"]
+        );
+        tell_threads(
+            &handle,
+            json!({"limit": 4, "in_use": [], "refused": true}),
+            3,
+        );
+        remote.pump();
+        assert_eq!(
+            drawn(&remote),
+            (vec![Waiting, Enabled, Idle], vec![thread, None, None]),
+            "the refusal begun again"
+        );
+    }
+
+    /// A net inside the loaded one goes by the loaded net's word on the
+    /// system's refusal of a thread, its `enabled` included, since its own
+    /// entries are not told again when the refusal alone changes: its
+    /// firable `Sit`, on a thread, waits for one while the refusal holds,
+    /// and is lit once it ends, its state read once only.
+    #[test]
+    fn a_net_inside_waits_for_a_thread_while_the_loaded_net_says_one_is_refused() {
+        use crate::remote::testing::{CABIN, cabin, city, transition_state};
+        use petritype::{PlaceId, TokenId};
+        let (mut remote, handle) = live_on(city(1));
+        let view = remote
+            .open_inner(PlaceId::new(0), TokenId::new(1))
+            .expect("the cabin opens");
+        let mut inside = cabin(1);
+        inside["transitions"] = json!({"Sit": transition_state(1)});
+        assert_eq!(inside["nested_id"], json!(CABIN));
+        crate::remote::testing::answer(&handle, inside);
+        remote.pump();
+        let sit = TransitionId::new(0);
+        let drawn = |remote: &crate::remote::RemoteNet| {
+            let net = remote.inner_net_view(view).expect("the cabin's view");
+            let ready = Ready::of(&net);
+            let said = reason(&net, sit).map(|why| why.to_string());
+            (states(&net, &ready, &[sit])[0], said, net.enabled_key())
+        };
+        let (state, said, before) = drawn(&remote);
+        assert_eq!((state, said), (TransitionState::Enabled, None));
+
+        tell_threads(
+            &handle,
+            json!({"limit": 4, "in_use": [], "refused": true}),
+            3,
+        );
+        remote.pump();
+        let (state, said, refusing) = drawn(&remote);
+        assert_eq!(
+            (state, said.as_deref()),
+            (TransitionState::Waiting, Some("waiting for a thread"))
+        );
+        assert_ne!(refusing, before, "what is drawn is worked out again");
+        assert!(
+            remote
+                .inner_net_view(view)
+                .and_then(|net| net.thread_limit())
+                .is_some_and(|threads| threads.refused),
+            "the inspector of the cabin says it"
+        );
+
+        tell_threads(&handle, json!({"limit": 4, "in_use": []}), 3);
+        remote.pump();
+        let (state, said, _) = drawn(&remote);
+        assert_eq!((state, said), (TransitionState::Enabled, None));
+        assert!(handle.sent_requests().is_empty(), "nothing read again");
     }
 }

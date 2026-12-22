@@ -108,13 +108,14 @@ panel's and the inspector's widths; an app may insert its own, and
 `FitMargin` keeps room for an overlay of its own.
 
 The inspector describes the selection: with nothing selected, the net (its
-counts, whether it is encapsulated, the mode, the thread limit and what is
-in use); a place, its tokens and its arcs, each in words from what it
-declares; a transition, its guard, placement function, state and why it
-waits, its firings reserved (with a **Launch** button for the oldest), in
-flight and between tries, its last landing and failure; a token, its keys,
-label, its JSON with the `serde` feature, and the nets it holds; a subnet
-place, a port or a group. It changes the net in one way only: **Launch**.
+counts, whether it is encapsulated, the mode, the thread limit, what is in
+use and whether the system refuses a thread); a place, its tokens and its
+arcs, each in words from what it declares; a transition, its guard,
+placement function, state and why it waits, its firings reserved (with a
+**Launch** button for the oldest), in flight and between tries, its last
+landing and failure; a token, its keys, label, its JSON with the `serde`
+feature, and the nets it holds; a subnet place, a port or a group. It
+changes the net in one way only: **Launch**.
 `Selection`, `Inspector` and `FiringStats` are plain resources of
 `MirrorPlugin`, so they work, and are tested, without a window.
 
@@ -176,14 +177,15 @@ Firings in flight when a mode stops still land: every frame the viewer calls
 `Net::catch_up_deep`.
 
 A transition that could fire now is lit. One enabled and not launching
-(timed and not yet due, outranked, waiting for a free token or for a thread)
-is drawn *waiting*, with the reason on hover. One with a firing reserved, or
-between tries, and none in flight is drawn *reserved*, and the tokens that
-firing holds stay ringed in their places (`2 tokens (1 held)`). A transition
-function the net abandoned (out of time, or its firing cancelled) and that
-has not returned outlines its transition in the failure colour with `not
-returned` under it; until it returns the net launches nothing, and the
-controls that would launch are dim and say why.
+(timed and not yet due, outranked, waiting for a free token, or for a thread
+at the thread limit or while the system refuses one) is drawn *waiting*,
+with the reason on hover. One with a firing reserved, or between tries, and
+none in flight is drawn *reserved*, and the tokens that firing holds stay
+ringed in their places (`2 tokens (1 held)`). A transition function the net
+abandoned (out of time, or its firing cancelled) and that has not returned
+outlines its transition in the failure colour with `not returned` under it;
+until it returns the net launches nothing, and the controls that would
+launch are dim and say why.
 
 Under its name a transition's box has a row for each thing it declares away
 from the default, as petritype-dot's drawing has (`x3`, `batch 5..10`,

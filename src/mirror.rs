@@ -2438,7 +2438,7 @@ fn tick_place_flash(
 /// notifications as well.
 #[derive(Debug, Default)]
 struct ReadyCache {
-    key: Option<(Epoch, (u64, u64, usize))>,
+    key: Option<(Epoch, crate::reader::EnabledKey)>,
     ready: Ready,
 }
 
@@ -2479,7 +2479,7 @@ fn derive_transition_states(
 fn mark_held_tokens(
     mut commands: Commands,
     net: NetReader,
-    mut seen: Local<Option<(u64, u64, usize)>>,
+    mut seen: Local<Option<crate::reader::EnabledKey>>,
     tokens: Query<(Entity, &TokenView, Option<&HeldMark>), Without<InPane>>,
     fresh: Query<(), (Added<TokenView>, Without<InPane>)>,
 ) {

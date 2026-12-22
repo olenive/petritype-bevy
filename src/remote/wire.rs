@@ -2248,8 +2248,9 @@ pub(crate) struct Waiting {
 }
 
 /// The loaded net's thread limit (protocol §5, §6.3): how many threads the
-/// calls may use at once, and what the calls in flight on threads use,
-/// counted over the loaded net and every net inside it.
+/// calls may use at once, what the calls in flight on threads use, counted
+/// over the loaded net and every net inside it, and whether the system
+/// refuses a thread in that tree.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct ThreadLimit {
     /// The thread limit `load` set.
@@ -2258,6 +2259,22 @@ pub(crate) struct ThreadLimit {
     /// `per_thread`, each with `count` above 0; empty when no call is on a
     /// thread.
     pub(crate) in_use: Vec<(u64, u64)>,
+    /// Whether the system refuses a thread: written `true` while it does,
+    /// and left out otherwise ([`only_true`]).
+    #[serde(default, deserialize_with = "only_true")]
+    pub(crate) refused: bool,
+}
+
+/// Reads a field the protocol writes only as `true` and leaves out
+/// otherwise, refusing `false`, as both runners refuse it.
+fn only_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(true)
+    } else {
+        Err(de::Error::custom(
+            "`refused: false`, which the protocol never writes: `refused` is `true` or left out",
+        ))
+    }
 }
 
 impl Enabling {
@@ -4443,6 +4460,7 @@ mod tests {
             ThreadLimit {
                 limit: 4,
                 in_use: vec![(1, 2), (10, 3)],
+                refused: false,
             }
         );
         state.as_object_mut().unwrap().remove("threads");
@@ -4454,6 +4472,56 @@ mod tests {
         state["threads"] = json!({"threads": 4, "in_use": []});
         let refused = decode::<State>("get_state", state).expect_err("refused");
         assert!(refused.contains("`limit`"), "the old inner name: {refused}");
+    }
+
+    /// `threads` says while the system refuses a thread, `refused: true`,
+    /// in a state and in an `enabled` that may carry nothing else; absent,
+    /// it does not. `false`, which the protocol never writes, is refused
+    /// naming the field, as both runners refuse it: the state is not read
+    /// and the line is skipped.
+    #[test]
+    fn threads_say_while_the_system_refuses_a_thread() {
+        let mut state = crate::remote::testing::city(0);
+        state["threads"] = json!({"limit": 2, "in_use": [[1, 1]], "refused": true});
+        let read: State = decode("get_state", state.clone()).expect("the state reads");
+        assert_eq!(
+            read.threads,
+            ThreadLimit {
+                limit: 2,
+                in_use: vec![(1, 1)],
+                refused: true,
+            }
+        );
+        state["threads"] = json!({"limit": 2, "in_use": [[1, 1]]});
+        let read: State = decode("get_state", state.clone()).expect("the state reads");
+        assert!(!read.threads.refused, "absent, it does not");
+        state["threads"]["refused"] = json!(false);
+        let refused = decode::<State>("get_state", state).expect_err("refused");
+        assert!(refused.contains("`refused`"), "{refused}");
+
+        let begins = notification(
+            r#"{"method":"enabled","params":{"transitions":{},
+                "threads":{"limit":2,"in_use":[[1,1]],"refused":true},
+                "marking_version":8,"running":false}}"#,
+        );
+        assert_eq!(
+            begins,
+            Notification::Enabled {
+                transitions: BTreeMap::new(),
+                threads: Some(ThreadLimit {
+                    limit: 2,
+                    in_use: vec![(1, 1)],
+                    refused: true,
+                }),
+                marking_version: 8,
+                running: false,
+            },
+            "the refusal alone"
+        );
+        let line = r#"{"method":"enabled","params":{"transitions":{},
+            "threads":{"limit":2,"in_use":[],"refused":false},
+            "marking_version":9,"running":false}}"#;
+        assert!(parse_line(line).is_none(), "skipped");
     }
 
     /// `enabled` tells, by name, each transition whose enabling degree,
@@ -4511,6 +4579,7 @@ mod tests {
                 threads: Some(ThreadLimit {
                     limit: 4,
                     in_use: vec![(1, 2), (10, 3)],
+                    refused: false,
                 }),
                 marking_version: 8,
                 running: false,

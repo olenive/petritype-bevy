@@ -602,7 +602,10 @@ are kept out of every net inside it (protocol §5.1, §12.7).
   now is lit; one enabled and not launching, for whatever reason, is drawn
   *waiting*, with the reason on hover and in the inspector. One look for
   every reason: a look per reason would need a legend. Who outranks is the
-  library's answer, or the wire's.
+  library's answer, or the wire's. While the system refuses a thread, every
+  firable transition on a thread waits for one, in every net of the tree;
+  a remote net inside reads the thread limit and the refusal from the
+  loaded net's, since only the loaded net's `enabled` tells them anew.
 - **The caption** under the drawing says how the net settles a tie where it
   departs from the default, as petritype-dot's does.
 

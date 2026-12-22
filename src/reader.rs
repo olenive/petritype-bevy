@@ -900,10 +900,11 @@ impl AbandonedFiring {
 }
 
 /// A net's thread limit (protocol §5, §6.3): how many threads the
-/// transition functions of its firings may use at once, and what the calls
-/// in flight on threads use now. A call uses `1 / per_thread` of a thread
-/// from its launch until it lands or fails; an inline or async function
-/// uses none.
+/// transition functions of its firings may use at once, what the calls in
+/// flight on threads use now, and whether the system refuses a thread. A
+/// call uses `1 / per_thread` of a thread from its launch until it lands or
+/// fails; an inline or async function uses none. All three are the tree's:
+/// the outermost net's and every net's inside it alike.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct ThreadLimit {
@@ -912,12 +913,29 @@ pub struct ThreadLimit {
     /// What is in use: how many calls are in flight at each `per_thread`,
     /// in ascending `per_thread`, none at 0.
     pub in_use: Vec<(u32, u64)>,
+    /// Whether the system refused a thread to a launch while a call counted,
+    /// and no call's share has been given back since: until one is, every
+    /// firable transition whose function runs on a thread waits for one,
+    /// whatever is in use ([`Net::thread_refused`], or the wire's
+    /// `threads.refused`).
+    pub refused: bool,
 }
 
 impl ThreadLimit {
-    /// The thread limit `limit`, with `in_use` in use.
+    /// The thread limit `limit`, with `in_use` in use, and no thread
+    /// refused.
     pub fn new(limit: u64, in_use: Vec<(u32, u64)>) -> Self {
-        Self { limit, in_use }
+        Self {
+            limit,
+            in_use,
+            refused: false,
+        }
+    }
+
+    /// The same, with the system refusing a thread or not, as `refused`
+    /// says.
+    pub fn with_refused(self, refused: bool) -> Self {
+        Self { refused, ..self }
     }
 
     /// How many threads are in use: each call counts `1 / per_thread`.
@@ -938,9 +956,15 @@ impl ThreadLimit {
                 .into_iter()
                 .map(|(per_thread, calls)| (per_thread.get(), calls))
                 .collect(),
+            refused: net.thread_refused(),
         }
     }
 }
+
+/// What moves whenever the enabled or the firable set of a net may have
+/// ([`NetView::enabled_key`]), so that what is worked out from them is
+/// worked out again.
+pub(crate) type EnabledKey = (u64, u64, usize, bool);
 
 /// An arc's filter, as every source can describe it (protocol §13.2): the
 /// core's [`Filter`], with a designer's filter and a filter over all kept by
@@ -1470,20 +1494,26 @@ impl<'a> NetView<'a> {
         }
     }
 
-    /// A number that moves whenever the enabled or the firable set may
+    /// A key that moves whenever the enabled or the firable set may
     /// have: the version for a net in process, which recomputes the set
     /// from its guards, and the version together with the `enabled`
     /// notifications for a remote one, which is told the set; and with
     /// either, how many timed transitions the clock's reading has brought
     /// due ([`dues_passed`](NetView::dues_passed)), since one comes due
-    /// with no event.
-    pub(crate) fn enabled_key(&self) -> (u64, u64, usize) {
+    /// with no event, and whether the system refuses a thread
+    /// ([`thread_refused`](NetView::thread_refused)), which a net inside
+    /// the loaded one is not told by its own lines.
+    pub(crate) fn enabled_key(&self) -> EnabledKey {
         let passed = self.dues_passed(crate::clock::now());
+        let refused = self.thread_refused();
         match self.source {
-            Source::Local(net) => (net.state_counter(), 0, passed),
-            Source::Mirror { net, .. } => {
-                (net.mirror.marking_version, net.mirror.enabled_stamp, passed)
-            }
+            Source::Local(net) => (net.state_counter(), 0, passed, refused),
+            Source::Mirror { net, .. } => (
+                net.mirror.marking_version,
+                net.mirror.enabled_stamp,
+                passed,
+                refused,
+            ),
         }
     }
 
@@ -2526,27 +2556,61 @@ impl<'a> NetView<'a> {
     }
 
     /// Whether the transition waits for a thread: firable, its tokens
-    /// free, and its transition function does not fit the thread limit
-    /// ([`Net::is_waiting_for_thread`], or the remote net's
-    /// `waiting_for_thread`).
+    /// free, and its transition function does not fit the thread limit, or
+    /// runs on a thread while the system refuses one
+    /// ([`Net::is_waiting_for_thread`], which says both; or the remote
+    /// net's `waiting_for_thread`, and the loaded net's `threads.refused`).
     pub fn is_waiting_for_thread(&self, transition: TransitionId) -> bool {
+        self.is_waiting_for_thread_at(transition, crate::clock::now())
+    }
+
+    /// Whether the transition waits for a thread at `now`, the viewer's own
+    /// time ([`is_waiting_for_thread`](NetView::is_waiting_for_thread)). A
+    /// remote net's entry says what its net told last, which in a net
+    /// inside the loaded one is not told again when the refusal alone
+    /// changes (protocol §5.2), so while the system refuses a thread every
+    /// transition firable at `now` whose function runs on a thread, its
+    /// tokens free, waits for one here, whatever its entry says.
+    pub(crate) fn is_waiting_for_thread_at(
+        &self,
+        transition: TransitionId,
+        now: std::time::SystemTime,
+    ) -> bool {
         match self.source {
             Source::Local(net) => net.is_waiting_for_thread(transition),
-            Source::Mirror { net, .. } => net
-                .mirror
-                .transition(transition)
-                .is_some_and(|t| t.waiting_for_thread),
+            Source::Mirror { net, .. } => net.mirror.transition(transition).is_some_and(|t| {
+                t.waiting_for_thread
+                    || (t.runs == Some(petritype::Runs::Thread)
+                        && !t.waiting_for_free_token
+                        && self.thread_refused()
+                        && mirror_firable(net, transition, self.reading_at(now)))
+            }),
         }
     }
 
-    /// The thread limit and the threads in use: a net in process's own
-    /// ([`ThreadLimit::of_net`]), or as the remote net's last state and
-    /// `enabled` said, `None` before a state has said.
+    /// The thread limit, the threads in use and whether the system refuses
+    /// a thread, which are the tree's: a net in process's
+    /// ([`ThreadLimit::of_net`]), and a net inside one that of the net it
+    /// is inside, read now; a remote net's as the loaded net's last state
+    /// and `enabled` said, for a net inside it too, whose own state alone
+    /// tells them; `None` before a state has said.
     pub fn thread_limit(&self) -> Option<ThreadLimit> {
         match self.source {
             Source::Local(net) => Some(ThreadLimit::of_net(net)),
-            Source::Mirror { net, .. } => net.mirror.threads.clone(),
+            Source::Mirror {
+                remote, outer, net, ..
+            } => remote
+                .and_then(|remote| remote.outer().mirror.threads.clone())
+                .or_else(|| outer.map(ThreadLimit::of_net))
+                .or_else(|| net.mirror.threads.clone()),
         }
+    }
+
+    /// Whether the system refuses a thread in the net's tree, so that every
+    /// firable transition whose function runs on a thread waits for one
+    /// ([`ThreadLimit::refused`]).
+    pub fn thread_refused(&self) -> bool {
+        self.thread_limit().is_some_and(|threads| threads.refused)
     }
 
     /// The transition's priority as declared, a number or a function, or
@@ -2595,18 +2659,9 @@ impl<'a> NetView<'a> {
             Source::Local(net) => local_firable(net),
             Source::Mirror { net, .. } => {
                 let reading = self.reading_at(now);
-                let told = net.mirror.firable();
                 self.enabled()
                     .into_iter()
-                    .filter(|&transition| {
-                        told.contains(&transition)
-                            || net.mirror.transition(transition).is_some_and(|t| {
-                                t.due.is_some_and(|due| due <= reading)
-                                    && t.outranked_by.is_none()
-                                    && !t.priority_failed
-                                    && !t.timing_failed
-                            })
-                    })
+                    .filter(|&transition| mirror_firable(net, transition, reading))
                     .collect()
             }
         }
@@ -3102,6 +3157,19 @@ fn net_within(net: &Net, id: NetId) -> Option<&Net> {
                     .find_map(|(_, inner)| net_within(inner, id))
             })
         })
+    })
+}
+
+/// Whether a transition of a mirror, enabled, is firable at the clock's
+/// `reading`: as it was told, or a timed one the reading has brought due
+/// since, with no event to say so, neither outranked nor failed.
+fn mirror_firable(net: &Followed, transition: TransitionId, reading: LaunchTime) -> bool {
+    net.mirror.transition(transition).is_some_and(|t| {
+        t.firable
+            || (t.due.is_some_and(|due| due <= reading)
+                && t.outranked_by.is_none()
+                && !t.priority_failed
+                && !t.timing_failed)
     })
 }
 

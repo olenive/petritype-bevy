@@ -1406,9 +1406,10 @@ fn reach_text(reach: &ReachSummary) -> String {
 }
 
 /// What the panel says of a net's thread limit: how much of it is in use,
-/// `threads: 1.5 of 4 in use`, and, while a function runs on a thread, how
-/// many at each share of a thread, `functions on threads: 1 at 1 per
-/// thread, 2 at 4 per thread`.
+/// `threads: 1.5 of 4 in use`; while a function runs on a thread, how many
+/// at each share of a thread, `functions on threads: 1 at 1 per thread, 2
+/// at 4 per thread`; and while the system refuses a thread, so that every
+/// function on a thread waits for one, `the system refuses a thread`.
 pub(crate) fn thread_limit_rows(threads: &ThreadLimit) -> Vec<String> {
     let used = format!("{:.3}", threads.threads_in_use());
     let used = used.trim_end_matches('0').trim_end_matches('.');
@@ -1420,6 +1421,9 @@ pub(crate) fn thread_limit_rows(threads: &ThreadLimit) -> Vec<String> {
             .map(|(per_thread, calls)| format!("{calls} at {per_thread} per thread"))
             .collect();
         rows.push(format!("functions on threads: {}", shares.join(", ")));
+    }
+    if threads.refused {
+        rows.push("the system refuses a thread".to_string());
     }
     rows
 }

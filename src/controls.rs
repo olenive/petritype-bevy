@@ -1907,7 +1907,7 @@ fn waiting_said(words: &str) -> String {
 /// net's is what its wire last told ([`RemoteNet::waiting_at`]).
 #[derive(Default)]
 struct WaitingWords {
-    key: Option<(Epoch, (u64, u64, usize))>,
+    key: Option<(Epoch, crate::reader::EnabledKey)>,
     words: Option<String>,
     /// The instant the answer names, if any
     /// ([`NetWaits::at`](crate::waiting::NetWaits::at)).

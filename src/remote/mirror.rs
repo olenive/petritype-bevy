@@ -3917,6 +3917,7 @@ impl Mirror {
 
     /// The firable transitions, in declaration order, as the state and the
     /// `enabled` notifications since told them.
+    #[cfg(test)]
     pub(crate) fn firable(&self) -> Vec<TransitionId> {
         self.transitions
             .iter()
@@ -4397,6 +4398,7 @@ fn thread_limit_of(told: &wire::ThreadLimit) -> ThreadLimit {
             .map(|&(per_thread, calls)| (u32::try_from(per_thread).unwrap_or(u32::MAX), calls))
             .collect(),
     )
+    .with_refused(told.refused)
 }
 
 /// A transition's `auto_concurrency` or `per_thread`, `field`, as a whole
