@@ -115,9 +115,6 @@ const TIMEOUT: &str = "timeout";
 /// The code of a request a relay did not send, since enough requests
 /// already wait behind the transition function the net runs.
 const NET_BUSY: &str = "net_busy";
-/// The reason of an `execution_stopped` whose run stopped at rest with
-/// something to wait for, which its `waiting` says (protocol §6.3).
-const WAITING: &str = "waiting";
 
 /// Whether a line may change what the loaded net waits for, as the wire
 /// last told it (protocol §5 `waiting`): a change of any net of the tree, a
@@ -3025,7 +3022,7 @@ impl RemoteNet {
                 ..
             } => {
                 self.waiting = waiting
-                    .filter(|_| reason == WAITING)
+                    .filter(|_| reason == wire::WAITING_REASON)
                     .map(|waiting| *waiting);
                 self.revision += 1;
                 self.tell_next_due(next_due.as_deref());

@@ -3390,6 +3390,14 @@ mod tests {
             launch,
             "the stop without `switched_off` skipped"
         );
+        // A stop `waiting` that says nothing of what for is skipped too.
+        handle.push(
+            json!({"method": "execution_stopped", "params": {
+                "reason": "waiting", "marking_version": 3, "running": false}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(said(&remote), launch, "the stop without `waiting` skipped");
 
         let (transport, handle) = ScriptedTransport::new();
         let mut remote = RemoteNet::connect(transport, None, json!({}));

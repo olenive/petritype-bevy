@@ -5,7 +5,8 @@
 //! as both runners refuse it (protocol §2): a field always sent, and one
 //! always sent where the message itself says it is (a place's
 //! `serializable` but on a subnet place, an input arc's `count`, a step's
-//! `transition` where it fired, [`answer_lacks`]). A field the protocol
+//! `transition` where it fired, [`answer_lacks`], a stop's `waiting` where
+//! it stopped waiting, [`notification_lacks`]). A field the protocol
 //! may leave out defaults, unknown fields are ignored, a transition's
 //! `detail` is a free value, and a token's keys keep only the values a key
 //! may have (a string, a whole number, a boolean or a finite number with a
@@ -144,11 +145,33 @@ fn read_notification(method: &str, params: Value) -> Result<Option<Notification>
             return Ok(None);
         }
     }
+    if let Some(why) = notification_lacks(method, &params) {
+        return Err(why);
+    }
     let tagged = serde_json::json!({ "method": method, "params": params });
     serde_json::from_value(tagged)
         .map(Some)
         .map_err(|error| error.to_string())
 }
+
+/// The field a notification `method` lacks that the protocol always sends
+/// where the notification says it is, or `None`: what a stop whose reason
+/// is `waiting` waits for (§6.3, §7.2), which both runners send with it.
+fn notification_lacks(method: &str, params: &Value) -> Option<String> {
+    (method == "execution_stopped"
+        && params.get("reason").and_then(Value::as_str) == Some(WAITING_REASON)
+        && params.get("waiting").is_none_or(Value::is_null))
+    .then(|| {
+        format!(
+            "missing field `waiting`, which the protocol always sends with `reason: \
+             {WAITING_REASON:?}`"
+        )
+    })
+}
+
+/// The reason of an `execution_stopped` whose run stopped at rest with
+/// something to wait for, which its `waiting` says (§6.3).
+pub(super) const WAITING_REASON: &str = "waiting";
 
 /// The `event` of a `nested`: an object `{method, params}`, read as a line's
 /// notification is.
@@ -3435,7 +3458,8 @@ pub(crate) enum Notification {
         /// due in the loaded net's tree.
         #[serde(default)]
         next_due: Option<String>,
-        /// For `"waiting"`, what it waits for.
+        /// For `"waiting"`, what it waits for, always sent then
+        /// ([`notification_lacks`]).
         #[serde(default, deserialize_with = "checked_boxed")]
         waiting: Option<Box<Waiting>>,
         /// The version now.
@@ -7621,6 +7645,51 @@ mod tests {
         let mut odd = whole_waits().remove(4);
         odd["firing"] = json!("two");
         assert!(state_with(&odd).is_err(), "a firing is a number");
+    }
+
+    /// A stop whose reason is `waiting` always carries what the net waits
+    /// for (protocol §6.3, §7.2), as both runners send it: one without it,
+    /// or with `null`, is refused naming the field, and the line skipped,
+    /// as any message that lacks a field the protocol always sends (DESIGN
+    /// §4.1). A stop for any other reason needs none.
+    #[test]
+    fn a_stop_waiting_that_carries_no_wait_is_refused_naming_it() {
+        for waiting in [None, Some(Value::Null)] {
+            let mut params = json!({"reason": "waiting", "marking_version": 5, "running": false});
+            if let Some(waiting) = waiting {
+                params["waiting"] = waiting;
+            }
+            let refused =
+                read_notification("execution_stopped", params.clone()).expect_err("refused");
+            assert!(refused.contains("`waiting`"), "{refused}");
+            let line = json!({"method": "execution_stopped", "params": params});
+            assert_eq!(parse_line(&line.to_string()), None, "skipped");
+        }
+        let whole = json!({"reason": "waiting", "waiting": whole_waits().remove(4),
+                           "marking_version": 5, "running": false});
+        assert!(matches!(
+            read_notification("execution_stopped", whole),
+            Ok(Some(Notification::ExecutionStopped {
+                waiting: Some(_),
+                ..
+            }))
+        ));
+        for reason in [
+            "no_enabled_transitions",
+            "until_reached",
+            "transition_failed",
+        ] {
+            assert!(
+                matches!(
+                    read_notification(
+                        "execution_stopped",
+                        json!({"reason": reason, "marking_version": 5, "running": false})
+                    ),
+                    Ok(Some(Notification::ExecutionStopped { waiting: None, .. }))
+                ),
+                "{reason}"
+            );
+        }
     }
 
     /// A2. A timing of no shape refuses the topology, as both runners refuse
