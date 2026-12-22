@@ -3599,6 +3599,95 @@ mod tests {
     /// second argument, holds.
     type Settle<'a> = dyn FnMut(&mut RemoteNet, &str, &dyn Fn(&RemoteNet) -> bool) + 'a;
 
+    /// `Carried`, timed twenty seconds on, in the net of the token of
+    /// `Shelf`, a passive place that no run fires in.
+    fn shelf() -> petritype::Net {
+        use petritype::{Lent, Net, NetBuilder, Stepping, TakeArc, Timing};
+        let mut carried = NetBuilder::new();
+        let bell = carried.place::<u32>("Bell");
+        carried.seed(bell, [1]);
+        carried
+            .transition(
+                "Carried",
+                (TakeArc::new(bell).named("bell"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .inline()
+            .timing(Timing::after(Duration::from_secs(20)));
+        let mut b = NetBuilder::new();
+        let shelf = b.place_nested::<Net>("Shelf");
+        b.stepping(shelf, Stepping::Passive);
+        b.seed(shelf, [carried.build().expect("the net carried")]);
+        b.build().expect("a shelf")
+    }
+
+    /// A run given an instant, on a clock standing still, that stops at
+    /// something due by then that it could not bring about, `Carried` in a
+    /// passive place's net: the status line says it has been due since
+    /// then, composed from the fields, the same for the Rust runner's stop
+    /// and for the library's run in process, with each one's words on the
+    /// hover.
+    #[test]
+    fn a_run_given_an_instant_says_what_has_been_due_since() {
+        use crate::remote::testing::{EIGHT, live_carrying, stand_at_eight};
+        use petritype::drivers::{Limits, Mode, run};
+        let eight = crate::clock::parse(EIGHT).expect("an instant");
+        let until = eight + Duration::from_secs(60);
+        let line = "waiting: the clock: Carried has been due to fire since 08:00:20 (in Shelf/#0/)";
+
+        let mut twin = shelf();
+        stand_at_eight(&mut twin);
+        let limits = Limits {
+            until: Some(until),
+            ..Limits::default()
+        };
+        let summary = run(&mut twin, Mode::Sequential, limits).expect("the run");
+        let waiting = summary.waiting.expect("the run waits");
+        let petritype::Waiting::Clock(clock) = &waiting else {
+            panic!("the clock: {waiting:?}");
+        };
+        assert!(
+            clock.at <= twin.now(),
+            "at or before the reading: {waiting}"
+        );
+        let local =
+            crate::waiting::NetWaits::of_local(&twin, &waiting).said(twin.now(), WAITING_CHARS);
+        assert_eq!(local.line.text(), line, "in process");
+        assert!(
+            local
+                .sentence
+                .as_deref()
+                .is_some_and(|words| words.contains("has been due to fire since")),
+            "{local:?}"
+        );
+
+        let entry =
+            petritype_runner::NetEntry::new("shelf", |_: &petritype_runner::Params| Ok(shelf()));
+        let mut remote = live_carrying(vec![entry], "shelf");
+        remote
+            .request(
+                "start",
+                serde_json::json!({"until": "2026-12-14T08:01:00.000Z"}),
+            )
+            .expect("sent");
+        for _ in 0..5 {
+            remote.pump();
+        }
+        assert!(!remote.running(), "the run stopped");
+        let said = WaitingWords::default()
+            .of(&NetView::of_remote(&remote))
+            .cloned()
+            .expect("the stop says what the net waits for");
+        assert_eq!(said.line.text(), line, "the Rust runner's stop");
+        assert!(
+            said.sentence
+                .as_deref()
+                .is_some_and(|words| words.contains("has been due to fire since")),
+            "{said:?}"
+        );
+    }
+
     /// [`says_what_bakery_waits_for`] over the Rust runner's state machine
     /// in process, whose every answer comes at once.
     #[test]

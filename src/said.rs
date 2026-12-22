@@ -20,8 +20,8 @@
 use std::fmt;
 
 use petritype::{
-    Event, FreeTokenWaiting, HolderState, Net, NetError, NetId, PathStep, PressError, Waiting,
-    WaitingHolder,
+    Event, FreeTokenWaiting, HolderState, Net, NetError, NetId, NotEnabledReason, PathStep,
+    PressError, Waiting, WaitingHolder,
 };
 
 use crate::reader::local_template;
@@ -246,8 +246,9 @@ fn by_id(outer: &Net, id: NetId) -> Option<&Net> {
 /// reserved or in flight, to a transition that found no thread or no
 /// executor, or to an abandoned function; the net around `asked` whose
 /// transition holds it still; the net whose transition or firing has
-/// nothing to launch; and the way from `outer` to a transition due. None
-/// for a refusal that names no net.
+/// nothing to launch; the carried net with too little room for a reach;
+/// and the way from `outer` to a transition due. None for a refusal that
+/// names no net.
 fn refusal_nets<'a>(
     outer: &'a Net,
     asked: &'a Net,
@@ -265,6 +266,12 @@ fn refusal_nets<'a>(
         NetError::WaitWouldBlock(refused) => way_nets(asked, &refused.path),
         NetError::NetHeld(held) => one("of ", held.net).into_iter().collect(),
         NetError::NotReserved(refused) => one("of ", refused.net).into_iter().collect(),
+        NetError::NotEnabled { reason, .. } => match &**reason {
+            NotEnabledReason::NoRoomInCarriedNet { net, .. } => {
+                one("of ", *net).into_iter().collect()
+            }
+            _ => Vec::new(),
+        },
         NetError::DueFirst(due) => match way_to(outer, due.net).as_deref() {
             Some([only]) => vec![("in ", *only)],
             Some([first, .., last]) => vec![("in ", *last), ("inside ", *first)],
@@ -1026,6 +1033,97 @@ mod tests {
         }
     }
 
+    /// `Stop`, whose one token carries a bus built by `template` where one
+    /// is given, its port `Seats` full at a capacity of 1; and `Board`, which
+    /// would take a rider and the bus and seat the rider, its arc reaching
+    /// `Seats`, so that it has no room for it.
+    fn full_bus(template: Option<&'static str>) -> Net {
+        use petritype::{PassOn, Reach};
+        let bus = from(template, || {
+            let mut b = NetBuilder::new();
+            let seats = b.place::<String>("Seats");
+            b.port(seats);
+            b.capacity(seats, 1);
+            b.seed(seats, ["Cy".to_owned()]);
+            b.build().expect("a bus")
+        });
+        let mut b = NetBuilder::new();
+        let queue = b.place::<String>("Queue");
+        let stop = b.place_nested::<Net>("Stop");
+        let gone = b.place_nested::<Net>("Gone");
+        b.seed(queue, ["Ada".to_owned()]);
+        b.seed(stop, [bus]);
+        b.transition(
+            "Board",
+            (
+                TakeArc::new(queue).named("rider"),
+                TakeArc::new(stop)
+                    .reaching([Reach::new("Seats").passing_on("rider")])
+                    .named("bus"),
+            ),
+            (gone.named("bus").passing_on("bus"),),
+            |rider: Lent<String>, bus: Lent<Net>| -> Result<(PassOn<Net>,), NetError> {
+                let seats = bus.place_ref::<String>("Seats").expect("seats");
+                bus.net().put_lent(seats, rider)?;
+                Ok((bus.pass_on(),))
+            },
+        )
+        .inline();
+        b.build().expect("a stop")
+    }
+
+    /// A fire refused for want of room in a net a token carries names that
+    /// net as the wire does, in process as from the runner; and the status
+    /// line, composed from the refusal's fields, names it so too.
+    #[test]
+    fn no_room_in_a_carried_net_names_that_net_as_the_runner_does() {
+        for template in [None, Some("Bus")] {
+            let mut net = full_bus(template);
+            let mut runner = OnRunner::carrying(move || full_bus(template));
+            let local = wire_name(template, &carried(&NetView::of_local(&net), "Stop"));
+            let bus = wire_name(
+                template,
+                &carried(&NetView::of_remote(&runner.remote), "Stop"),
+            );
+            let stop = net.place_named("Stop").expect("Stop");
+            let token = net.tokens(stop).next().expect("the bus").0.get();
+            let full = |net: &str| {
+                format!(
+                    "transition \"Board\" is not enabled: no room in place \"Seats\" of {net}, \
+                     which token {token} of place \"Stop\" carries: it has room for 0 and the \
+                     firing needs 1"
+                )
+            };
+            let board = net.transition_named("Board").expect("Board");
+            let refused = net.fire(board).expect_err("the bus is full");
+            assert_eq!(
+                refusal(&net, &net, &refused),
+                full(&local),
+                "in process, {template:?}"
+            );
+            assert_eq!(
+                runner
+                    .answer("fire", json!({"transition": "Board"}))
+                    .map_err(|(_, message)| message),
+                Err(format!(
+                    "firing \"Board\" by name is refused: {}",
+                    full(&bus)
+                )),
+                "the runner, {template:?}"
+            );
+            assert_eq!(
+                crate::marked::refusal_said(&net, &net, &refused)
+                    .line
+                    .text(),
+                format!(
+                    "Board is not enabled: no room in Seats of {local}, which token {token} at \
+                     Stop carries, for 1: it has room for 0"
+                ),
+                "composed, {template:?}"
+            );
+        }
+    }
+
     /// A cart whose wheel's priority is no number, so that no choice can
     /// be made in the wheel's net.
     fn cart(template: Option<&'static str>) -> Net {
@@ -1245,7 +1343,7 @@ mod tests {
             assert_eq!(
                 PressAnswer::of_local(&net, "grab", &pressed).reason,
                 Some(format!(
-                    "transition \"Grab\" waits for a free token: the firing of transition \
+                    "transition \"Grab\" waits for a free token: firing 1 of transition \
                      \"Peek\" in {desk}, the subnet of place \"Desk\", reads a token it would \
                      take, until it lands, and a firing that takes a token needs it alone, and \
                      one being read is held, shared, until its firing lands. Fire it again once \

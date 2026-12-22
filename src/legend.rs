@@ -2285,7 +2285,7 @@ mod tests {
 
     /// A fire button whose transition would take only a token a firing in
     /// flight reads: the net refuses the press in the library's words,
-    /// naming the reader, and the status line says them with the button's
+    /// naming the reader's firing, and the status line says them with the button's
     /// label; once the reader lands, the press serves the car.
     #[test]
     fn a_press_refused_because_a_reader_holds_the_token_says_why() {
@@ -2339,7 +2339,7 @@ mod tests {
         let said = note(&app).expect("the refusal is noted");
         assert_eq!(
             said,
-            "Serve: Serve waits for a free token: a firing of Look reads a token it would take"
+            "Serve: Serve waits for a free token: firing 1 of Look reads a token it would take"
         );
         let sentence = press_sentence(&app).expect("on the hover");
         assert!(

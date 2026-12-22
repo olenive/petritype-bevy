@@ -5116,6 +5116,7 @@ mod tests {
                     name: name(),
                     capacity: 1,
                     held: 1,
+                    present: 1,
                     adding: 1,
                 },
                 NetError::TooFewTokens {
@@ -5173,6 +5174,8 @@ mod tests {
                     name: name(),
                     takes: true,
                     reader: None,
+                    firing: None,
+                    abandoned: None,
                     path: Vec::new(),
                     names: None,
                 },

@@ -9,7 +9,7 @@
 //! net's refusal among them, is shown as it is, all of it ordinary words.
 
 use bevy::prelude::Color;
-use petritype::{FiringId, HolderState, Net, NetError, NotEnabledReason, TokenUse};
+use petritype::{FailureKind, FiringId, HolderState, Net, NetError, NotEnabledReason, TokenUse};
 use serde_json::Value;
 
 use crate::clock::LaunchTime;
@@ -395,6 +395,9 @@ impl Told {
     /// The line the status line shows after `waiting: `, each instant
     /// written against `reading`, the net's clock's reading, as the viewer
     /// writes one; where it is comes last, so that a cut drops it first.
+    /// An instant at or before the reading, what a run given an instant
+    /// could not bring about, is said as due since then, as the library
+    /// says it.
     pub(crate) fn line(&self, reading: LaunchTime) -> Marked {
         match self {
             Told::Launch {
@@ -413,26 +416,44 @@ impl Told {
                 switched_off,
             } => {
                 let when = crate::clock::instant_words(*at, reading);
+                let past = *at <= reading;
+                // ` is due to ... at 08:00`, or ` has been due to ... since
+                // 08:00` for an instant past.
+                let (is, since) = if past {
+                    (" has been due", format!(" since {when}"))
+                } else {
+                    (" is due", format!(" at {when}"))
+                };
                 let line = Marked::of_plain("the clock: ");
                 let line = match what {
                     Due::Fire => line
                         .name(transition)
-                        .plain(" is due to ")
+                        .plain(format!("{is} to "))
                         .term("fire")
-                        .plain(format!(" at {when}")),
+                        .plain(since),
                     Due::Recheck => line
                         .name(transition)
-                        .plain(format!(" is due to be asked again at {when}")),
-                    Due::Try(firing) => line
-                        .plain("the next ")
-                        .term("try")
-                        .plain(" of ")
-                        .then(firing_of(Some(*firing), transition))
-                        .plain(format!(" at {when}")),
+                        .plain(format!("{is} to be asked again{since}")),
+                    Due::Try(firing) => {
+                        let line = line
+                            .plain("the next ")
+                            .term("try")
+                            .plain(" of ")
+                            .then(firing_of(Some(*firing), transition));
+                        if past {
+                            line.plain(format!("{is}{since}"))
+                        } else {
+                            line.plain(since)
+                        }
+                    }
                     Due::Deadline(firing) => {
                         let line = line
                             .then(firing_of(Some(*firing), transition))
-                            .plain(" reaches its ")
+                            .plain(if past {
+                                " reached its "
+                            } else {
+                                " reaches its "
+                            })
                             .term("net-time deadline")
                             .plain(format!(" at {when}"));
                         if *switched_off {
@@ -626,7 +647,7 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
             .plain(" is not ")
             .term("enabled")
             .plain(": ")
-            .then(not_enabled(reason)?),
+            .then(not_enabled(outer, reason)?),
         NetError::Outranked(outranked) => {
             let by = if outranked.in_flight {
                 Marked::of_plain("a ")
@@ -665,29 +686,45 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
         NetError::TokensBeingRead {
             name,
             reader,
+            firing,
+            abandoned,
             path,
             takes,
             ..
         } => {
-            let reader = match reader {
-                Some((_, reader)) => Marked::of_plain("a ")
+            let what = if *takes {
+                "a token it would take"
+            } else {
+                "a token its reset arc would be handed"
+            };
+            // The firing that holds the token, and how: it reads the token,
+            // or its function, abandoned, keeps it.
+            let holder = match reader {
+                Some((_, reader)) => {
+                    let holder =
+                        firing_of(firing.map(FiringId::get), reader).then(in_net(&way(path)?));
+                    match abandoned {
+                        Some(kind) => {
+                            Marked::of_plain("the function of ")
+                                .then(holder)
+                                .plain(format!(
+                                    ", abandoned when its firing {}, keeps {what}",
+                                    abandoned_how(*kind)
+                                ))
+                        }
+                        None => holder.plain(format!(" reads {what}")),
+                    }
+                }
+                None => Marked::of_plain("a ")
                     .term("firing")
-                    .plain(" of ")
-                    .name(reader)
-                    .then(in_net(&way(path)?)),
-                None => Marked::of_plain("a ").term("firing").plain(" around it"),
+                    .plain(format!(" around it reads {what}")),
             };
             Marked::default()
                 .name(name)
                 .plain(" waits for a ")
                 .term("free token")
                 .plain(": ")
-                .then(reader)
-                .plain(if *takes {
-                    " reads a token it would take"
-                } else {
-                    " reads a token its reset arc would be handed"
-                })
+                .then(holder)
         }
         NetError::CarrierBusy {
             name,
@@ -796,6 +833,16 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
     })
 }
 
+/// How a firing whose function the engine abandoned ended, as the library
+/// says it: `ran out of time`, `passed its deadline` or `was cancelled`.
+fn abandoned_how(kind: FailureKind) -> &'static str {
+    match kind {
+        FailureKind::TimedOut => "ran out of time",
+        FailureKind::DeadlinePassed => "passed its deadline",
+        _ => "was cancelled",
+    }
+}
+
 /// What the status line says of `error`, a refusal `asked`, a net of the
 /// tree `outer` heads, gave: the line composed from its fields, with the
 /// library's words as a runner sends them ([`refusal`](crate::said::refusal))
@@ -808,8 +855,9 @@ pub(crate) fn refusal_said(outer: &Net, asked: &Net, error: &NetError) -> Said {
     )
 }
 
-/// Why a transition is not enabled, after its name and `is not enabled: `.
-fn not_enabled(reason: &NotEnabledReason) -> Option<Marked> {
+/// Why a transition is not enabled, after its name and `is not enabled: `,
+/// a net of the tree `outer` heads named as the wire names it.
+fn not_enabled(outer: &Net, reason: &NotEnabledReason) -> Option<Marked> {
     Some(match reason {
         NotEnabledReason::SwitchedOff { reserved } => {
             let line = Marked::default().term("switched off");
@@ -848,15 +896,27 @@ fn not_enabled(reason: &NotEnabledReason) -> Option<Marked> {
         NotEnabledReason::NoRoomInCarriedNet {
             from_name,
             token,
+            net,
+            net_name,
             name,
             room,
             needs,
             ..
-        } => Marked::of_plain("no room in ")
-            .name(name)
-            .plain(format!(" of the net token {} at ", token.get()))
-            .name(from_name)
-            .plain(format!(" carries, for {needs}: it has room for {room}")),
+        } => {
+            // As the wire names the net; by the library's name for it where
+            // it is in no place of the tree.
+            let carried = match crate::said::net_by_id(outer, *net) {
+                Some(carried) => Marked::default().name(crate::said::wire_name(outer, carried)),
+                None => Marked::of_plain("net ").name(net_name),
+            };
+            Marked::of_plain("no room in ")
+                .name(name)
+                .plain(" of ")
+                .then(carried)
+                .plain(format!(", which token {} at ", token.get()))
+                .name(from_name)
+                .plain(format!(" carries, for {needs}: it has room for {room}"))
+        }
         _ => return None,
     })
 }
@@ -1063,6 +1123,127 @@ mod tests {
             said(&net, &refused),
             "Sell is not enabled: Stock keeps its minimum of 1, and would be left with 0 of the \
              1 present"
+        );
+    }
+
+    /// Something due on the clock at or before the clock's reading, what a
+    /// run given an instant could not bring about, is said as due since
+    /// then, as the library says it: each kind, in a net inside, the
+    /// instant at the reading and before it; one after it is said as due
+    /// then. Names and terms keep their marks.
+    #[test]
+    fn a_clock_wait_at_or_before_the_reading_says_it_has_been_due_since() {
+        use std::time::Duration;
+        let eight = petritype::SystemTime::UNIX_EPOCH + Duration::from_secs(8 * 3600);
+        let at = eight + Duration::from_secs(20);
+        let path = vec![PathStep::token("Shelf", "0", "")];
+        let line = |what: Due, reading: petritype::SystemTime| {
+            Told::Clock {
+                at,
+                what,
+                transition: "Carried".into(),
+                path: path.clone(),
+                switched_off: false,
+            }
+            .line(reading)
+        };
+        let later = at + Duration::from_secs(40);
+        for reading in [at, later] {
+            let fire = line(Due::Fire, reading);
+            assert_eq!(
+                fire.text(),
+                "the clock: Carried has been due to fire since 08:00:20 (in Shelf/#0/)"
+            );
+            assert_eq!(
+                pieces(&fire),
+                [
+                    ("the clock: ", Mark::Plain),
+                    ("Carried", Mark::Name),
+                    (" has been due to ", Mark::Plain),
+                    ("fire", Mark::Term),
+                    (" since 08:00:20 (in ", Mark::Plain),
+                    ("Shelf/#0/", Mark::Name),
+                    (")", Mark::Plain),
+                ]
+            );
+            assert_eq!(
+                line(Due::Recheck, reading).text(),
+                "the clock: Carried has been due to be asked again since 08:00:20 (in Shelf/#0/)"
+            );
+            assert_eq!(
+                line(Due::Try(3), reading).text(),
+                "the clock: the next try of firing 3 of Carried has been due since 08:00:20 (in \
+                 Shelf/#0/)"
+            );
+            assert_eq!(
+                line(Due::Deadline(3), reading).text(),
+                "the clock: firing 3 of Carried reached its net-time deadline at 08:00:20 (in \
+                 Shelf/#0/)"
+            );
+        }
+        assert_eq!(
+            line(Due::Fire, eight).text(),
+            "the clock: Carried is due to fire at 08:00:20 (in Shelf/#0/)"
+        );
+        assert_eq!(
+            line(Due::Deadline(3), eight).text(),
+            "the clock: firing 3 of Carried reaches its net-time deadline at 08:00:20 (in \
+             Shelf/#0/)"
+        );
+    }
+
+    /// A transition that waits for a free token another firing holds is
+    /// told with that firing, by its number, from the refusal's fields:
+    /// one that reads the token, in the net asked or a net inside it; one
+    /// whose function, abandoned, keeps it, with why it was abandoned; and
+    /// a firing of a net around, which the refusal cannot name.
+    #[test]
+    fn a_token_in_use_is_said_with_the_firing_that_holds_it() {
+        use petritype::{NetBuilder, TransitionId};
+        let net = NetBuilder::new().build().expect("a net");
+        let refused = |reader: Option<&str>, abandoned: Option<FailureKind>, takes: bool| {
+            let error = NetError::TokensBeingRead {
+                transition: TransitionId::new(1),
+                name: "Change".into(),
+                reader: reader.map(|name| (TransitionId::new(0), name.into())),
+                firing: reader.map(|_| FiringId::new(4)),
+                abandoned,
+                path: Vec::new(),
+                names: None,
+                takes,
+            };
+            refusal_line(&net, &net, &error).expect("composed").text()
+        };
+        assert_eq!(
+            refused(Some("Look"), None, true),
+            "Change waits for a free token: firing 4 of Look reads a token it would take"
+        );
+        assert_eq!(
+            refused(Some("Look"), None, false),
+            "Change waits for a free token: firing 4 of Look reads a token its reset arc would \
+             be handed"
+        );
+        for (kind, how) in [
+            (FailureKind::TimedOut, "ran out of time"),
+            (FailureKind::DeadlinePassed, "passed its deadline"),
+            (FailureKind::Cancelled, "was cancelled"),
+        ] {
+            assert_eq!(
+                refused(Some("Look"), Some(kind), true),
+                format!(
+                    "Change waits for a free token: the function of firing 4 of Look, abandoned \
+                     when its firing {how}, keeps a token it would take"
+                )
+            );
+        }
+        assert_eq!(
+            refused(Some("Look"), Some(FailureKind::Cancelled), false),
+            "Change waits for a free token: the function of firing 4 of Look, abandoned when its \
+             firing was cancelled, keeps a token its reset arc would be handed"
+        );
+        assert_eq!(
+            refused(None, None, true),
+            "Change waits for a free token: a firing around it reads a token it would take"
         );
     }
 
