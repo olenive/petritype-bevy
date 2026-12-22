@@ -5815,7 +5815,7 @@ mod tests {
         assert_eq!(counts_of(&app).launched, 0, "refused before it launches");
         let said = first_said(&mut app);
         assert!(
-            said.starts_with("a wait for a firing of transition \"Pack\" would block"),
+            said.starts_with("a wait for a firing of Pack would block"),
             "{said}"
         );
         click(&mut app, ControlButton::Step);
@@ -5827,7 +5827,7 @@ mod tests {
         );
         let said = first_said(&mut app);
         assert!(
-            said.starts_with("a wait for a firing of transition \"Pack\" would block"),
+            said.starts_with("a wait for a firing of Pack would block"),
             "{said}"
         );
         assert_eq!(queue.run(), 0, "nothing handed to the executor");
@@ -5880,7 +5880,7 @@ mod tests {
         assert_eq!(queue.run(), 0, "nothing handed to the executor");
         let said = first_said(&mut app);
         assert!(
-            said.starts_with("a wait for a firing of transition \"Pack\" would block"),
+            said.starts_with("a wait for a firing of Pack would block"),
             "{said}"
         );
     }

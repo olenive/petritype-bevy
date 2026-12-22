@@ -739,6 +739,33 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
                 .then(place)
                 .plain(format!(" returns{more}"))
         }
+        NetError::SubnetHeld {
+            place,
+            name,
+            reserved,
+            ..
+        } => Marked::of_plain("the subnet of ")
+            .name(place)
+            .plain(" is ")
+            .term("held still")
+            .plain(": ")
+            .name(name)
+            .plain(", which has an arc on one of its ports, ")
+            .then(if *reserved {
+                Marked::of_plain("has a ")
+                    .term("firing")
+                    .plain(" ")
+                    .term("reserved")
+            } else {
+                Marked::of_plain("is ").term("in flight")
+            }),
+        NetError::WaitWouldBlock(blocked) => Marked::of_plain("a wait for ")
+            .then(firing_of(blocked.firing.map(FiringId::get), &blocked.name))
+            .then(in_net(&way(&blocked.path)?))
+            .plain(
+                " would block: its function is async, and its executor runs tasks only on the \
+                 calling thread",
+            ),
         NetError::NetHeld(held) => {
             let around = crate::said::net_by_id(outer, held.net)
                 .map(|net| crate::said::wire_name(outer, net))?;
@@ -879,6 +906,56 @@ mod tests {
             ]
         );
         assert_eq!(line.clone().cut(23), line, "it fits");
+    }
+
+    /// A subnet whose port a firing of the net around takes from is held
+    /// still while that firing is in flight, and a launch in it refused:
+    /// composed from the refusal's fields, the subnet and the transition
+    /// named.
+    #[test]
+    fn a_launch_in_a_subnet_held_still_is_composed_from_its_fields() {
+        use petritype::{Lent, NetBuilder, TakeArc};
+        let gate = crate::gate::Gate::default();
+        let holding = gate.clone();
+        let mut desk = NetBuilder::new();
+        let inbox = desk.place::<u32>("Inbox");
+        desk.port(inbox);
+        desk.seed(inbox, [1, 2]);
+        desk.transition(
+            "Sort",
+            (TakeArc::new(inbox).named("letter"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .inline();
+        let mut b = NetBuilder::new();
+        let seat = b.subnet_place("Desk", desk.build().expect("a desk"));
+        let window = b.port_of::<u32>(seat, "Inbox");
+        let grab = b
+            .transition(
+                "Grab",
+                (TakeArc::new(window).named("letter"),),
+                (),
+                move |_: Lent<u32>| holding.wait(),
+            )
+            .id();
+        let mut net = b.build().expect("an office");
+        let firing = net.fire(grab).expect("Grab launches").expect("named");
+        let refused = net.subnet_scope(seat.id(), |_| ()).expect_err("held still");
+        assert!(matches!(refused, NetError::SubnetHeld { .. }), "{refused}");
+        let said = refusal_said(&net, &net, &refused);
+        let (line, sentence) = (said.line.text(), said.sentence);
+        assert_eq!(
+            line,
+            "the subnet of Desk is held still: Grab, which has an arc on one of its ports, is \
+             in flight"
+        );
+        assert!(
+            sentence.is_some_and(|sentence| sentence.contains("is held still while")),
+            "the library's words on the hover"
+        );
+        gate.open();
+        net.wait(&[firing]).expect("Grab lands");
     }
 
     /// A refusal of a net in process that says why a transition cannot
