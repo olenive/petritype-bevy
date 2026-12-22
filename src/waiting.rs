@@ -14,6 +14,7 @@ use std::fmt;
 use petritype::{FiringId, TransitionId};
 
 use crate::clock::LaunchTime;
+use crate::marked::{Marked, Said, Told};
 use crate::reader::NetView;
 
 /// Why a transition that is enabled is not launching now, as the hover and
@@ -69,12 +70,16 @@ pub(crate) struct Outranker {
 
 /// What a net as a whole waits for, as its source answers it: the answer's
 /// words, for people, a runner's as they come and a net in process's with
-/// each net inside named as a runner names it, and the instant it waits for
-/// on the clock, read from the answer's fields and never from the words.
+/// each net inside named as a runner names it; its fields, the same for
+/// either source, which the status line is composed from; and the instant
+/// it waits for on the clock. Nothing is read from the words.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct NetWaits {
     /// The words.
     pub(crate) words: String,
+    /// The answer's fields, or `None` where they do not all read, and the
+    /// words are shown as they are.
+    pub(crate) told: Option<Told>,
     /// The instant of a wait for the clock, or of the clock beside a
     /// launch; `None` for any other.
     pub(crate) at: Option<LaunchTime>,
@@ -91,7 +96,26 @@ impl NetWaits {
         };
         NetWaits {
             words: crate::said::waiting(net, waiting),
+            told: Told::of_local(net, waiting),
             at,
+        }
+    }
+
+    /// What the status line says of it, `reading` the net's clock's
+    /// reading: `waiting: ` and the line composed from its fields, cut
+    /// after `chars` characters, with the words on the hover; or the words
+    /// as they are, cut so too, where its fields do not all read.
+    pub(crate) fn said(&self, reading: LaunchTime, chars: usize) -> Said {
+        let lead = "waiting: ";
+        match &self.told {
+            Some(told) => Said {
+                line: Marked::of_plain(lead).then(told.line(reading).cut(chars)),
+                sentence: Some(format!("{lead}{}", self.words)),
+            },
+            None => Said::as_is(format!(
+                "{lead}{}",
+                crate::controls::truncate(&self.words, chars)
+            )),
         }
     }
 }

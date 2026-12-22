@@ -93,11 +93,14 @@ The status line shows the firings landed (`fired`) and the note the last
 landing's transition function handed back, the net's version (`state`), the
 mode, the firings reserved, between tries and in flight, the clock where
 there is something to say of it (`clock 06:10 x60`, `next due 06:30`), what
-the net waits for while nothing of its own is in flight (`waiting: ` and the
-words its library or runner gives, a net inside named as a runner names it,
-`net "Ship" (nested_id 9)`), a refusal in the net's words, and the token
-filter. While an inner net is shown it starts with where it is,
-`transit > Depot/#17/cabin`, and counts `fired: 3 inner | 5 outer`.
+the net waits for while nothing of its own is in flight (`waiting: firing 3
+of Approve waits for its launch`), a refusal, and the token filter. What a
+net waits for, and a net in process's refusal of why a transition cannot
+launch, are composed from the answer's fields, names from the net and Petri
+net terms each in a colour of their own; hovering the line shows the
+library's or runner's own words. A remote net's refusal is shown in its
+runner's words. While an inner net is shown the line starts with where it
+is, `transit > Depot/#17/cabin`, and counts `fired: 3 inner | 5 outer`.
 
 ## Camera and inspector
 

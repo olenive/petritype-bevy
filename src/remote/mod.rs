@@ -53,7 +53,7 @@ mod running;
 #[cfg(any(feature = "http", all(feature = "browser", target_arch = "wasm32")))]
 mod relay;
 mod transport;
-mod wire;
+pub(crate) mod wire;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -149,6 +149,7 @@ fn net_waits(waiting: &wire::Waiting) -> NetWaits {
     };
     NetWaits {
         words: waiting.words.clone(),
+        told: crate::marked::Told::of_wire(waiting),
         at: at.and_then(crate::clock::parse),
     }
 }

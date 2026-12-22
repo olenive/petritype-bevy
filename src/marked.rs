@@ -1,0 +1,1006 @@
+//! The status line's words in pieces, each marked an ordinary word, a name
+//! from the net or a Petri net term, so that the line draws the last two
+//! apart from the first at a glance ([`colour`], the one place that says
+//! how); and the lines the viewer composes from a typed answer, never from
+//! its sentence (DESIGN §3.20): what a net waits for, from either source
+//! ([`Told`]), and why a net in process refused a launch
+//! ([`refusal_line`]). The library's own sentence goes on the line's hover.
+//! A wait or a refusal that comes as a finished sentence alone, a remote
+//! net's refusal among them, is shown as it is, all of it ordinary words.
+
+use bevy::prelude::Color;
+use petritype::{FiringId, HolderState, Net, NetError, NotEnabledReason, TokenUse};
+use serde_json::Value;
+
+use crate::clock::LaunchTime;
+use crate::remote::{PathStep, path_text, wire};
+use crate::theme::Palette;
+
+/// What a piece of a line is, for how it is drawn ([`colour`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Mark {
+    /// An ordinary word.
+    Plain,
+    /// A name that comes from the net: a place, a transition, a net or the
+    /// way down to one.
+    Name,
+    /// A Petri net term: firing, launch, reserved, enabled, binding and the
+    /// like.
+    Term,
+}
+
+/// The colour a piece of the status line is drawn in, by its mark: the
+/// one place that says how a name from the net and a Petri net term are
+/// told apart from ordinary words. Names take the outline colour of a
+/// place, which the drawing gives the net's own shapes; terms the deeper
+/// violet of a held token's ring; ordinary words the bar's text colour.
+/// Both read on the bar in either theme. The bundled font has one face, so
+/// colour is the whole of it.
+pub(crate) fn colour(mark: Mark, palette: &Palette) -> Color {
+    match mark {
+        Mark::Plain => palette.text,
+        Mark::Name => palette.place_outline,
+        Mark::Term => palette.held_reserved,
+    }
+}
+
+/// A line of words in pieces, each with its [`Mark`]: a piece next to one
+/// of the same mark joins it, and an empty one is dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Marked(Vec<(String, Mark)>);
+
+impl Marked {
+    /// A line of ordinary words, `text`: what a finished sentence is shown
+    /// as.
+    pub(crate) fn of_plain(text: impl Into<String>) -> Self {
+        Marked::default().plain(text)
+    }
+
+    /// The line with `text`, ordinary words, after it.
+    pub(crate) fn plain(self, text: impl Into<String>) -> Self {
+        self.with(text.into(), Mark::Plain)
+    }
+
+    /// The line with `text`, a name from the net, after it.
+    pub(crate) fn name(self, text: impl Into<String>) -> Self {
+        self.with(text.into(), Mark::Name)
+    }
+
+    /// The line with `text`, a Petri net term, after it.
+    pub(crate) fn term(self, text: impl Into<String>) -> Self {
+        self.with(text.into(), Mark::Term)
+    }
+
+    /// The line with `other` after it.
+    pub(crate) fn then(self, other: Marked) -> Self {
+        other
+            .0
+            .into_iter()
+            .fold(self, |line, (text, mark)| line.with(text, mark))
+    }
+
+    fn with(mut self, text: String, mark: Mark) -> Self {
+        if text.is_empty() {
+            return self;
+        }
+        match self.0.last_mut() {
+            Some((last, last_mark)) if *last_mark == mark => last.push_str(&text),
+            _ => self.0.push((text, mark)),
+        }
+        self
+    }
+
+    /// The pieces, in order.
+    pub(crate) fn pieces(&self) -> &[(String, Mark)] {
+        &self.0
+    }
+
+    /// The whole line as text.
+    pub(crate) fn text(&self) -> String {
+        self.0.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    /// The line cut after `max` characters, `...` after the cut, as
+    /// [`truncate`](crate::controls::truncate) cuts a text: what is said
+    /// last goes first.
+    pub(crate) fn cut(self, max: usize) -> Marked {
+        if self.text().chars().count() <= max {
+            return self;
+        }
+        let mut left = max;
+        let mut cut = Marked::default();
+        for (text, mark) in self.0 {
+            if left == 0 {
+                break;
+            }
+            let kept: String = text.chars().take(left).collect();
+            left -= kept.chars().count();
+            cut = cut.with(kept, mark);
+        }
+        cut.plain("...")
+    }
+}
+
+/// A line the status line shows, and the library's own sentence for it,
+/// which its hover shows: `None` where the line is that sentence, a
+/// finished sentence shown as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Said {
+    /// What is drawn.
+    pub(crate) line: Marked,
+    /// The sentence it was composed in place of.
+    pub(crate) sentence: Option<String>,
+}
+
+impl Said {
+    /// A finished sentence, shown as it is.
+    pub(crate) fn as_is(sentence: impl Into<String>) -> Self {
+        Said {
+            line: Marked::of_plain(sentence),
+            sentence: None,
+        }
+    }
+
+    /// `line`, composed in place of `sentence`; the sentence as it is where
+    /// there is no line.
+    pub(crate) fn composed(line: Option<Marked>, sentence: String) -> Self {
+        match line {
+            Some(line) => Said {
+                line,
+                sentence: Some(sentence),
+            },
+            None => Said::as_is(sentence),
+        }
+    }
+
+    /// The same, `lead` before the line and the sentence alike: the label
+    /// of a control pressed, `Change: `.
+    pub(crate) fn led(self, lead: &str) -> Self {
+        Said {
+            line: Marked::of_plain(lead).then(self.line),
+            sentence: self.sentence.map(|sentence| format!("{lead}{sentence}")),
+        }
+    }
+}
+
+impl From<String> for Said {
+    /// A finished sentence, shown as it is.
+    fn from(sentence: String) -> Self {
+        Said::as_is(sentence)
+    }
+}
+
+/// What a net waits for, as the fields of its source's answer tell it, the
+/// same for either source: each transition by its name, each net by the
+/// way down to it from the net asked as the wire writes a path, empty for
+/// that net (protocol §5 `waiting`; [`petritype::Waiting`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Told {
+    /// A firing reserved waits for its launch.
+    Launch {
+        firing: u64,
+        transition: String,
+        path: Vec<PathStep>,
+    },
+    /// Something is due later on the clock.
+    Clock {
+        at: LaunchTime,
+        what: Due,
+        transition: String,
+        path: Vec<PathStep>,
+        switched_off: bool,
+    },
+    /// A firing between tries waits for its transition to be switched on.
+    Switch {
+        firing: u64,
+        transition: String,
+        path: Vec<PathStep>,
+    },
+    /// A transition kept enabled waits for a token in use.
+    FreeToken {
+        transition: String,
+        path: Vec<PathStep>,
+        token: TokenAt,
+        token_use: Use,
+        holder: Option<HolderTold>,
+    },
+    /// A net a token carries has something enabled and is held still.
+    Held {
+        path: Vec<PathStep>,
+        token: TokenAt,
+        holder: HolderTold,
+    },
+}
+
+/// What is due on the clock, with the firing for a try or a deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Due {
+    /// A timed transition, enabled, is due to fire.
+    Fire,
+    /// A transition that reads external state is asked again.
+    Recheck,
+    /// A firing's next try.
+    Try(u64),
+    /// A firing's net-time deadline.
+    Deadline(u64),
+}
+
+/// A token a wait names: its place, or the subnet place whose port it is
+/// at with the port, and its number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenAt {
+    place: String,
+    port: Option<String>,
+    id: String,
+}
+
+/// What a transition that waits for a free token would do with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Use {
+    Take,
+    Read,
+    Handed,
+    AtPlace,
+}
+
+/// The firing that holds a token a wait names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HolderTold {
+    firing: Option<u64>,
+    transition: String,
+    path: Vec<PathStep>,
+    state: Holds,
+}
+
+/// How that firing holds the token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holds {
+    Reads,
+    Keeps,
+    InFlight,
+    Reserved,
+}
+
+impl Told {
+    /// A remote net's `waiting`, from its fields; `None` where a field its
+    /// kind needs is missing or does not read, or the kind or a word in it
+    /// is one this version does not know.
+    pub(crate) fn of_wire(waiting: &wire::Waiting) -> Option<Told> {
+        let field = |name: &str| waiting.fields.get(name);
+        let text = |name: &str| field(name)?.as_str().map(str::to_owned);
+        let number = |name: &str| field(name)?.as_u64();
+        let path = wire_path(field("path"))?;
+        Some(match waiting.kind.as_str() {
+            "launch" => Told::Launch {
+                firing: number("firing")?,
+                transition: text("transition")?,
+                path,
+            },
+            "clock" => {
+                let firing = number("firing");
+                Told::Clock {
+                    at: crate::clock::parse(waiting.at.as_deref()?)?,
+                    what: match text("what")?.as_str() {
+                        "fire" => Due::Fire,
+                        "recheck" => Due::Recheck,
+                        "try" => Due::Try(firing?),
+                        "deadline" => Due::Deadline(firing?),
+                        _ => return None,
+                    },
+                    transition: text("transition")?,
+                    path,
+                    switched_off: field("switched_off")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                }
+            }
+            "switch" => Told::Switch {
+                firing: number("firing")?,
+                transition: text("transition")?,
+                path,
+            },
+            "free_token" => Told::FreeToken {
+                transition: text("transition")?,
+                path,
+                token: wire_token(field("token")?)?,
+                token_use: match text("use")?.as_str() {
+                    "take" => Use::Take,
+                    "read" => Use::Read,
+                    "handed" => Use::Handed,
+                    "at_place" => Use::AtPlace,
+                    _ => return None,
+                },
+                holder: match field("holder") {
+                    Some(holder) => Some(wire_holder(holder)?),
+                    None => None,
+                },
+            },
+            "held" => Told::Held {
+                path,
+                token: wire_token(field("token")?)?,
+                holder: wire_holder(field("holder")?)?,
+            },
+            _ => return None,
+        })
+    }
+
+    /// What `asked`, a net in process, waits for, from the library's typed
+    /// answer, each net named by the way down to it as the wire writes it;
+    /// `None` where a way leads to no net, or for a kind or a word this
+    /// version does not know.
+    pub(crate) fn of_local(asked: &Net, waiting: &petritype::Waiting) -> Option<Told> {
+        let way = |path: &[petritype::PathStep]| crate::said::wire_path(asked, path);
+        let holder = |holder: &petritype::WaitingHolder| {
+            Some(HolderTold {
+                firing: Some(holder.firing.get()),
+                transition: holder.name.clone(),
+                path: way(&holder.path)?,
+                state: match holder.state {
+                    HolderState::Reads => Holds::Reads,
+                    HolderState::Keeps => Holds::Keeps,
+                    HolderState::InFlight => Holds::InFlight,
+                    HolderState::Reserved => Holds::Reserved,
+                    _ => return None,
+                },
+            })
+        };
+        let token = |token: &petritype::WaitingToken| TokenAt {
+            place: token.subnet.clone().unwrap_or_else(|| token.name.clone()),
+            port: token.subnet.as_ref().map(|_| token.name.clone()),
+            id: token.id.get().to_string(),
+        };
+        Some(match waiting {
+            petritype::Waiting::Launch(launch) => Told::Launch {
+                firing: launch.firing.get(),
+                transition: launch.name.clone(),
+                path: way(&launch.path)?,
+            },
+            petritype::Waiting::Clock(clock) => Told::Clock {
+                at: clock.at,
+                what: match clock.what {
+                    petritype::DueKind::Fire => Due::Fire,
+                    petritype::DueKind::Recheck => Due::Recheck,
+                    petritype::DueKind::Try(firing) => Due::Try(firing.get()),
+                    petritype::DueKind::Deadline(firing) => Due::Deadline(firing.get()),
+                    _ => return None,
+                },
+                transition: clock.name.clone(),
+                path: way(&clock.path)?,
+                switched_off: clock.switched_off,
+            },
+            petritype::Waiting::Switch(switch) => Told::Switch {
+                firing: switch.firing.get(),
+                transition: switch.name.clone(),
+                path: way(&switch.path)?,
+            },
+            petritype::Waiting::FreeToken(free) => Told::FreeToken {
+                transition: free.name.clone(),
+                path: way(&free.path)?,
+                token: token(&free.token),
+                token_use: token_use(free.token_use)?,
+                holder: match &free.holder {
+                    Some(each) => Some(holder(each)?),
+                    None => None,
+                },
+            },
+            petritype::Waiting::Held(held) => Told::Held {
+                path: way(&held.path)?,
+                token: token(&held.token),
+                holder: holder(&held.holder)?,
+            },
+            _ => return None,
+        })
+    }
+
+    /// The line the status line shows after `waiting: `, each instant
+    /// written against `reading`, the net's clock's reading, as the viewer
+    /// writes one; where it is comes last, so that a cut drops it first.
+    pub(crate) fn line(&self, reading: LaunchTime) -> Marked {
+        match self {
+            Told::Launch {
+                firing,
+                transition,
+                path,
+            } => firing_of(Some(*firing), transition)
+                .plain(" waits for its ")
+                .term("launch")
+                .then(where_said(path)),
+            Told::Clock {
+                at,
+                what,
+                transition,
+                path,
+                switched_off,
+            } => {
+                let when = crate::clock::instant_words(*at, reading);
+                let line = Marked::of_plain("the clock: ");
+                let line = match what {
+                    Due::Fire => line
+                        .name(transition)
+                        .plain(" is due to ")
+                        .term("fire")
+                        .plain(format!(" at {when}")),
+                    Due::Recheck => line
+                        .name(transition)
+                        .plain(format!(" is due to be asked again at {when}")),
+                    Due::Try(firing) => line
+                        .plain("the next ")
+                        .term("try")
+                        .plain(" of ")
+                        .then(firing_of(Some(*firing), transition))
+                        .plain(format!(" at {when}")),
+                    Due::Deadline(firing) => {
+                        let line = line
+                            .then(firing_of(Some(*firing), transition))
+                            .plain(" reaches its ")
+                            .term("net-time deadline")
+                            .plain(format!(" at {when}"));
+                        if *switched_off {
+                            line.plain(", ")
+                                .term("between tries")
+                                .plain(" and ")
+                                .term("switched off")
+                        } else {
+                            line
+                        }
+                    }
+                };
+                line.then(where_said(path))
+            }
+            Told::Switch {
+                firing,
+                transition,
+                path,
+            } => firing_of(Some(*firing), transition)
+                .plain(", ")
+                .term("between tries")
+                .plain(", waits to be ")
+                .term("switched on")
+                .then(where_said(path)),
+            Told::FreeToken {
+                transition,
+                path,
+                token,
+                token_use,
+                holder,
+            } => {
+                let line = Marked::default()
+                    .name(transition)
+                    .plain(" waits for a ")
+                    .term("free token")
+                    .plain(": ")
+                    .then(token_said(token))
+                    .then(match token_use {
+                        Use::Take => Marked::of_plain(", which it would take"),
+                        Use::Read => Marked::of_plain(", which it would read"),
+                        Use::Handed => Marked::of_plain(", which its ")
+                            .term("reset arc")
+                            .plain(" would be handed"),
+                        Use::AtPlace => Marked::of_plain(", at one of its places"),
+                    });
+                let line = match holder {
+                    Some(holder) => line.then(holder_said(holder, path)),
+                    None => line
+                        .plain(", held by a ")
+                        .term("firing")
+                        .plain(" around it"),
+                };
+                line.then(where_said(path))
+            }
+            Told::Held {
+                path,
+                token,
+                holder,
+            } => Marked::of_plain("the net of ")
+                .then(token_said(token))
+                .plain(" is ")
+                .term("held still")
+                .plain(" with something ")
+                .term("enabled")
+                .then(holder_said(holder, path))
+                .then(where_said(path)),
+        }
+    }
+}
+
+/// What a transition that waits for a free token would do with it, as the
+/// library says it.
+fn token_use(token_use: TokenUse) -> Option<Use> {
+    Some(match token_use {
+        TokenUse::Take => Use::Take,
+        TokenUse::Read => Use::Read,
+        TokenUse::Handed => Use::Handed,
+        TokenUse::AtPlace => Use::AtPlace,
+        _ => return None,
+    })
+}
+
+/// A path as a wait's field gives it: absent for the loaded net, or a list
+/// of steps; `None` for one that does not read.
+fn wire_path(path: Option<&Value>) -> Option<Vec<PathStep>> {
+    match path {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(path) => serde_json::from_value(path.clone()).ok(),
+    }
+}
+
+/// A wait's `token`, `{place, port?, id}`.
+fn wire_token(token: &Value) -> Option<TokenAt> {
+    Some(TokenAt {
+        place: token.get("place")?.as_str()?.to_owned(),
+        port: token.get("port").and_then(Value::as_str).map(str::to_owned),
+        id: token.get("id")?.as_str()?.to_owned(),
+    })
+}
+
+/// A wait's `holder`, `{firing?, transition, path?, state}`.
+fn wire_holder(holder: &Value) -> Option<HolderTold> {
+    Some(HolderTold {
+        firing: holder.get("firing").and_then(Value::as_u64),
+        transition: holder.get("transition")?.as_str()?.to_owned(),
+        path: wire_path(holder.get("path"))?,
+        state: match holder.get("state")?.as_str()? {
+            "reads" => Holds::Reads,
+            "keeps" => Holds::Keeps,
+            "in_flight" => Holds::InFlight,
+            "reserved" => Holds::Reserved,
+            _ => return None,
+        },
+    })
+}
+
+/// `firing 3 of Approve`, or `a firing of Approve` where the source names
+/// no firing.
+fn firing_of(firing: Option<u64>, transition: &str) -> Marked {
+    match firing {
+        Some(firing) => Marked::default().term(format!("firing {firing}")),
+        None => Marked::of_plain("a ").term("firing"),
+    }
+    .plain(" of ")
+    .name(transition)
+}
+
+/// Where what a line says is, at its end: ` (in Depot/#1/cabin)`, or
+/// nothing for the net asked.
+fn where_said(path: &[PathStep]) -> Marked {
+    if path.is_empty() {
+        Marked::default()
+    } else {
+        Marked::of_plain(" (in ").name(path_text(path)).plain(")")
+    }
+}
+
+/// Where a firing a line names is, after it: ` in Depot/#1/cabin`, or
+/// nothing for the net asked.
+fn in_net(path: &[PathStep]) -> Marked {
+    if path.is_empty() {
+        Marked::default()
+    } else {
+        Marked::of_plain(" in ").name(path_text(path))
+    }
+}
+
+/// `token 2 at Yard`, or `token 2 at Inbox of Desk` for a port.
+fn token_said(token: &TokenAt) -> Marked {
+    let line = Marked::of_plain(format!("token {} at ", token.id));
+    match &token.port {
+        Some(port) => line.name(port).plain(" of ").name(&token.place),
+        None => line.name(&token.place),
+    }
+}
+
+/// How `holder` holds the token, the net it is in said where it is not
+/// `here`, the net of what waits: `, read by firing 4 of Check`.
+fn holder_said(holder: &HolderTold, here: &[PathStep]) -> Marked {
+    let firing = firing_of(holder.firing, &holder.transition);
+    let line = match holder.state {
+        Holds::Reads => Marked::of_plain(", read by ").then(firing),
+        Holds::Keeps => Marked::of_plain(", kept by the abandoned function of ").then(firing),
+        Holds::InFlight => Marked::of_plain(", carrying a net with ")
+            .then(firing)
+            .plain(" ")
+            .term("in flight"),
+        Holds::Reserved => Marked::of_plain(", carrying a net with ")
+            .then(firing)
+            .plain(" ")
+            .term("reserved"),
+    };
+    if holder.path == here {
+        line
+    } else if holder.path.is_empty() {
+        line.plain(" in the outer net")
+    } else {
+        line.then(in_net(&holder.path))
+    }
+}
+
+/// Why `asked`, a net of the tree `outer` heads, refused a launch, a fire
+/// or a step, composed from the refusal's fields: for the refusals that say
+/// why a transition cannot launch now. `None` for any other, which is shown
+/// in the library's words, and where a way down leads to no net.
+pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option<Marked> {
+    let way = |path: &[petritype::PathStep]| crate::said::wire_path(asked, path);
+    Some(match error {
+        NetError::NotEnabled { name, reason, .. } => Marked::default()
+            .name(name)
+            .plain(" is not ")
+            .term("enabled")
+            .plain(": ")
+            .then(not_enabled(reason)?),
+        NetError::Outranked(outranked) => {
+            let by = if outranked.in_flight {
+                Marked::of_plain("a ")
+                    .term("firing")
+                    .plain(" of ")
+                    .name(&outranked.by_name)
+                    .plain(" ")
+                    .term("in flight")
+            } else {
+                Marked::default().name(&outranked.by_name)
+            };
+            Marked::default()
+                .name(&outranked.name)
+                .plain(" is ")
+                .term("outranked")
+                .plain(" by ")
+                .then(by)
+                .plain(" (")
+                .term("priority")
+                .plain(format!(" {})", outranked.by_priority))
+        }
+        NetError::NotDue(not_due) => {
+            let net = crate::said::net_by_id(outer, not_due.net)?;
+            let (_, info) = net
+                .transitions()
+                .find(|(id, _)| *id == not_due.transition)?;
+            Marked::default()
+                .name(info.name)
+                .plain(" is not ")
+                .term("due")
+                .plain(format!(
+                    " until {}",
+                    crate::clock::instant_words(not_due.due, asked.now())
+                ))
+        }
+        NetError::TokensBeingRead {
+            name,
+            reader,
+            path,
+            takes,
+            ..
+        } => {
+            let reader = match reader {
+                Some((_, reader)) => Marked::of_plain("a ")
+                    .term("firing")
+                    .plain(" of ")
+                    .name(reader)
+                    .then(in_net(&way(path)?)),
+                None => Marked::of_plain("a ").term("firing").plain(" around it"),
+            };
+            Marked::default()
+                .name(name)
+                .plain(" waits for a ")
+                .term("free token")
+                .plain(": ")
+                .then(reader)
+                .plain(if *takes {
+                    " reads a token it would take"
+                } else {
+                    " reads a token its reset arc would be handed"
+                })
+        }
+        NetError::CarrierBusy {
+            name,
+            busy_name,
+            reserved,
+            names,
+            ..
+        } => Marked::default()
+            .name(name)
+            .plain(" waits for a ")
+            .term("free token")
+            .plain(": a token at ")
+            .name(&names.place)
+            .plain(" carries a net with a ")
+            .term("firing")
+            .plain(" of ")
+            .name(busy_name)
+            .plain(" ")
+            .term(if *reserved { "reserved" } else { "in flight" }),
+        NetError::WaitingForThread(waiting) => {
+            let why = if waiting.refused {
+                "the system refuses one".to_string()
+            } else {
+                let used: f64 = waiting
+                    .in_use
+                    .iter()
+                    .map(|(per_thread, calls)| *calls as f64 / f64::from(per_thread.get()))
+                    .sum();
+                format!("{used} of {} in use", waiting.limit)
+            };
+            Marked::default()
+                .name(&waiting.name)
+                .plain(format!(" waits for a thread: {why}"))
+        }
+        NetError::FunctionStillRunning(running) => {
+            let place = if running.around {
+                Marked::of_plain(" in a net around this one")
+            } else {
+                in_net(&way(&running.path)?)
+            };
+            let more = match running.also.len() {
+                0 => String::new(),
+                more => format!(" (and {more} more)"),
+            };
+            Marked::of_plain("nothing ")
+                .term("launches")
+                .plain(" until the function of ")
+                .then(firing_of(Some(running.firing.get()), &running.name))
+                .then(place)
+                .plain(format!(" returns{more}"))
+        }
+        NetError::NetHeld(held) => {
+            let around = crate::said::net_by_id(outer, held.net)
+                .map(|net| crate::said::wire_name(outer, net))?;
+            Marked::of_plain("this net is ")
+                .term("held still")
+                .plain(": ")
+                .name(&held.name)
+                .plain(" of ")
+                .name(around)
+                .plain(" is ")
+                .term("firable")
+                .plain(" and waits")
+        }
+        NetError::ThreadUnavailable(unavailable) => Marked::default()
+            .name(&unavailable.name)
+            .plain(" could not ")
+            .term("launch")
+            .plain(format!(
+                ": the system refused a thread ({})",
+                unavailable.reason
+            )),
+        NetError::NoSpawner(no_spawner) => Marked::default()
+            .name(&no_spawner.name)
+            .plain(" could not ")
+            .term("launch")
+            .plain(": no executor took its async transition function"),
+        _ => return None,
+    })
+}
+
+/// What the status line says of `error`, a refusal `asked`, a net of the
+/// tree `outer` heads, gave: the line composed from its fields, with the
+/// library's words as a runner sends them ([`refusal`](crate::said::refusal))
+/// on the hover; those words as they are for a refusal no line is composed
+/// for.
+pub(crate) fn refusal_said(outer: &Net, asked: &Net, error: &NetError) -> Said {
+    Said::composed(
+        refusal_line(outer, asked, error),
+        crate::said::refusal(outer, asked, error),
+    )
+}
+
+/// Why a transition is not enabled, after its name and `is not enabled: `.
+fn not_enabled(reason: &NotEnabledReason) -> Option<Marked> {
+    Some(match reason {
+        NotEnabledReason::SwitchedOff { reserved } => {
+            let line = Marked::default().term("switched off");
+            match reserved {
+                Some(firing) => line
+                    .plain(", and ")
+                    .term(format!("firing {}", FiringId::get(*firing)))
+                    .plain(" stays ")
+                    .term("reserved"),
+                None => line,
+            }
+        }
+        NotEnabledReason::AutoConcurrencyReached { auto_concurrency } => Marked::of_plain("its ")
+            .term("auto-concurrency")
+            .plain(format!(" of {auto_concurrency} is reached")),
+        NotEnabledReason::NoBinding => Marked::of_plain("no ").term("binding"),
+        NotEnabledReason::KeepsMinimum {
+            name,
+            minimum,
+            present,
+            taking,
+            ..
+        } => Marked::default()
+            .name(name)
+            .plain(" keeps its ")
+            .term("minimum")
+            .plain(format!(
+                " of {minimum}, and would be left with {} of the {present} present",
+                present.saturating_sub(*taking)
+            )),
+        NotEnabledReason::NoRoom {
+            name, room, needs, ..
+        } => Marked::of_plain("no room in ")
+            .name(name)
+            .plain(format!(" for {needs}: it has room for {room}")),
+        NotEnabledReason::NoRoomInCarriedNet {
+            from_name,
+            token,
+            name,
+            room,
+            needs,
+            ..
+        } => Marked::of_plain("no room in ")
+            .name(name)
+            .plain(format!(" of the net token {} at ", token.get()))
+            .name(from_name)
+            .plain(format!(" carries, for {needs}: it has room for {room}")),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line's pieces as (text, mark) pairs.
+    fn pieces(line: &Marked) -> Vec<(&str, Mark)> {
+        line.pieces()
+            .iter()
+            .map(|(text, mark)| (text.as_str(), *mark))
+            .collect()
+    }
+
+    /// Pieces of one mark join, empty ones go, and a cut keeps the marks of
+    /// what it keeps, ending in ordinary words.
+    #[test]
+    fn a_line_joins_its_pieces_by_mark_and_a_cut_keeps_the_marks() {
+        let line = Marked::of_plain("a ")
+            .plain("b ")
+            .name("Yard")
+            .name("")
+            .term("firing")
+            .plain(" of ")
+            .name("Check");
+        assert_eq!(
+            pieces(&line),
+            [
+                ("a b ", Mark::Plain),
+                ("Yard", Mark::Name),
+                ("firing", Mark::Term),
+                (" of ", Mark::Plain),
+                ("Check", Mark::Name)
+            ]
+        );
+        assert_eq!(line.text(), "a b Yardfiring of Check");
+        let cut = line.clone().cut(9);
+        assert_eq!(
+            pieces(&cut),
+            [
+                ("a b ", Mark::Plain),
+                ("Yard", Mark::Name),
+                ("f", Mark::Term),
+                ("...", Mark::Plain)
+            ]
+        );
+        assert_eq!(line.clone().cut(23), line, "it fits");
+    }
+
+    /// A refusal of a net in process that says why a transition cannot
+    /// launch is composed from its fields, the library's words as a runner
+    /// sends them kept for the hover: a transition not yet due, one waiting
+    /// for a thread at the thread limit, one whose auto-concurrency is
+    /// reached, one with no room in its output place, and one its input
+    /// place's minimum holds back.
+    #[test]
+    fn a_refusal_of_a_net_in_process_is_composed_from_its_fields() {
+        use petritype::{Clock, Lent, NetBuilder, TakeArc, Timing};
+        use std::time::Duration;
+        let eight = petritype::SystemTime::UNIX_EPOCH + Duration::from_secs(8 * 3600);
+        let gate = crate::gate::Gate::default();
+        let holding = gate.clone();
+        let mut b = NetBuilder::new();
+        b.clock(Clock::simulated(eight));
+        let bell = b.place::<u32>("Bell");
+        let desk = b.place::<u32>("Desk");
+        let inbox = b.place::<u32>("Inbox");
+        let shelf = b.place::<u32>("Shelf");
+        let stock = b.place::<u32>("Stock");
+        b.seed(bell, [1]);
+        b.seed(desk, [1, 2]);
+        b.seed(inbox, [1]);
+        b.seed(shelf, [0]);
+        b.seed(stock, [5, 6]);
+        b.capacity(shelf, 1);
+        b.minimum(stock, 1);
+        let ring = b
+            .transition(
+                "Ring",
+                (TakeArc::new(bell).named("bell"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .timing(Timing::after(Duration::from_secs(10)))
+            .id();
+        let hold = b
+            .transition(
+                "Hold",
+                (TakeArc::new(desk).named("desk"),),
+                (),
+                move |_: Lent<u32>| holding.wait(),
+            )
+            .id();
+        let stock_up = b
+            .transition(
+                "Stock Up",
+                (TakeArc::new(inbox).named("item"),),
+                (shelf.named("shelf"),),
+                |item: Lent<u32>| (*item,),
+            )
+            .id();
+        let sell = b
+            .transition(
+                "Sell",
+                (TakeArc::new(stock).named("item"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let one = petritype::Launch {
+            threads: std::num::NonZeroUsize::new(1),
+            wait: false,
+        };
+        let said = |net: &Net, error: &NetError| {
+            let said = refusal_said(net, net, error);
+            assert_eq!(
+                said.sentence.as_deref(),
+                Some(crate::said::refusal(net, net, error).as_str()),
+                "the library's words on the hover"
+            );
+            said.line.text()
+        };
+        let refused = net.fire(ring).expect_err("not due");
+        assert_eq!(said(&net, &refused), "Ring is not due until 08:00:10");
+        let firing = net
+            .fire_with(hold, one)
+            .expect("Hold launches")
+            .expect("named");
+        let refused = net.fire_with(sell, one).expect_err("no thread left");
+        assert_eq!(
+            said(&net, &refused),
+            "Sell waits for a thread: 1 of 1 in use"
+        );
+        let refused = net.fire(hold).expect_err("one at a time");
+        assert_eq!(
+            said(&net, &refused),
+            "Hold is not enabled: its auto-concurrency of 1 is reached"
+        );
+        gate.open();
+        net.wait(&[firing]).expect("Hold lands");
+        let refused = net.fire(stock_up).expect_err("the shelf is full");
+        assert_eq!(
+            said(&net, &refused),
+            "Stock Up is not enabled: no room in Shelf for 1: it has room for 0"
+        );
+        net.fire_with(sell, petritype::Launch::WAIT)
+            .expect("Sell launches")
+            .expect("named");
+        let refused = net.fire(sell).expect_err("the stock keeps one");
+        assert_eq!(
+            said(&net, &refused),
+            "Sell is not enabled: Stock keeps its minimum of 1, and would be left with 0 of the \
+             1 present"
+        );
+    }
+
+    /// The one place that colours the pieces tells names and terms apart
+    /// from ordinary words, and from each other, in either theme.
+    #[test]
+    fn names_and_terms_are_coloured_apart_from_ordinary_words_in_either_theme() {
+        for palette in [Palette::LIGHT, Palette::DARK] {
+            let plain = colour(Mark::Plain, &palette);
+            let name = colour(Mark::Name, &palette);
+            let term = colour(Mark::Term, &palette);
+            assert_eq!(plain, palette.text);
+            assert_ne!(name, plain);
+            assert_ne!(term, plain);
+            assert_ne!(name, term);
+        }
+    }
+}

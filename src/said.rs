@@ -199,6 +199,38 @@ fn way_nets<'a>(asked: &'a Net, path: &[PathStep]) -> Vec<(&'static str, &'a Net
     }
 }
 
+/// The way down `path` from `asked`, as the wire writes one: each place by
+/// its name in the net the step leaves, and a token by its number. `None`
+/// where a step names no place there or leads to no net.
+pub(crate) fn wire_path(asked: &Net, path: &[PathStep]) -> Option<Vec<crate::remote::PathStep>> {
+    let mut at = asked;
+    let mut steps = Vec::with_capacity(path.len());
+    for step in path {
+        let (_, info) = at.places().find(|(id, _)| *id == step.place())?;
+        let place = info.name.to_string();
+        steps.push(match step {
+            PathStep::Token { token, net, .. } => {
+                crate::remote::PathStep::token(place, token.get().to_string(), net.clone())
+            }
+            PathStep::Subnet { .. } => crate::remote::PathStep::Subnet { place },
+            _ => return None,
+        });
+        at = step_into(at, step)?;
+    }
+    Some(steps)
+}
+
+/// The net `id` of the tree `outer` heads, `outer` itself among them.
+pub(crate) fn net_by_id(outer: &Net, id: NetId) -> Option<&Net> {
+    by_id(outer, id)
+}
+
+/// How a runner names `net`, of the tree `outer` heads, on the wire:
+/// `net "Ship" (nested_id 9)`, or `the net in process` for `outer`.
+pub(crate) fn wire_name(outer: &Net, net: &Net) -> String {
+    Named::of(net, outer.id()).to_string()
+}
+
 /// The net `id` of the tree `outer` heads, `outer` itself among them.
 fn by_id(outer: &Net, id: NetId) -> Option<&Net> {
     if outer.id() == id {
@@ -759,6 +791,14 @@ mod tests {
             let pressed = net.press("unload", Value::None);
             let answer = PressAnswer::of_local(&net, "unload", &pressed);
             assert_eq!(
+                answer.line.as_ref().map(|line| line.text()).as_deref(),
+                Some(
+                    "Unload waits for a free token: a token at Yard carries a net with a firing \
+                     of Inspect in flight"
+                ),
+                "the status line's, from its fields"
+            );
+            assert_eq!(
                 (answer.status, answer.reason),
                 (
                     PressStatus::Error("carrier_busy".to_owned()),
@@ -1291,6 +1331,13 @@ mod tests {
             "the net is held still, since transition \"Ship\" of the net in process is firable \
              and waits; it launches nothing until that transition has its turn in its net, is \
              no longer firable or waits only for firings reserved"
+        );
+        assert_eq!(
+            crate::marked::refusal_line(&net, carried_net(&net, "Desk"), &refused)
+                .map(|line| line.text())
+                .as_deref(),
+            Some("this net is held still: Ship of the net in process is firable and waits"),
+            "the status line's, from its fields"
         );
         gate.open();
     }

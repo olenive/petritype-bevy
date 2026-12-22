@@ -827,7 +827,7 @@ mod tests {
         )));
         app.world_mut()
             .resource_mut::<OuterNotes>()
-            .note_press("Change: Change is not enabled".into());
+            .note_press("Change: Change is not enabled".to_string());
         let frames = until_idle(&mut app, 100);
         // Three seconds of notes at a tenth of a second a frame, and the
         // frame after.

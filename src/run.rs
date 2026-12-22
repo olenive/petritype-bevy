@@ -1047,7 +1047,7 @@ pub(crate) fn move_clock(
         };
         if let Err(error) = done {
             info!("{error}");
-            notes.note_launch(crate::said::refusal(&net.0, &net.0, &error));
+            notes.note_launch(crate::marked::refusal_said(&net.0, &net.0, &error));
         }
     }
 }
@@ -1078,7 +1078,7 @@ fn refused(mode: &mut RunMode, notes: &mut OuterNotes, net: &Net, error: &NetErr
     } else {
         warn!("{what}: {error}");
     }
-    notes.note_launch(crate::said::refusal(net, net, error));
+    notes.note_launch(crate::marked::refusal_said(net, net, error));
     *mode = RunMode::Idle;
 }
 

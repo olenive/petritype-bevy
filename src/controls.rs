@@ -106,6 +106,7 @@ use crate::inner_nets::{Holder, InnerNets, InnerNetsMut, Inners, InnersMut, Peek
 use crate::inner_views::{Hovered, InnerWindows, OpensWindows, SidePanel};
 use crate::key_sheet::{self, KeySheet, SHEET_KEY, SheetHeading, SheetRow};
 use crate::legend::{Legend, LegendDraft};
+use crate::marked::{self, Mark, Marked, Said};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{OuterNotes, Pane, fired_text};
 use crate::pane_render::IsInnerWindow;
@@ -631,7 +632,7 @@ pub(crate) fn build(app: &mut App) {
                 update_status,
                 // After the history moves, so that a place's tooltip reads
                 // the frame's fold while the drawing follows it.
-                (hover, project_tip, key_tip, picture_tip)
+                (hover, project_tip, key_tip, picture_tip, status_tip)
                     .chain()
                     .after(ThumbnailSystems),
             )
@@ -695,8 +696,12 @@ fn setup_controls(mut commands: Commands, theme: Res<Theme>, mode: Res<ViewMode>
             bar.spawn(button(ControlButton::Filter)).with_children(|b| {
                 b.spawn(label("Filter"));
             });
+            // Its words are spans of their own ([`draw_pieces`]); the
+            // pointer over it shows the sentences behind them.
             bar.spawn((
                 StatusText,
+                StatusSentences::default(),
+                Interaction::None,
                 Text::new(String::new()),
                 TextFont::from_font_size(BAR_FONT_SIZE),
                 TextLayout {
@@ -1702,26 +1707,32 @@ fn style_buttons(
 /// `Backspace: up` before `F: fit` (`transit > Depot/#17/cabin   fired: ...`);
 /// the canvas's notice, if any, comes next. While the token filter is active it
 /// is named before those last hints: `filter: class in {"Bird", "Mammal"}`, and
-/// `, projected` while the connection projects the net through it. A net in
-/// process with nothing of its own in flight says what it waits for, if
-/// anything ([`WaitingWords`]): `waiting: ` and the library's words, each net
-/// inside named as a runner names it, cut where long; a remote net says what
-/// its wire last told. Until a function the engine abandoned
-/// returns, the line says so first, and for a moment when it does
-/// ([`Abandoned::standing`], [`Abandoned::returned_note`]); for a moment before
-/// that, a fault, one that went wrong as it ended ([`Abandoned::late_note`]).
+/// `, projected` while the connection projects the net through it. A net
+/// with nothing of its own in flight says what it waits for, if anything
+/// ([`WaitingWords`]): `waiting: ` and a line composed from the answer's
+/// fields, cut where long, a remote net's as its wire last told it. Until a
+/// function the engine abandoned returns, the line says so first, and for a
+/// moment when it does ([`Abandoned::standing`],
+/// [`Abandoned::returned_note`]); for a moment before that, a fault, one
+/// that went wrong as it ended ([`Abandoned::late_note`]).
+///
+/// The line is drawn in pieces, a name from the net and a Petri net term
+/// each told apart from ordinary words ([`marked::colour`]), and the
+/// library's sentence of each line composed in place of one is kept for the
+/// hover ([`status_tip`]).
 #[allow(clippy::too_many_arguments)]
 fn update_status(
+    mut commands: Commands,
     net: NetReader,
     inner: InnerNets,
-    mode: Res<RunMode>,
-    view_mode: Res<ViewMode>,
+    (mode, view_mode, theme): (Res<RunMode>, Res<ViewMode>, Res<Theme>),
     token_filter: Res<TokenFilter>,
     notes: Res<OuterNotes>,
     abandoned: Res<Abandoned>,
     stats: Res<FiringStats>,
     mut waiting: Local<WaitingWords>,
-    mut status: Query<&mut Text, With<StatusText>>,
+    mut status: Query<(Entity, &mut StatusSentences, Option<&Children>), With<StatusText>>,
+    mut spans: Query<(&mut TextSpan, &mut TextColor)>,
 ) {
     let waiting = waiting.of(&net.outer());
     let net = net.view();
@@ -1742,34 +1753,139 @@ fn update_status(
         .and_then(Inners::canvas_view)
         .and_then(|view| notes.text(view));
     let refused = abandoned.standing(abandoned.now());
-    let said: Vec<&str> = [
+    let plain: Vec<Said> = [
         refused.as_deref(),
         abandoned.late_note(),
         abandoned.returned_note(),
         outer.as_deref(),
-        notes.press_note(),
-        notes.launch_note(),
-        waiting,
     ]
     .into_iter()
     .flatten()
+    .map(|text| Said::as_is(text.to_owned()))
     .collect();
+    let said: Vec<&Said> = plain
+        .iter()
+        .chain(notes.press_said())
+        .chain(notes.launch_said())
+        .chain(waiting)
+        .collect();
     let landed = stats
         .last_landing()
         .and_then(|landing| landing.note.as_deref());
-    let line = status_line(
+    let lines: Vec<&Marked> = said.iter().map(|said| &said.line).collect();
+    let line = status_pieces(
         &net,
         inner,
         *mode,
         *view_mode,
         filter.as_deref(),
-        &said,
+        &lines,
         landed,
     );
-    for mut text in &mut status {
-        if text.0 != line {
-            text.0.clone_from(&line);
+    let sentences: Vec<String> = said
+        .iter()
+        .filter_map(|said| said.sentence.clone())
+        .collect();
+    let palette = theme.palette();
+    for (entity, mut kept, children) in &mut status {
+        if kept.0 != sentences {
+            kept.0.clone_from(&sentences);
         }
+        draw_pieces(
+            &mut commands,
+            entity,
+            children,
+            &mut spans,
+            line.pieces(),
+            &palette,
+        );
+    }
+}
+
+/// The sentences of the library's that the status line's composed lines
+/// stand for, in the order the line says them, which its hover shows
+/// ([`status_tip`]); empty where the line composed none.
+#[derive(Component, Debug, Default)]
+pub(crate) struct StatusSentences(pub(crate) Vec<String>);
+
+/// Draws `pieces` as the spans of the text `entity`, whose spans are
+/// `children`, one span a piece in its mark's colour ([`marked::colour`]):
+/// a span is changed only where its text or colour differs, and spans are
+/// added or taken away to match the count.
+fn draw_pieces(
+    commands: &mut Commands,
+    entity: Entity,
+    children: Option<&Children>,
+    spans: &mut Query<(&mut TextSpan, &mut TextColor)>,
+    pieces: &[(String, Mark)],
+    palette: &Palette,
+) {
+    let have: Vec<Entity> = children
+        .map(|children| {
+            children
+                .iter()
+                .filter(|child| spans.contains(*child))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (index, (text, mark)) in pieces.iter().enumerate() {
+        let colour = marked::colour(*mark, palette);
+        match have.get(index) {
+            Some(&span) => {
+                if let Ok((mut shown, mut painted)) = spans.get_mut(span) {
+                    if shown.0 != *text {
+                        shown.0.clone_from(text);
+                    }
+                    if painted.0 != colour {
+                        painted.0 = colour;
+                    }
+                }
+            }
+            None => {
+                commands.entity(entity).with_child((
+                    TextSpan::new(text.clone()),
+                    TextFont::from_font_size(BAR_FONT_SIZE),
+                    TextColor(colour),
+                ));
+            }
+        }
+    }
+    for &extra in have.iter().skip(pieces.len()) {
+        commands.entity(extra).despawn();
+    }
+}
+
+/// Over the status line, at once, the tooltip says the library's own
+/// sentence of each line the status line composed in its place, one to a
+/// line ([`StatusSentences`]); nothing where it composed none. Moving off
+/// hides it: [`hover`] hides what no system shows.
+fn status_tip(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    status: Query<(&Interaction, &StatusSentences), With<StatusText>>,
+    mut tooltip: Query<&mut Node, With<Tooltip>>,
+    mut tooltip_text: Query<&mut Text, With<TooltipText>>,
+) {
+    let Some(text) = status
+        .iter()
+        .find(|(interaction, sentences)| {
+            **interaction != Interaction::None && !sentences.0.is_empty()
+        })
+        .map(|(_, sentences)| sentences.0.join("\n"))
+    else {
+        return;
+    };
+    let (Ok(window), Ok(mut node)) = (windows.single(), tooltip.single_mut()) else {
+        return;
+    };
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    node.display = Display::Flex;
+    place_tooltip(&mut node, cursor, window, &text);
+    if let Ok(mut shown) = tooltip_text.single_mut()
+        && shown.0 != text
+    {
+        shown.0 = text;
     }
 }
 
@@ -1785,6 +1901,7 @@ fn update_status(
 /// inner | 5 outer`. Beside the count, the note the transition function of
 /// the last landing handed back, `landed`, as text: `fired: 3   note: held
 /// for the parade`.
+#[cfg(test)]
 fn status_line(
     net: &NetView,
     inner: Option<Inners>,
@@ -1794,12 +1911,29 @@ fn status_line(
     notes: &[&str],
     landed: Option<&str>,
 ) -> String {
+    let notes: Vec<Marked> = notes.iter().map(|note| Marked::of_plain(*note)).collect();
+    let notes: Vec<&Marked> = notes.iter().collect();
+    status_pieces(net, inner, mode, view_mode, filter, &notes, landed).text()
+}
+
+/// The status line ([`status_line`]) in pieces, each note's as it is
+/// marked and the rest ordinary words.
+fn status_pieces(
+    net: &NetView,
+    inner: Option<Inners>,
+    mode: RunMode,
+    view_mode: ViewMode,
+    filter: Option<&str>,
+    notes: &[&Marked],
+    landed: Option<&str>,
+) -> Marked {
     // A read-only view has no run mode to report.
     let mode = match view_mode {
         ViewMode::Interactive => mode.label(),
         ViewMode::ReadOnly => "read-only",
     };
     let remote = net.remote();
+    let mut said = Marked::default();
     let mut line = String::new();
     if let Some(crumb) = inner.and_then(|inner| inner.breadcrumb(inner.shown()?)) {
         line.push_str(&crumb);
@@ -1810,8 +1944,10 @@ fn status_line(
         line.push_str("   ");
     }
     for note in notes {
-        line.push_str(note);
-        line.push_str("   ");
+        said = said
+            .plain(std::mem::take(&mut line))
+            .then((*note).clone())
+            .plain("   ");
     }
     let mut fired = match inner.and_then(|inner| inner.fired(inner.canvas_view()?)) {
         Some((own, outer)) => fired_text(own, outer),
@@ -1859,7 +1995,7 @@ fn status_line(
             ));
         }
     }
-    line
+    said.plain(line)
 }
 
 /// What the status line says of the net's clock at `now`, the viewer's own
@@ -1888,56 +2024,62 @@ pub(crate) fn clock_words(clock: Option<NetClock>, now: std::time::SystemTime) -
     (!words.is_empty()).then(|| words.join("   "))
 }
 
-/// How much of what a net waits for the status line says: the words are
-/// cut as long texts are ([`truncate`]) after this many characters, so that
+/// How much of what a net waits for the status line says: the line is cut
+/// as long texts are ([`truncate`]) after this many characters, so that
 /// where it is, said last and innermost first, is what goes first.
 const WAITING_CHARS: usize = 160;
 
-/// The words of what a net waits for, as the status line says them: as its
-/// source gives them, cut where long ([`WAITING_CHARS`]).
+/// The words of what a net waits for as its source gives them, cut where
+/// long ([`WAITING_CHARS`]): what the status line shows where the
+/// answer's fields do not all read.
+#[cfg(test)]
 fn waiting_said(words: &str) -> String {
     truncate(words, WAITING_CHARS)
 }
 
 /// What a net waits for while nothing of its own is in flight, as the
-/// status line says it: `waiting: ` and its source's words, cut where long
-/// ([`waiting_said`]). A net in process's ([`Net::waiting`](petritype::Net::waiting))
-/// is worked out again only when what is enabled or due may have changed,
-/// or once the net's clock passes the instant the answer names; a remote
-/// net's is what its wire last told ([`RemoteNet::waiting_at`]).
+/// status line says it: `waiting: ` and a line composed from the answer's
+/// fields, cut where long, with its words on the hover
+/// ([`NetWaits::said`](crate::waiting::NetWaits::said)). A net in
+/// process's ([`Net::waiting`](petritype::Net::waiting)) is worked out
+/// again only when what is enabled or due may have changed, or once the
+/// net's clock passes the instant the answer names; a remote net's is what
+/// its wire last told ([`RemoteNet::waiting_at`]).
 #[derive(Default)]
 struct WaitingWords {
     key: Option<(Epoch, crate::reader::EnabledKey)>,
-    words: Option<String>,
+    said: Option<Said>,
     /// The instant the answer names, if any
     /// ([`NetWaits::at`](crate::waiting::NetWaits::at)).
     named: Option<crate::clock::LaunchTime>,
 }
 
 impl WaitingWords {
-    /// The words for `outer`, the outer net.
-    fn of(&mut self, outer: &NetView) -> Option<&str> {
+    /// What the status line says for `outer`, the outer net.
+    fn of(&mut self, outer: &NetView) -> Option<&Said> {
         if let Some(remote) = outer.remote() {
             self.key = None;
             self.named = None;
-            self.words = (outer.in_flight_count() == 0)
-                .then(|| remote.waiting_at(crate::clock::now()))
+            let now = crate::clock::now();
+            self.said = (outer.in_flight_count() == 0)
+                .then(|| remote.waiting_at(now))
                 .flatten()
-                .map(|waits| format!("waiting: {}", waiting_said(&waits.words)));
-            return self.words.as_deref();
+                .map(|waits| waits.said(outer.reading_at(now), WAITING_CHARS));
+            return self.said.as_ref();
         }
         let key = (outer.epoch(), outer.enabled_key());
         // Something in a net inside comes due with no change the key sees.
-        let passed = self.named.is_some_and(|named| outer.reading() >= named);
+        let reading = outer.reading();
+        let passed = self.named.is_some_and(|named| reading >= named);
         if self.key != Some(key) || passed {
             let waits = (outer.in_flight_count() == 0)
                 .then(|| outer.waiting())
                 .flatten();
             self.named = waits.as_ref().and_then(|waits| waits.at);
-            self.words = waits.map(|waits| format!("waiting: {}", waiting_said(&waits.words)));
+            self.said = waits.map(|waits| waits.said(reading, WAITING_CHARS));
             self.key = Some(key);
         }
-        self.words.as_deref()
+        self.said.as_ref()
     }
 }
 
@@ -2311,6 +2453,23 @@ fn picture_tip(
     {
         shown.0 = text.to_string();
     }
+}
+
+/// The text of the first `T` in `world`, as drawn: its own text, then its
+/// spans' in order, which the status line's pieces are ([`draw_pieces`]).
+#[cfg(test)]
+pub(crate) fn drawn_text<T: Component>(world: &mut World) -> Option<String> {
+    let mut texts = world.query_filtered::<(&Text, Option<&Children>), With<T>>();
+    let (text, children) = texts.iter(world).next()?;
+    let children: Vec<Entity> = children.map(|c| c.iter().collect()).unwrap_or_default();
+    let mut line = text.0.clone();
+    let mut spans = world.query::<&TextSpan>();
+    for child in children {
+        if let Ok(span) = spans.get(world, child) {
+            line.push_str(&span.0);
+        }
+    }
+    Some(line)
 }
 
 /// What a button's tooltip says: the key it answers to on the first line
@@ -3118,9 +3277,7 @@ mod tests {
         assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
         let line = text_of::<StatusText>(&mut app).expect("the status line");
         assert!(
-            line.starts_with(
-                "waiting: firing 1 of transition \"Approve\" waits for a launch   fired: 0   "
-            ),
+            line.starts_with("waiting: firing 1 of Approve waits for its launch   fired: 0   "),
             "{line}"
         );
         assert!(line.contains("   reserved: 2   in flight: 0   "), "{line}");
@@ -3149,7 +3306,7 @@ mod tests {
         let waiting = |remote: &RemoteNet| {
             WaitingWords::default()
                 .of(&NetView::of_remote(remote))
-                .map(str::to_string)
+                .map(|said| said.line.text())
         };
         assert_eq!(waiting(&remote), None, "nothing told");
         let tell = |method: &str, params: serde_json::Value| {
@@ -3170,7 +3327,7 @@ mod tests {
                                            "transition": "Board Depot"}}),
         );
         remote.pump();
-        let said = Some(format!("waiting: {words}"));
+        let said = Some("waiting: firing 4 of Board Depot waits for its launch".to_string());
         assert_eq!(waiting(&remote), said);
         tell(
             "clock",
@@ -3215,16 +3372,23 @@ mod tests {
         let said = |remote: &RemoteNet| {
             WaitingWords::default()
                 .of(&NetView::of_remote(remote))
-                .map(str::to_string)
+                .map(|said| said.line.text())
+        };
+        // The runner's own words, which the hover shows.
+        let sentence = |remote: &RemoteNet| {
+            WaitingWords::default()
+                .of(&NetView::of_remote(remote))
+                .and_then(|said| said.sentence.clone())
         };
         let tell = |method: &str, params: Value| {
             handle.push(json!({"method": method, "params": params}).to_string());
         };
         assert_eq!(
-            said(&remote),
-            Some(format!("waiting: {at_eleven}")),
+            said(&remote).as_deref(),
+            Some("waiting: the clock: Board Depot is due to fire at 11:00"),
             "the state's"
         );
+        assert_eq!(sentence(&remote), Some(format!("waiting: {at_eleven}")));
         // The state's clock is the real one: a day on by the viewer's own
         // time, its reading is past eleven.
         let a_day_on = crate::clock::now() + Duration::from_secs(86_400);
@@ -3261,10 +3425,14 @@ mod tests {
         );
         remote.pump();
         assert_eq!(
-            said(&remote),
-            Some(format!("waiting: {}", truncate(free, WAITING_CHARS))),
-            "the idle's, cut where long, through a heartbeat"
+            said(&remote).as_deref(),
+            Some(
+                "waiting: Board Depot waits for a free token: token 1 at Depot, which it would \
+                 take, carrying a net with a firing of Sit in flight in Depot/#1/cabin"
+            ),
+            "the idle's, through a heartbeat"
         );
+        assert_eq!(sentence(&remote), Some(format!("waiting: {free}")));
         tell(
             "idle",
             json!({"idle_since": "2026-12-08T10:00:00.000Z", "marking_version": 3,
@@ -3281,7 +3449,11 @@ mod tests {
                                "transition": "Board Depot", "clock": clock_wait}}),
         );
         remote.pump();
-        assert_eq!(said(&remote), Some(format!("waiting: {launch}")));
+        assert_eq!(
+            said(&remote).as_deref(),
+            Some("waiting: firing 4 of Board Depot waits for its launch")
+        );
+        assert_eq!(sentence(&remote), Some(format!("waiting: {launch}")));
         assert!(
             remote.waiting_at(a_day_on).is_some(),
             "a launch, its clock's instant read or not"
@@ -3329,7 +3501,10 @@ mod tests {
         remote.pump();
         answer(&handle, later.clone());
         remote.pump();
-        assert_eq!(said(&remote), Some(format!("waiting: {launch}")));
+        assert_eq!(
+            said(&remote).as_deref(),
+            Some("waiting: firing 4 of Board Depot waits for its launch")
+        );
         later["marking_version"] = json!(15);
         later["transitions"]["Board Depot"]["in_flight"] = json!([
             {"firing": 5, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": []}
@@ -3347,24 +3522,28 @@ mod tests {
     }
 
     /// What `bakery`, loaded at 06:00 on a clock standing still, waits for,
-    /// said on the status line in its runner's words, which are those of
-    /// the same net in process, with `quote` for the quote around a name,
-    /// each runtime quoting its own way: the clock, by the state; advanced
-    /// and run, the clock again, by the stop; advanced and run once more,
-    /// `Open`'s launch, which the next move of the clock leaves standing.
-    /// `settle` hands the runner's lines to `remote` until what it names
-    /// holds.
+    /// said on the status line in the line the same net in process
+    /// composes from its answer's fields, and on the hover in its runner's
+    /// words, which are those of the net in process with `quote` for the
+    /// quote around a name, each runtime quoting its own way: the clock, by
+    /// the state; advanced and run, the clock again, by the stop; advanced
+    /// and run once more, `Open`'s launch, which the next move of the clock
+    /// leaves standing. `settle` hands the runner's lines to `remote` until
+    /// what it names holds.
     fn says_what_bakery_waits_for(mut remote: RemoteNet, quote: &str, settle: &mut Settle) {
         use crate::remote::testing::{bakery_net, six};
         use petritype::drivers::{Limits, Mode, run};
         let said = |remote: &RemoteNet| {
             WaitingWords::default()
                 .of(&NetView::of_remote(remote))
-                .map(str::to_string)
+                .map(|said| (said.line.text(), said.sentence.clone()))
         };
-        let as_said = |waiting: Option<petritype::Waiting>| {
-            let words = waiting.expect("the net waits").words().replace('"', quote);
-            Some(format!("waiting: {}", waiting_said(&words)))
+        let as_said = |twin: &petritype::Net, waiting: Option<petritype::Waiting>| {
+            let waiting = waiting.expect("the net waits");
+            let local =
+                crate::waiting::NetWaits::of_local(twin, &waiting).said(twin.now(), WAITING_CHARS);
+            let words = waiting.words().replace('"', quote);
+            Some((local.line.text(), Some(format!("waiting: {words}"))))
         };
         let minutes = |minutes: u64| six() + Duration::from_secs(60 * minutes);
         let reads = |minutes: petritype::SystemTime| {
@@ -3375,8 +3554,11 @@ mod tests {
         };
         let mut twin = bakery_net(0.0);
 
-        assert_eq!(said(&remote), as_said(twin.waiting()), "the state's");
-        assert!(said(&remote).is_some_and(|said| said.contains("Stir")));
+        assert_eq!(said(&remote), as_said(&twin, twin.waiting()), "the state's");
+        assert_eq!(
+            said(&remote).map(|(line, _)| line).as_deref(),
+            Some("waiting: the clock: Stir is due to fire at 06:10")
+        );
 
         remote
             .request("advance", serde_json::json!({}))
@@ -3389,8 +3571,8 @@ mod tests {
         settle(&mut remote, "the run's stop", &stopped);
         twin.advance().expect("06:10");
         let summary = run(&mut twin, Mode::Concurrent, Limits::default()).expect("the run");
-        assert_eq!(said(&remote), as_said(summary.waiting), "the stop's");
-        assert!(said(&remote).is_some_and(|said| said.contains("Open")));
+        assert_eq!(said(&remote), as_said(&twin, summary.waiting), "the stop's");
+        assert!(said(&remote).is_some_and(|(line, _)| line.contains("Open")));
 
         remote
             .request("advance", serde_json::json!({}))
@@ -3402,9 +3584,9 @@ mod tests {
         settle(&mut remote, "the run's stop", &stopped);
         twin.advance().expect("06:30");
         let summary = run(&mut twin, Mode::Concurrent, Limits::default()).expect("the run");
-        let launch = as_said(summary.waiting);
+        let launch = as_said(&twin, summary.waiting);
         assert_eq!(said(&remote), launch, "the stop's");
-        assert!(said(&remote).is_some_and(|said| said.contains("waits for a launch")));
+        assert!(said(&remote).is_some_and(|(line, _)| line.contains("waits for its launch")));
 
         remote
             .request("advance", serde_json::json!({}))
@@ -4043,9 +4225,10 @@ mod tests {
     }
 
     /// The text of the first entity with `T` and a `Text`.
+    /// The text of the first `T`, as drawn: its own text, then its spans'
+    /// in order.
     fn text_of<T: Component>(app: &mut App) -> Option<String> {
-        let mut query = app.world_mut().query_filtered::<&Text, With<T>>();
-        query.iter(app.world()).next().map(|text| text.0.clone())
+        drawn_text::<T>(app.world_mut())
     }
 
     #[test]
@@ -4283,15 +4466,21 @@ mod tests {
         let ship = net(&mut app).nested(yard.id(), carrier).expect("the ship")[0]
             .1
             .id();
-        let said = waiting_said(&format!(
-            "transition \"Unload\" waits for a free token: a firing of transition \"Inspect\" \
-             is in flight in the net with nested_id {ship}, which a token it would take at place \
-             \"Yard\" carries, until it lands"
-        ));
-        assert_eq!(said.chars().count(), WAITING_CHARS + 3, "cut: {said}");
         assert!(
-            line.starts_with(&format!("waiting: {said}   fired: 0   ")),
+            line.starts_with(
+                "waiting: Unload waits for a free token: token 0 at Yard, which it would take, \
+                 carrying a net with firing 1 of Inspect in flight in Yard/#0/   fired: 0   "
+            ),
             "{line}"
+        );
+        let words = crate::said::waiting(net(&mut app), &why);
+        assert!(
+            words.starts_with(&format!(
+                "transition \"Unload\" waits for a free token: a firing of transition \
+                 \"Inspect\" is in flight in the net with nested_id {ship}, which a token it \
+                 would take at place \"Yard\" carries, until it lands"
+            )),
+            "{words}"
         );
         let petritype::Waiting::FreeToken(free) = &why else {
             panic!("Unload waits for a free token: {why:?}");
@@ -4380,15 +4569,13 @@ mod tests {
         net
     }
 
-    /// What a net in process waits for is said on the status line in the
-    /// library's words, cut as long texts are ([`truncate`]) after
-    /// [`WAITING_CHARS`] characters whatever they name, so that where it
-    /// is, said last and innermost first, goes first: the longest words, of
-    /// a switched-off firing between tries whose deadline is due, in a net
-    /// two levels inside, are cut there. The instant, what is due and where
-    /// are the answer's fields.
+    /// The longest words of what a net waits for, of a switched-off firing
+    /// between tries whose deadline is due, in a net two levels inside, are
+    /// longer than the status line says ([`WAITING_CHARS`]); the line
+    /// composed from the answer's fields says the instant, what is due and
+    /// where whole, and the words go on its hover, whole too.
     #[test]
-    fn the_status_line_cuts_what_a_net_waits_for_where_long() {
+    fn the_status_line_says_a_long_wait_whole_from_its_fields() {
         let head = "waits for the clock: firing 1 of transition \"Charge\" waits between tries for \
                     its transition to be switched on, and reaches its net_time_deadline at \
                     2027-01-15T08:00:01.000Z";
@@ -4419,13 +4606,160 @@ mod tests {
             format!("{head}{IN_TILLS} (in the net of token 0 of place \"Shelf\")")
         );
         assert!(head.chars().count() > WAITING_CHARS, "longer than the cut");
+        let words = clock.words.clone();
         let mut app = bar_app_on_net(net, ViewMode::Interactive);
         let line = text_of::<StatusText>(&mut app).expect("the status line");
-        let cut: String = head.chars().take(WAITING_CHARS).collect();
         assert!(
-            line.starts_with(&format!("waiting: {cut}...   fired: 0   ")),
+            line.starts_with(
+                "waiting: the clock: firing 1 of Charge reaches its net-time deadline at \
+                 08:00:01, between tries and switched off (in Shelf/#0/ > Tills/#0/)   fired: 0   "
+            ),
             "{line}"
         );
+        let sentences = app
+            .world_mut()
+            .query::<&StatusSentences>()
+            .single(app.world())
+            .expect("one status line")
+            .0
+            .clone();
+        assert_eq!(sentences, [format!("waiting: {words}")]);
+    }
+
+    /// The status line's spans, in order, each with its colour.
+    fn status_spans(app: &mut App) -> Vec<(String, Color)> {
+        let world = app.world_mut();
+        let children: Vec<Entity> = world
+            .query_filtered::<&Children, With<StatusText>>()
+            .single(world)
+            .map(|children| children.iter().collect())
+            .unwrap_or_default();
+        let mut spans = world.query::<(&TextSpan, &TextColor)>();
+        children
+            .into_iter()
+            .filter_map(|child| spans.get(world, child).ok())
+            .map(|(span, colour)| (span.0.clone(), colour.0))
+            .collect()
+    }
+
+    /// The status line draws its words in pieces: a name from the net and
+    /// a Petri net term each in the colour the one rule gives it
+    /// ([`marked::colour`]), ordinary words in the bar's text colour, and
+    /// in the other theme's colours once the theme changes. Over the line,
+    /// at once, the tooltip says the library's own words of what the net
+    /// waits for; over a line that composed nothing, it says nothing.
+    #[test]
+    fn the_status_line_marks_names_and_terms_and_its_hover_says_the_librarys_words() {
+        use petritype::{Lent, TakeArc};
+        let mut net = placed(false, |b| {
+            let desk = b.place::<u32>("Desk");
+            b.seed(desk, [1]);
+            b.transition(
+                "Hold",
+                (TakeArc::new(desk).named("desk"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .waits_for_launch();
+        });
+        let hold = net.transition_named("Hold").expect("Hold");
+        net.fire(hold).expect("Hold fires").expect("reserved");
+        let mut app = bar_app_on_net(net, ViewMode::Interactive);
+        let theme = *app.world().resource::<Theme>();
+        for theme in [theme, theme.toggled()] {
+            *app.world_mut().resource_mut::<Theme>() = theme;
+            app.update();
+            let palette = theme.palette();
+            let (plain, name, term) = (
+                marked::colour(Mark::Plain, &palette),
+                marked::colour(Mark::Name, &palette),
+                marked::colour(Mark::Term, &palette),
+            );
+            assert!(
+                name != plain && term != plain && name != term,
+                "names and terms told apart from ordinary words, and from each other"
+            );
+            let spans = status_spans(&mut app);
+            assert_eq!(
+                spans[..6],
+                [
+                    ("waiting: ".to_string(), plain),
+                    ("firing 1".to_string(), term),
+                    (" of ".to_string(), plain),
+                    ("Hold".to_string(), name),
+                    (" waits for its ".to_string(), plain),
+                    ("launch".to_string(), term),
+                ],
+                "{theme:?}"
+            );
+            assert!(
+                spans[6].0.starts_with("   fired: 0   ") && spans[6].1 == plain,
+                "the rest in ordinary words: {spans:?}"
+            );
+            assert_eq!(spans.len(), 7, "{spans:?}");
+        }
+
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(300.0, 20.0)));
+        app.world_mut().spawn((window, PrimaryWindow));
+        let over = |app: &mut App, interaction: Interaction| {
+            let mut status = app
+                .world_mut()
+                .query_filtered::<&mut Interaction, With<StatusText>>();
+            *status.single_mut(app.world_mut()).expect("the status line") = interaction;
+            app.update();
+            tip(app)
+        };
+        assert_eq!(
+            over(&mut app, Interaction::Hovered).as_deref(),
+            Some("waiting: firing 1 of transition \"Hold\" waits for a launch"),
+            "at once"
+        );
+        assert_eq!(
+            over(&mut app, Interaction::None),
+            None,
+            "moving off hides it"
+        );
+
+        let mut idle = bar_app_on_net(placed(false, |_| {}), ViewMode::Interactive);
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(300.0, 20.0)));
+        idle.world_mut().spawn((window, PrimaryWindow));
+        assert_eq!(
+            over(&mut idle, Interaction::Hovered),
+            None,
+            "nothing composed, nothing to say"
+        );
+    }
+
+    /// A composed line longer than [`WAITING_CHARS`] is cut there, as long
+    /// texts are ([`truncate`]), so that where it is, said last, goes
+    /// first: a firing reserved of a transition with a long name, in a net
+    /// inside. The words stay whole on the hover.
+    #[test]
+    fn a_long_composed_wait_is_cut_where_it_is_first() {
+        use petritype::{Lent, TakeArc};
+        let name = format!("Hold{}", "s".repeat(140));
+        let mut net = placed(true, |b| {
+            let desk = b.place::<u32>("Desk");
+            b.seed(desk, [1]);
+            b.transition(
+                &name,
+                (TakeArc::new(desk).named("desk"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .waits_for_launch();
+        });
+        in_placed(&mut net, true, |net| {
+            let hold = net.transition_named(&name).expect("Hold");
+            net.fire(hold).expect("Hold fires").expect("reserved");
+        });
+        let whole = format!("firing 1 of {name} waits for its launch{IN_TILLS_LINE}");
+        assert!(whole.chars().count() > WAITING_CHARS);
+        let cut: String = whole.chars().take(WAITING_CHARS).collect();
+        let words = format!("firing 1 of transition {name:?} waits for a launch{IN_TILLS}");
+        says_it_waits(net, &truncate(&words, WAITING_CHARS), &format!("{cut}..."));
     }
 
     /// What a net in process waits for is worked out again once its clock
@@ -4455,8 +4789,7 @@ mod tests {
         let line = text_of::<StatusText>(&mut app).expect("the status line");
         assert!(
             line.starts_with(
-                "waiting: waits for the clock: transition \"Ping\" is due to fire at \
-                 2027-01-15T08:00:10.000Z (in the net of the subnet place \"Desk\")   fired: 0   "
+                "waiting: the clock: Ping is due to fire at 08:00:10 (in Desk)   fired: 0   "
             ),
             "{line}"
         );
@@ -4483,6 +4816,9 @@ mod tests {
     /// Where a net [`placed`] inside holds what it declared, as the library
     /// says it: the token by its number.
     const IN_TILLS: &str = " (in the net of token 0 of place \"Tills\")";
+
+    /// Where the status line says a net inside [`placed`] is.
+    const IN_TILLS_LINE: &str = " (in Tills/#0/)";
 
     /// A net on a clock standing still at nine, `declare` declaring in it,
     /// or, `inside`, in the net of its one token in `Tills`, a place a step
@@ -4517,28 +4853,40 @@ mod tests {
             .expect("the net inside")
     }
 
-    /// What `net` waits for, said as the status line says it: `said`; and
-    /// on the line, with the counts after it, where nothing of the net's
-    /// own is in flight, as the line says it only then. The answer, for its
+    /// What `net` waits for: in the library's words, each net named as the
+    /// wire names it, `said`, cut where long, and whole on the status
+    /// line's hover; on the line, composed from the answer's fields,
+    /// `composed`, with the counts after it, where nothing of the net's own
+    /// is in flight, as the line says it only then. The answer, for its
     /// fields.
     #[track_caller]
-    fn says_it_waits(net: petritype::Net, said: &str) -> petritype::Waiting {
+    fn says_it_waits(net: petritype::Net, said: &str, composed: &str) -> petritype::Waiting {
         let why = net.waiting().expect("the net waits");
+        let words = crate::said::waiting(&net, &why);
         assert_eq!(
-            waiting_said(&crate::said::waiting(&net, &why)),
+            waiting_said(&words),
             said,
             "the library's words, each net named as the wire names it: {why}"
         );
         let own_in_flight = !net.in_flight().is_empty();
         let mut app = bar_app_on_net(net, ViewMode::Interactive);
         let line = text_of::<StatusText>(&mut app).expect("the status line");
+        let sentences = app
+            .world_mut()
+            .query::<&StatusSentences>()
+            .single(app.world())
+            .expect("one status line")
+            .0
+            .clone();
         if own_in_flight {
             assert!(!line.contains("waiting: "), "{line}");
+            assert!(sentences.is_empty(), "{sentences:?}");
         } else {
             assert!(
-                line.starts_with(&format!("waiting: {said}   fired: 0   ")),
+                line.starts_with(&format!("waiting: {composed}   fired: 0   ")),
                 "{line}"
             );
+            assert_eq!(sentences, [format!("waiting: {words}")], "on the hover");
         }
         why
     }
@@ -4614,9 +4962,14 @@ mod tests {
                 let hold = net.transition_named("Hold").expect("Hold");
                 net.fire(hold).expect("Hold fires").expect("reserved");
             });
-            let at = if inside { IN_TILLS } else { "" };
+            let (at, line) = if inside {
+                (IN_TILLS, IN_TILLS_LINE)
+            } else {
+                ("", "")
+            };
             let said = format!("firing 1 of transition \"Hold\" waits for a launch{at}");
-            let petritype::Waiting::Launch(launch) = says_it_waits(net, &said) else {
+            let composed = format!("firing 1 of Hold waits for its launch{line}");
+            let petritype::Waiting::Launch(launch) = says_it_waits(net, &said, &composed) else {
                 panic!("a launch");
             };
             assert_eq!(
@@ -4688,7 +5041,11 @@ mod tests {
         );
         assert!(switched_off.chars().count() > WAITING_CHARS);
         for inside in [false, true] {
-            let at = if inside { IN_TILLS } else { "" };
+            let (at, line) = if inside {
+                (IN_TILLS, IN_TILLS_LINE)
+            } else {
+                ("", "")
+            };
             let cases = [
                 (
                     placed(inside, ping),
@@ -4696,6 +5053,7 @@ mod tests {
                         "waits for the clock: transition \"Ping\" is due to fire at {}",
                         nine_and(10)
                     ),
+                    "the clock: Ping is due to fire at 08:00:10",
                     ("Ping", petritype::DueKind::Fire, 10, false),
                 ),
                 (
@@ -4704,6 +5062,7 @@ mod tests {
                         "waits for the clock: transition \"Look\" is due to be asked again at {}",
                         nine_and(5)
                     ),
+                    "the clock: Look is due to be asked again at 08:00:05",
                     ("Look", petritype::DueKind::Recheck, 5, false),
                 ),
                 (
@@ -4713,6 +5072,7 @@ mod tests {
                          is due at {}",
                         nine_and(20)
                     ),
+                    "the clock: the next try of firing 1 of Charge at 08:00:20",
                     ("Charge", petritype::DueKind::Try(first), 20, false),
                 ),
                 (
@@ -4722,17 +5082,21 @@ mod tests {
                          net_time_deadline at {}",
                         nine_and(10)
                     ),
+                    "the clock: firing 1 of Charge reaches its net-time deadline at 08:00:10",
                     ("Charge", petritype::DueKind::Deadline(first), 10, false),
                 ),
                 (
                     charge(inside, Some(10), true),
                     switched_off.clone(),
+                    "the clock: firing 1 of Charge reaches its net-time deadline at 08:00:10, \
+                     between tries and switched off",
                     ("Charge", petritype::DueKind::Deadline(first), 10, true),
                 ),
             ];
-            for (net, words, (name, due, seconds, off)) in cases {
+            for (net, words, composed, (name, due, seconds, off)) in cases {
                 let said = truncate(&format!("{words}{at}"), WAITING_CHARS);
-                let petritype::Waiting::Clock(clock) = says_it_waits(net, &said) else {
+                let composed = format!("{composed}{line}");
+                let petritype::Waiting::Clock(clock) = says_it_waits(net, &said, &composed) else {
                     panic!("the clock: {said}");
                 };
                 assert_eq!(
@@ -4764,13 +5128,18 @@ mod tests {
         for inside in [false, true] {
             let mut net = placed(inside, |b| till(b, 20, None));
             charge_once(&mut net, inside, true);
-            let at = if inside { IN_TILLS } else { "" };
+            let (at, line) = if inside {
+                (IN_TILLS, IN_TILLS_LINE)
+            } else {
+                ("", "")
+            };
             let petritype::Waiting::Switch(switch) = says_it_waits(
                 net,
                 &format!(
                     "firing 1 of transition \"Charge\" waits between tries for its transition \
                      to be switched on{at}"
                 ),
+                &format!("firing 1 of Charge, between tries, waits to be switched on{line}"),
             ) else {
                 panic!("the switch");
             };
@@ -4819,9 +5188,17 @@ mod tests {
                 let look = net.transition_named("Look").expect("Look");
                 net.fire(look).expect("Look launches").expect("named");
             });
-            let at = if inside { IN_TILLS } else { "" };
+            let (at, line) = if inside {
+                (IN_TILLS, IN_TILLS_LINE)
+            } else {
+                ("", "")
+            };
             let said = truncate(&format!("{whole}{at}"), WAITING_CHARS);
-            let petritype::Waiting::FreeToken(free) = says_it_waits(net, &said) else {
+            let composed = format!(
+                "Change waits for a free token: token 0 at Light, which it would take, read by \
+                 firing 1 of Look{line}"
+            );
+            let petritype::Waiting::FreeToken(free) = says_it_waits(net, &said, &composed) else {
                 panic!("a free token");
             };
             let holder = free.holder.expect("Look reads the light");
@@ -4910,7 +5287,14 @@ mod tests {
             );
             let said = truncate(&whole, WAITING_CHARS);
             assert!(said.ends_with("..."), "{said}");
-            let petritype::Waiting::FreeToken(free) = says_it_waits(net, &said) else {
+            let composed = if inside {
+                "Unload waits for a free token: token 0 at Yard, which it would take, carrying a \
+                 net with firing 1 of Inspect in flight in Tills/#0/ > Yard/#0/ (in Tills/#0/)"
+            } else {
+                "Unload waits for a free token: token 0 at Yard, which it would take, carrying a \
+                 net with firing 1 of Inspect in flight in Yard/#0/"
+            };
+            let petritype::Waiting::FreeToken(free) = says_it_waits(net, &said, composed) else {
                 panic!("a free token");
             };
             let holder = free.holder.expect("Inspect, in flight in the ship");
@@ -4973,9 +5357,17 @@ mod tests {
                 let inspect = net.transition_named("Inspect").expect("Inspect");
                 net.fire(inspect).expect("Inspect launches").expect("named");
             });
-            let at = if inside { IN_TILLS } else { "" };
+            let (at, line) = if inside {
+                (IN_TILLS, IN_TILLS_LINE)
+            } else {
+                ("", "")
+            };
             let said = truncate(&format!("{whole}{at}"), WAITING_CHARS);
-            let petritype::Waiting::Held(held) = says_it_waits(net, &said) else {
+            let composed = format!(
+                "the net of token 0 at Shelf is held still with something enabled, read by \
+                 firing 1 of Inspect{line}"
+            );
+            let petritype::Waiting::Held(held) = says_it_waits(net, &said, &composed) else {
                 panic!("held still");
             };
             assert_eq!(
@@ -5224,18 +5616,22 @@ mod tests {
                 1,
                 "round {round}: the step is refused"
             );
-            let note = app
-                .world()
-                .resource::<OuterNotes>()
-                .launch_note()
-                .map(str::to_owned);
+            let notes = app.world().resource::<OuterNotes>();
+            assert_eq!(
+                notes.launch_note(),
+                Some("nothing launches until the function of firing 1 of Dry returns"),
+                "round {round}: the refusal is said"
+            );
+            let sentence = notes.launch_said().and_then(|said| said.sentence.clone());
             assert!(
-                note.as_deref().is_some_and(|note| note.contains(
-                    "has not returned, and neither its net, the nets around it nor the nets \
+                sentence
+                    .as_deref()
+                    .is_some_and(|sentence| sentence.contains(
+                        "has not returned, and neither its net, the nets around it nor the nets \
                      inside them launch anything until it returns: it was abandoned when its \
                      firing ran out of time"
-                )),
-                "round {round}: the refusal is said: {note:?}"
+                    )),
+                "round {round}: in the library's words on the hover: {sentence:?}"
             );
             assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
 
@@ -5315,10 +5711,10 @@ mod tests {
                 .resource::<OuterNotes>()
                 .launch_note()
                 .map(str::to_owned);
-            assert!(
-                note.as_deref()
-                    .is_some_and(|note| note.contains("has not returned")),
-                "round {round}: the refusal is said: {note:?}"
+            assert_eq!(
+                note.as_deref(),
+                Some("nothing launches until the function of firing 1 of Dry returns"),
+                "round {round}: the refusal is said"
             );
 
             gate.open();
@@ -5390,10 +5786,20 @@ mod tests {
             );
             assert_eq!(counts_of(&app).launched, 0, "{mode:?}");
             let said = first_said(&mut app);
+            assert_eq!(
+                said, "Pack could not launch: no executor took its async transition function",
+                "{mode:?}"
+            );
+            let sentence = app
+                .world()
+                .resource::<OuterNotes>()
+                .launch_said()
+                .and_then(|said| said.sentence.clone())
+                .unwrap_or_default();
             assert!(
-                said.starts_with("transition \"Pack\" cannot launch: its function is async")
-                    && said.contains("no spawner"),
-                "{mode:?}: {said}"
+                sentence.starts_with("transition \"Pack\" cannot launch: its function is async")
+                    && sentence.contains("no spawner"),
+                "{mode:?}: on the hover: {sentence}"
             );
         }
 

@@ -2231,9 +2231,12 @@ pub(crate) struct Enabling {
 
 /// What a net waits for (protocol §5 `waiting`), as a state, an `idle` or
 /// an `execution_stopped` tells it: the kind, the words for people, and the
-/// instant of a wait for the clock. The viewer reads nothing else, and
-/// nothing from the words.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+/// fields its kind carries, from which the status line is composed
+/// ([`Told::of_wire`](crate::marked::Told::of_wire)); nothing is read from
+/// the words. The fields beside `kind` and `words` are read leniently, each
+/// as an object or a value as it comes: one missing or unreadable leaves
+/// the words to be shown as they are, and refuses nothing.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub(crate) struct Waiting {
     /// `"launch"`, `"clock"`, `"switch"`, `"free_token"` or `"held"`.
     pub(crate) kind: String,
@@ -2245,6 +2248,11 @@ pub(crate) struct Waiting {
     /// For a launch, what the net waits for on the clock beside it.
     #[serde(default)]
     pub(crate) clock: Option<Box<Waiting>>,
+    /// Every other field its kind carries, as it comes (protocol §5
+    /// `waiting`): `firing`, `transition`, `path`, `nested_id`, `what`,
+    /// `switched_off`, `token`, `use` and `holder`.
+    #[serde(flatten)]
+    pub(crate) fields: serde_json::Map<String, Value>,
 }
 
 /// The loaded net's thread limit (protocol §5, §6.3): how many threads the
@@ -7312,6 +7320,14 @@ mod tests {
                 .to_string(),
             at: Some("2026-12-12T07:00:00.000Z".to_string()),
             clock: None,
+            fields: [
+                ("transition", json!("Rise")),
+                ("what", json!("fire")),
+                ("switched_off", json!(false)),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value))
+            .collect(),
         };
         assert_eq!(waiting.as_ref(), Some(&rise_read));
         let idle = notification(json!({"method": "idle", "params": {

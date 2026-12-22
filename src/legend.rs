@@ -701,7 +701,9 @@ impl LegendActions<'_> {
             (_, PressStatus::Error(code)) => code.clone(),
             _ => "nothing to do".to_string(),
         };
-        self.notes.note_press(format!("{label}: {reason}"));
+        self.notes.note_press(
+            crate::marked::Said::composed(answer.line, reason).led(&format!("{label}: ")),
+        );
     }
 
     /// Whether a toggle row is on: a `switch` row's transition's switch,
@@ -1647,13 +1649,17 @@ mod tests {
             .map(str::to_string)
     }
 
+    /// The library's words of the last press's note, which the status
+    /// line's hover shows, where the note was composed in their place.
+    fn press_sentence(app: &App) -> Option<String> {
+        app.world()
+            .resource::<OuterNotes>()
+            .press_said()
+            .and_then(|said| said.sentence.clone())
+    }
+
     fn status(app: &mut App) -> String {
-        let mut query = app.world_mut().query_filtered::<&Text, With<StatusText>>();
-        query
-            .iter(app.world())
-            .next()
-            .map(|text| text.0.clone())
-            .unwrap_or_default()
+        crate::controls::drawn_text::<StatusText>(app.world_mut()).unwrap_or_default()
     }
 
     /// A window with the pointer in it, so that a tooltip can be shown.
@@ -2331,11 +2337,15 @@ mod tests {
 
         press(&mut app, LegendWidget::Press(0));
         let said = note(&app).expect("the refusal is noted");
+        assert_eq!(
+            said,
+            "Serve: Serve waits for a free token: a firing of Look reads a token it would take"
+        );
+        let sentence = press_sentence(&app).expect("on the hover");
         assert!(
-            said.starts_with("Serve: transition \"Serve\"")
-                && said.contains("waits for a free token")
-                && said.contains("\"Look\""),
-            "{said}"
+            sentence.starts_with("Serve: transition \"Serve\" waits for a free token")
+                && sentence.contains("\"Look\""),
+            "{sentence}"
         );
         app.update();
         assert!(status(&mut app).starts_with(&said), "{}", status(&mut app));
@@ -2777,10 +2787,16 @@ mod tests {
         assert_eq!(
             note(&app),
             Some(format!(
+                "Ship: Ship is not enabled: switched off, and firing {oldest} stays reserved"
+            )),
+            "a dim launch row still sends"
+        );
+        assert_eq!(
+            press_sentence(&app),
+            Some(format!(
                 "Ship: transition \"Ship\" is not enabled: switched off; its firing {oldest} \
                  stays reserved"
             )),
-            "a dim launch row still sends"
         );
         assert_eq!(reserved(&app).len(), 2, "the reservation stands");
 
@@ -2857,8 +2873,12 @@ mod tests {
         press(&mut app, LegendWidget::Press(0));
         assert_eq!(
             note(&app).as_deref(),
-            Some("Serve: transition \"Ship\" is not enabled: switched off"),
+            Some("Serve: Ship is not enabled: switched off"),
             "a dim fire row still sends"
+        );
+        assert_eq!(
+            press_sentence(&app).as_deref(),
+            Some("Serve: transition \"Ship\" is not enabled: switched off")
         );
         assert_eq!(app.world().resource::<NetRes>().0.count(inbox.id()), 1);
     }
@@ -3104,12 +3124,13 @@ mod tests {
     }
 
     /// A fire button whose transition is enabled and held back by one of
-    /// higher priority: its row is dim, and the net refuses a press in the
-    /// library's words, naming the transition that outranks it, which the
-    /// status line says with the button's label; once that one has fired,
-    /// the row is lit and a press serves the car.
+    /// higher priority: its row is dim, and the net refuses a press naming
+    /// the transition that outranks it, which the status line says with the
+    /// button's label, composed from the refusal's fields with the
+    /// library's words on the hover; once that one has fired, the row is
+    /// lit and a press serves the car.
     #[test]
-    fn a_press_of_an_outranked_transition_is_dim_and_refused_in_the_librarys_words() {
+    fn a_press_of_an_outranked_transition_is_dim_and_refused_saying_what_outranks_it() {
         let mut b = NetBuilder::new();
         let queue = b.place::<String>("Queue");
         let served = b.place::<String>("Served");
@@ -3151,11 +3172,13 @@ mod tests {
 
         press(&mut app, LegendWidget::Press(0));
         let said = note(&app).expect("the refusal is noted");
+        assert_eq!(said, "Serve: Serve is outranked by Sound (priority 5)");
+        let sentence = press_sentence(&app).expect("on the hover");
         assert!(
-            said.starts_with("Serve: transition \"Serve\"")
-                && said.contains("is outranked")
-                && said.contains("\"Sound\""),
-            "{said}"
+            sentence.starts_with("Serve: transition \"Serve\"")
+                && sentence.contains("is outranked")
+                && sentence.contains("\"Sound\""),
+            "{sentence}"
         );
         app.update();
         assert!(status(&mut app).starts_with(&said), "{}", status(&mut app));
@@ -3349,6 +3372,10 @@ mod tests {
         press(&mut app, LegendWidget::Press(0));
         assert_eq!(
             note(&app).as_deref(),
+            Some("Serve: Serve is not enabled: no binding")
+        );
+        assert_eq!(
+            press_sentence(&app).as_deref(),
             Some("Serve: transition \"Serve\" is not enabled: no binding")
         );
 
@@ -5792,7 +5819,7 @@ mod tests {
                         digit(&mut app, 0);
                         assert_eq!(
                             note(&app).as_deref(),
-                            Some("Serve: transition \"Serve\" is not enabled: no binding")
+                            Some("Serve: Serve is not enabled: no binding")
                         );
                         assert_eq!(super::DIGITS.len(), 9);
                     }

@@ -29,6 +29,7 @@ use serde_json::json;
 
 use crate::clock::LaunchTime;
 use crate::local_views::LocalViews;
+use crate::marked::Marked;
 use crate::mirror::NetRes;
 use crate::remote::{Followed, InnerViewId, Outcome, PathStep, RemoteNet, TokenValue, WireHolder};
 use crate::run::{Executor, Launches};
@@ -581,6 +582,11 @@ pub struct PressAnswer {
     /// in process answered `pressed`, why the net refused to wait for its
     /// firing under [`Executor::Blocking`], if it did.
     pub reason: Option<String>,
+    /// For a press a net in process refused for why its transition cannot
+    /// launch now, the line the status line shows in place of `reason`,
+    /// composed from the refusal's fields
+    /// ([`refusal_line`](crate::marked::refusal_line)).
+    pub(crate) line: Option<Marked>,
 }
 
 impl PressAnswer {
@@ -624,10 +630,20 @@ impl PressAnswer {
                 (PressStatus::Error(code.to_string()), Some(reason))
             }
         };
+        let line = match result {
+            Err(
+                PressError::Fire(error)
+                | PressError::Launch(error)
+                | PressError::Cancel(error)
+                | PressError::Switch(error),
+            ) => crate::marked::refusal_line(net, net, error),
+            _ => None,
+        };
         Self {
             control: control.to_string(),
             status,
             reason,
+            line,
         }
     }
 
@@ -637,6 +653,7 @@ impl PressAnswer {
             control: control.to_string(),
             status: PressStatus::Error(code.to_string()),
             reason: Some(reason),
+            line: None,
         }
     }
 }
@@ -651,6 +668,10 @@ pub(crate) struct LaunchRefused {
     pub(crate) code: String,
     /// Why, in the net's words.
     pub(crate) message: String,
+    /// For a net in process's refusal of why the transition cannot launch
+    /// now, the line the status line shows in place of `message`, composed
+    /// from its fields ([`refusal_line`](crate::marked::refusal_line)).
+    pub(crate) line: Option<Marked>,
 }
 
 /// The protocol's code for a refusal of the net's (§3, §6.3, §6.6), as the
@@ -3462,6 +3483,7 @@ impl NetEvents<'_> {
                     control,
                     status,
                     reason,
+                    line: None,
                 }),
                 _ => None,
             })
@@ -3498,6 +3520,7 @@ impl NetEvents<'_> {
         let refused = |code: &str, message: String| LaunchRefused {
             code: code.to_string(),
             message,
+            line: None,
         };
         match (self.local.as_mut(), self.remote.as_mut()) {
             (Some(local), None) => {
@@ -3558,10 +3581,13 @@ impl NetEvents<'_> {
                             .zip(self.views.as_deref())
                             .and_then(|(view, views)| views.resolve(&local.0, view))
                             .unwrap_or(&local.0);
-                        Some(refused(
-                            net_code(&error),
-                            crate::said::refusal(&local.0, asked, &error),
-                        ))
+                        Some(LaunchRefused {
+                            line: crate::marked::refusal_line(&local.0, asked, &error),
+                            ..refused(
+                                net_code(&error),
+                                crate::said::refusal(&local.0, asked, &error),
+                            )
+                        })
                     }
                 }
             }
@@ -3585,9 +3611,11 @@ impl NetEvents<'_> {
             .take_outcomes(|outcome| matches!(outcome, Outcome::ReservedLaunchRefused { .. }))
             .into_iter()
             .filter_map(|outcome| match outcome {
-                Outcome::ReservedLaunchRefused { code, message, .. } => {
-                    Some(LaunchRefused { code, message })
-                }
+                Outcome::ReservedLaunchRefused { code, message, .. } => Some(LaunchRefused {
+                    code,
+                    message,
+                    line: None,
+                }),
                 _ => None,
             })
             .collect()

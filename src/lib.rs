@@ -447,6 +447,7 @@ mod inspector;
 mod key_sheet;
 mod legend;
 mod local_views;
+mod marked;
 mod mirror;
 pub mod page;
 mod pane;

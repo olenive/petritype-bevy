@@ -1091,7 +1091,7 @@ fn press_launch_buttons(
             "a launch was refused: {}: {}",
             refusal.code, refusal.message
         );
-        notes.note_press(refusal.message);
+        notes.note_press(crate::marked::Said::composed(refusal.line, refusal.message));
     }
 }
 

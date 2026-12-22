@@ -653,20 +653,26 @@ protocol §5, §6.3 and §7.
 - **Activate** on a net in process sleeps where the library's run sleeps on
   a clock that moves, and carries on there as the run does.
 - **What a net waits for** (decided 2026-12-20: one typed answer, read from
-  its fields, never from its words). The status line shows its words as
-  they come, cut after `WAITING_CHARS` characters; where the wait is comes
-  last in them, innermost first, so that is what a cut drops first. A
-  remote net shows what its wire last told, until a line that may change
-  it.
+  its fields, never from its words). A remote net shows what its wire last
+  told, until a line that may change it.
+- **A status line composed from fields** (the owner, 2026-12-22). What a
+  net waits for, and a net in process's refusal of why a transition cannot
+  launch, are composed from the answer's fields, the same for either
+  source, cut after `WAITING_CHARS` characters with where it is last; the
+  library's sentence is on the line's hover. A name from the net and a
+  Petri net term are each drawn in a colour of their own, chosen in one
+  place (`marked::colour`). A wait or refusal that comes as a finished
+  sentence alone is shown as it is.
 - **One wording for both sources** (2026-12-21). A net in process says its
   refusals, failures and what it waits for in the words a runner sends,
   each net named as protocol §3 names it (`net "Ship" (nested_id 9)`) and
-  itself `the net in process` (`src/said.rs`).
+  itself `the net in process` (`src/said.rs`): the hover's words, and the
+  status line's where nothing is composed.
 - **Open.** The looks are proposals to judge live: `due 06:30` under a
-  waiting box, the status line's clock words, an instant as a time of day.
-  The cut of a long waiting sentence can drop the instant or the transition
-  it names; keeping them would need the words without where they are, or
-  their length, as a field. A running count, `in flight: firing 7, 3.2 s`,
+  waiting box, the status line's clock words, an instant as a time of day,
+  the colours of names and terms. A remote net's refusal comes as a
+  sentence with a code, no fields, so it is shown as it is, and reads
+  otherwise than the same refusal composed in process. A running count, `in flight: firing 7, 3.2 s`,
   keeps the viewer's own words, since the library's `3200ms` flickers as a
   count. A firing in process reserved and then launched tells no instant it
   was chosen at, so it says no `late by`. The panes draw no `due` line.
