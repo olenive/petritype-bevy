@@ -341,6 +341,36 @@ pub(crate) fn press_refusal(outer: &Net, error: &PressError) -> String {
     }
 }
 
+/// What a launching call, `act`, says where the net's own code panicked
+/// before any launch, a guard, a filter or a priority function, whose panic
+/// the library lets go on: the Rust runner's words, which it answers
+/// `net_function_failed` with, or stops its run with. `act` is the runner's
+/// name for the call: `a firing`, `a step` or `the run's next firing`.
+pub(crate) fn panicked(act: &str, payload: &(dyn std::any::Any + Send)) -> String {
+    format!(
+        "{act} met an error before any launch: the net's own code panicked: {}",
+        panic_words(payload)
+    )
+}
+
+/// What a press of the control `control` says where it panicked, in the
+/// control's function or in a call that function's command made: the
+/// Rust runner's words, which it answers `internal` with.
+pub(crate) fn press_panicked(control: &str, payload: &(dyn std::any::Any + Send)) -> String {
+    format!("control {control:?} panicked: {}", panic_words(payload))
+}
+
+/// A panic's words, as the Rust runner reads them.
+fn panic_words(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(words) = payload.downcast_ref::<&'static str>() {
+        (*words).to_owned()
+    } else if let Some(words) = payload.downcast_ref::<String>() {
+        words.clone()
+    } else {
+        "panic payload of unknown type".to_owned()
+    }
+}
+
 /// The nets the library's words for `free`, a token in use that `holder`
 /// holds, name, each with the words just before it: where the holder is a
 /// firing in flight or reserved in a net the token carries, that net, ` in

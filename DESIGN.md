@@ -795,6 +795,11 @@ what a net in process does itself (`run.rs`, `reset.rs`, `remote/drive.rs`).
   `AsyncComputeTaskPool`, natively on threads of its own and in a browser on
   the page's one thread between frames. A launch it cannot run is refused
   in the library's words.
+- **A guard, filter or priority function that panics in process**: the
+  library lets the panic go on out of a fire, a step and a press, and the
+  Rust runner catches it. The viewer catches it there too and says it in
+  that runner's words, the way it shows the runner's answer, so that the
+  two sources read alike and the net stays usable.
 - **An abandoned function, shown** (the owner, 2026-12-07): until it
   returns the net launches nothing, so the viewer says so wherever a launch
   would be asked for (`abandoned.rs`), as both libraries do.

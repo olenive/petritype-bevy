@@ -1419,13 +1419,15 @@ pub(crate) fn draw_lit_node(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use bevy::ecs::system::RunSystemOnce;
     use bevy::time::TimeUpdateStrategy;
     use petritype::control::Control;
     use petritype::style::{PlaceStyle, Rgb, Style};
-    use petritype::{Command, Lent, NetBuilder, PlaceId, TakeArc, TransitionId};
+    use petritype::{Command, Guard, Lent, NetBuilder, PlaceId, TakeArc, TransitionId};
     use serde_json::{Value as Json, json};
 
     use super::*;
@@ -1436,7 +1438,7 @@ mod tests {
     use crate::mirror::{MirrorPlugin, NetRes};
     use crate::remote::testing::{answer, live_city, live_on, no_progress, transition};
     use crate::remote::{RemoteNet, ScriptedHandle};
-    use crate::run::{Executor, Pace};
+    use crate::run::{Executor, Pace, RunMode};
     use crate::selection::Inspector;
 
     /// A traffic light declaring a control of every kind, in this order: a
@@ -3196,6 +3198,224 @@ mod tests {
         press(&mut app, LegendWidget::Press(0));
         app.update();
         assert_eq!(labels(&mut app, PlaceId::new(1)), ["\"Ada\""], "served");
+    }
+
+    /// `Weigh`, which takes a parcel from `Parcels` to `Weighed` and whose
+    /// guard `on_scale` panics while `broken` holds, and the control
+    /// `weigh`, labelled `Weigh`, that fires it. Two parcels.
+    fn scale(broken: &Arc<AtomicBool>) -> petritype::Net {
+        let broken = Arc::clone(broken);
+        let mut b = NetBuilder::new();
+        let parcels = b.place::<u32>("Parcels");
+        let weighed = b.place::<u32>("Weighed");
+        b.seed(parcels, [1, 2]);
+        let weigh = b
+            .transition(
+                "Weigh",
+                (TakeArc::new(parcels).named("parcel"),),
+                (weighed.named("weighed").passing_on("parcel"),),
+                |parcel: Lent<u32>| (parcel.pass_on(),),
+            )
+            .guard(Guard::function("on_scale", ("parcel",), move |_: &u32| {
+                if broken.load(Ordering::SeqCst) {
+                    panic!("the scale is broken");
+                }
+                true
+            }))
+            .inline()
+            .id();
+        b.control(Control::fire("weigh", "Weigh", weigh));
+        b.build().expect("the scale builds")
+    }
+
+    /// The bar and the legend on [`scale`] in process, its guard broken
+    /// while `broken` holds.
+    fn scale_in_process(broken: &Arc<AtomicBool>) -> App {
+        let net = scale(broken);
+        legend_app(
+            move |app| {
+                app.insert_resource(NetRes(net));
+            },
+            ViewMode::Interactive,
+        )
+    }
+
+    /// The same on [`scale`] served by the Rust runner's state machine.
+    fn scale_on_runner(broken: &Arc<AtomicBool>) -> App {
+        let built = Arc::clone(broken);
+        let entry = petritype_runner::NetEntry::new("scale", move |_| Ok(scale(&built)));
+        let remote = crate::remote::testing::live_carrying(vec![entry], "scale");
+        legend_app(
+            move |app| {
+                app.insert_resource(remote);
+            },
+            ViewMode::Interactive,
+        )
+    }
+
+    /// What the status line says of the last launch refused.
+    fn launch_note(app: &App) -> Option<String> {
+        app.world()
+            .resource::<OuterNotes>()
+            .launch_note()
+            .map(str::to_string)
+    }
+
+    /// How many parcels are weighed.
+    fn weighed(app: &mut App) -> usize {
+        app.world_mut()
+            .run_system_once(|net: NetReader| {
+                let view = net.view();
+                let place = view
+                    .places()
+                    .into_iter()
+                    .find(|place| place.name == "Weighed")
+                    .expect("Weighed")
+                    .id;
+                view.tokens(place).len()
+            })
+            .expect("the reader runs")
+    }
+
+    /// The Rust runner's words for a launching call `act` whose guard
+    /// panicked: `net_function_failed`, as it answers `fire` and `step`, and
+    /// as its run stops.
+    fn panicked(act: &str) -> String {
+        format!(
+            "{act} met an error before any launch: the net's own code panicked: the scale is \
+             broken"
+        )
+    }
+
+    /// Fire, and Repeat Fire, on a net in process whose guard panics do not
+    /// stop the viewer: the failure is said on the status line in the words
+    /// the Rust runner answers `fire` with, which the viewer shows the same
+    /// for that runner's net, and the mode stops. The net is left as the
+    /// library leaves it, and fires once the guard answers.
+    #[test]
+    fn a_fire_whose_guard_panics_is_said_as_the_runner_answers_it() {
+        let broken = Arc::new(AtomicBool::new(true));
+        let mut app = scale_in_process(&broken);
+        key(&mut app, KeyCode::ArrowRight, Key::ArrowRight);
+        app.update();
+        assert_eq!(launch_note(&app), Some(panicked("a firing")));
+        assert!(
+            status(&mut app).starts_with(&panicked("a firing")),
+            "{}",
+            status(&mut app)
+        );
+        assert_eq!(weighed(&mut app), 0);
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+        app.update();
+        app.update();
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        assert_eq!(weighed(&mut app), 0);
+
+        let mut runner = scale_on_runner(&broken);
+        key(&mut runner, KeyCode::ArrowRight, Key::ArrowRight);
+        for _ in 0..3 {
+            runner.update();
+        }
+        assert_eq!(launch_note(&runner), launch_note(&app), "as the runner's");
+
+        broken.store(false, Ordering::SeqCst);
+        key(&mut app, KeyCode::ArrowRight, Key::ArrowRight);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(weighed(&mut app), 1, "usable once the guard answers");
+    }
+
+    /// The same of Step, in the words the Rust runner answers `step` with.
+    #[test]
+    fn a_step_whose_guard_panics_is_said_as_the_runner_answers_it() {
+        let broken = Arc::new(AtomicBool::new(true));
+        let mut app = scale_in_process(&broken);
+        key(&mut app, KeyCode::KeyS, Key::Character("s".into()));
+        app.update();
+        assert_eq!(launch_note(&app), Some(panicked("a step")));
+        assert_eq!(weighed(&mut app), 0);
+
+        let mut runner = scale_on_runner(&broken);
+        key(&mut runner, KeyCode::KeyS, Key::Character("s".into()));
+        for _ in 0..3 {
+            runner.update();
+        }
+        assert_eq!(launch_note(&runner), launch_note(&app), "as the runner's");
+
+        broken.store(false, Ordering::SeqCst);
+        key(&mut app, KeyCode::KeyS, Key::Character("s".into()));
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(weighed(&mut app), 1, "usable once the guard answers");
+    }
+
+    /// Activate on a net in process whose guard panics goes idle, saying
+    /// the failure in the words the Rust runner's run stops with
+    /// (`execution_stopped`, reason `transition_failed`), and once the
+    /// guard answers it weighs every parcel.
+    #[test]
+    fn activate_whose_guard_panics_stops_as_the_runners_run_stops() {
+        use crate::remote::Transport;
+        let broken = Arc::new(AtomicBool::new(true));
+        let mut app = scale_in_process(&broken);
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+        app.update();
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        assert_eq!(launch_note(&app), Some(panicked("the run's next firing")));
+
+        let built = Arc::clone(&broken);
+        let entry = petritype_runner::NetEntry::new("scale", move |_| Ok(scale(&built)));
+        let mut runner = crate::remote::testing::RunnerTransport::carrying(vec![entry]);
+        for (id, method) in [("1", "load"), ("2", "start")] {
+            let line = json!({"id": id, "method": method, "params": {"net": "scale"}});
+            runner.send(&line.to_string()).expect("the runner takes it");
+        }
+        let stopped = runner
+            .receive()
+            .expect("the runner writes")
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Json>(line).ok())
+            .find(|line| line["method"] == "execution_stopped")
+            .expect("the run stops")["params"]
+            .clone();
+        assert_eq!(stopped["reason"], "transition_failed");
+        assert_eq!(launch_note(&app).as_deref(), stopped["message"].as_str());
+
+        broken.store(false, Ordering::SeqCst);
+        *app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(weighed(&mut app), 2, "usable once the guard answers");
+        assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+    }
+
+    /// A press of a control that fires a transition whose guard panics, on
+    /// a net in process, is said with the control's label in the words the
+    /// Rust runner answers `press` with, the same as for that runner's net;
+    /// once the guard answers, a press fires it.
+    #[test]
+    fn a_press_whose_guard_panics_is_said_as_the_runner_answers_it() {
+        let broken = Arc::new(AtomicBool::new(true));
+        let mut app = scale_in_process(&broken);
+        press(&mut app, LegendWidget::Press(0));
+        let said = "Weigh: control \"weigh\" panicked: the scale is broken".to_string();
+        assert_eq!(note(&app), Some(said.clone()));
+        app.update();
+        assert!(status(&mut app).starts_with(&said), "{}", status(&mut app));
+        assert_eq!(weighed(&mut app), 0);
+
+        let mut runner = scale_on_runner(&broken);
+        press(&mut runner, LegendWidget::Press(0));
+        runner.update();
+        assert_eq!(note(&runner), Some(said), "as the runner's");
+
+        broken.store(false, Ordering::SeqCst);
+        press(&mut app, LegendWidget::Press(0));
+        app.update();
+        assert_eq!(weighed(&mut app), 1, "usable once the guard answers");
     }
 
     /// On a runner, a fire row is dim while its transition is enabled and

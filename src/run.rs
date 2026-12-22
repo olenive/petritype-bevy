@@ -774,7 +774,9 @@ pub(crate) struct ClockSleep(pub(crate) bool);
 /// refusal of every launch is said on the status line and stops the mode
 /// ([`refuses_every_launch`]), and so does, with a warning, a choice the
 /// net cannot make (a priority that is not a finite number, a selector
-/// that declines or answers what it was not offered).
+/// that declines or answers what it was not offered), or a guard, a filter
+/// or a priority function that panics, said in the words the Rust runner's
+/// run stops with ([`caught`]).
 pub(crate) fn activate(
     mut mode: ResMut<RunMode>,
     executor: Res<Executor>,
@@ -788,7 +790,14 @@ pub(crate) fn activate(
         return;
     }
     let launch = executor.launch();
-    let firing = match net.0.fire_with(None, launch) {
+    let chosen = match caught(RUN_ACT, || net.0.fire_with(None, launch)) {
+        Ok(chosen) => chosen,
+        Err(said) => {
+            panicked(&mut mode, &mut notes, &said);
+            return;
+        }
+    };
+    let firing = match chosen {
         Ok(Some(firing)) => {
             sleep.0 = false;
             firing
@@ -822,20 +831,27 @@ pub(crate) fn activate(
     }
     // A firing reserved waits for its launch, and is kept by what launches
     // it.
-    let launched = std::iter::once(firing).chain(match net.0.step_with(launch) {
-        Ok(firings) => firings,
-        Err(error) => {
-            refused(&mut mode, &mut notes, &net.0, &error, "Activate stopped");
-            Vec::new()
-        }
-    });
+    let launched =
+        std::iter::once(firing).chain(match caught(STEP_ACT, || net.0.step_with(launch)) {
+            Ok(Ok(firings)) => firings,
+            Ok(Err(error)) => {
+                refused(&mut mode, &mut notes, &net.0, &error, "Activate stopped");
+                Vec::new()
+            }
+            Err(said) => {
+                panicked(&mut mode, &mut notes, &said);
+                Vec::new()
+            }
+        });
     launches
         .own
         .extend(launched.filter(|firing| !firing.is_reserved()));
 }
 
 /// Fire, Step and Repeat Fire: one phase of the [`Stepper`] per frame at
-/// most.
+/// most. A launch refused, or a guard, a filter or a priority function
+/// that panics ([`caught`]), is said on the status line and stops Repeat
+/// Fire.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
     mut commands: Commands,
@@ -864,7 +880,11 @@ pub(crate) fn step(
             }
             stepper.take_asked();
             let launch = executor.launch();
-            let firings = match action {
+            let act = match action {
+                Action::Fire => FIRE_ACT,
+                Action::Step => STEP_ACT,
+            };
+            let firings = caught(act, || match action {
                 // One firing, the net's choice, which takes turns with the
                 // nets inside it by its places' stepping rules (DESIGN §5).
                 Action::Fire => net
@@ -873,13 +893,19 @@ pub(crate) fn step(
                     .map(|fired| fired.into_iter().collect()),
                 // Every firing of the net's own that can start now.
                 Action::Step => net.0.step_with(launch),
-            };
+            });
             let firings: Vec<Firing> = match firings {
-                Ok(firings) => firings,
+                Ok(Ok(firings)) => firings,
+                // The net's own code panicked: said as a runner's answer
+                // is, and Repeat Fire stops.
+                Err(said) => {
+                    panicked(&mut mode, &mut notes, &said);
+                    return;
+                }
                 // Refused whatever it would launch, or a choice the net
                 // cannot make: Repeat Fire stops, as a runner's `fire`
                 // refused or answered with an error stops it.
-                Err(error) => {
+                Ok(Err(error)) => {
                     let what = match action {
                         Action::Fire => "Fire fired nothing",
                         Action::Step => "Step fired nothing",
@@ -1080,6 +1106,35 @@ fn refused(mode: &mut RunMode, notes: &mut OuterNotes, net: &Net, error: &NetErr
         warn!("{what}: {error}");
     }
     notes.note_launch(crate::marked::refusal_said(net, net, error));
+    *mode = RunMode::Idle;
+}
+
+/// What the Rust runner names Fire's call in its words for a panic the call
+/// meets: its `fire`.
+const FIRE_ACT: &str = "a firing";
+/// The same of Step's call, its `step`, and of the maximal step Activate
+/// launches beside a firing.
+const STEP_ACT: &str = "a step";
+/// The same of Activate's choice, a turn of its run.
+const RUN_ACT: &str = "the run's next firing";
+
+/// `call`, a launching call on a net in process, with a panic of the net's
+/// own code caught, a guard's, a filter's or a priority function's, which
+/// the library lets go on, as the Rust runner catches it: `Err` with the
+/// runner's words for it, `act` naming the call
+/// ([`panicked`](crate::said::panicked)). The net is left as the library
+/// leaves it.
+fn caught<R>(act: &str, call: impl FnOnce() -> R) -> Result<R, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
+        .map_err(|payload| crate::said::panicked(act, payload.as_ref()))
+}
+
+/// A launching call that the net's own code panicked in, `said` in the
+/// Rust runner's words: said on the status line and logged as that
+/// runner's `net_function_failed` is ([`refused`](crate::remote::drive::refused)),
+/// and the mode stops, as a runner's running net stops.
+fn panicked(mode: &mut RunMode, notes: &mut OuterNotes, said: &str) {
+    crate::remote::drive::refused(notes, "net_function_failed", said);
     *mode = RunMode::Idle;
 }
 

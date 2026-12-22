@@ -3479,7 +3479,11 @@ impl NetEvents<'_> {
     /// says why the net refused that wait), and should the firing fail, the
     /// status line says so with the control's label once the net has landed
     /// it. A fire control whose firing was reserved waits for nothing: the
-    /// firing waits for its launch, and what launches it keeps it.
+    /// firing waits for its launch, and what launches it keeps it. A press
+    /// in which the net's own code panics, the control's function or the
+    /// guard of the transition it fires, is answered `internal` in the
+    /// words the Rust runner answers it with, the net left as the library
+    /// leaves it.
     /// For a remote net it sends `press {control, value?}` (no `value` for
     /// [`Value::None`], a button's) and returns `None`: the answer comes
     /// with a later pump, and [`press_answers`](NetEvents::press_answers)
@@ -3492,7 +3496,19 @@ impl NetEvents<'_> {
     pub fn press(&mut self, control: &str, value: Value) -> Option<PressAnswer> {
         match (self.local.as_mut(), self.remote.as_mut()) {
             (Some(local), None) => {
-                let pressed = local.0.press(control, value);
+                // The net's own code may panic, a guard's of the transition
+                // a press fires say, which the library lets go on: caught,
+                // and answered as the Rust runner answers it. The refusal is
+                // boxed while caught, being larger than a result should be.
+                let pressed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    local.0.press(control, value).map_err(Box::new)
+                })) {
+                    Ok(pressed) => pressed.map_err(|error| *error),
+                    Err(payload) => {
+                        let said = crate::said::press_panicked(control, payload.as_ref());
+                        return Some(PressAnswer::refused(control, "internal", said));
+                    }
+                };
                 let mut answer = PressAnswer::of_local(&local.0, control, &pressed);
                 if let Ok(Pressed::Fired(firing) | Pressed::Launched(firing)) = &pressed
                     && !firing.is_reserved()
