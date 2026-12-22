@@ -1956,6 +1956,10 @@ pub(crate) struct TransitionState {
     /// when nothing does.
     #[serde(default)]
     pub(crate) outranked_by: Option<OutrankedBy>,
+    /// Whether its guard or a filter failed as its enabling was worked
+    /// out, which tells it not enabled: written only while it did.
+    #[serde(default)]
+    pub(crate) enabling_failed: bool,
     /// Whether its priority function failed.
     #[serde(default)]
     pub(crate) priority_failed: bool,
@@ -2193,7 +2197,8 @@ pub(crate) struct HeldPlace {
 /// What an `enabled` notification tells of one transition (protocol §7.2):
 /// its enabling degree, whether it waits for a free token, whether it is
 /// firable, whether it waits for a thread, what outranks it, whether its
-/// priority function failed and, for a timed one, since when it has been
+/// guard or a filter failed, whether its priority function failed and, for
+/// a timed one, since when it has been
 /// enabled, when it is due and whether its timing failed, under a
 /// transition's state's names (§5.2). Enabled while either of the first
 /// two is said.
@@ -2211,6 +2216,10 @@ pub(crate) struct Enabling {
     /// What holds it back by priority; absent when nothing does.
     #[serde(default)]
     pub(crate) outranked_by: Option<OutrankedBy>,
+    /// Whether its guard or a filter failed as its enabling was worked
+    /// out, which tells it not enabled: written only while it did.
+    #[serde(default)]
+    pub(crate) enabling_failed: bool,
     /// Whether its priority function failed.
     #[serde(default)]
     pub(crate) priority_failed: bool,

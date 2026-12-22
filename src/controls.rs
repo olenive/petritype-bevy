@@ -3006,7 +3006,8 @@ pub(crate) fn state_line_of(
 /// A transition's state as the tooltip and the inspector say it: for one
 /// that is waiting, why, `outranked by Dismiss (priority 1)`, `waits for the
 /// clock, due 06:30` or `waiting for a free token`, where `why` says; for
-/// one idle whose priority function or timing failed, that; for one with a
+/// one idle whose guard, a filter, priority function or timing failed,
+/// that; for one with a
 /// firing reserved,
 /// [`RESERVED_LINE`]; otherwise its [`state_label`].
 pub(crate) fn state_line(state: TransitionState, why: Option<&WaitReason>) -> String {
@@ -3014,7 +3015,11 @@ pub(crate) fn state_line(state: TransitionState, why: Option<&WaitReason>) -> St
         (TransitionState::Waiting, Some(why))
         | (
             TransitionState::Idle,
-            Some(why @ (WaitReason::PriorityFailed | WaitReason::TimingFailed)),
+            Some(
+                why @ (WaitReason::PriorityFailed
+                | WaitReason::TimingFailed
+                | WaitReason::EnablingFailed),
+            ),
         ) => why.to_string(),
         (TransitionState::Reserved, _) => RESERVED_LINE.to_string(),
         (state, _) => state_label(state).to_string(),

@@ -2708,6 +2708,88 @@ mod tests {
         gate.open();
     }
 
+    /// A net in process whose `Broken` has a guard that fails each time it
+    /// is asked, beside `Work`, which can fire: the viewer reads the net
+    /// through the library's statuses, so the failure goes no further.
+    /// `Broken` is drawn idle and its state says its guard or a filter
+    /// failed, as one whose priority function failed says that; `Work` is
+    /// lit.
+    #[test]
+    fn a_transition_whose_guard_fails_says_so_as_its_state() {
+        use std::time::Duration;
+
+        use petritype::{Guard, Lent, NetBuilder, TakeArc};
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace};
+        use crate::thumbnail::{ThumbnailPlugin, ThumbnailSystems};
+        use crate::view::{TransitionState, TransitionView};
+
+        let mut b = NetBuilder::new();
+        let odd = b.place::<u32>("Odd");
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(odd, [7]);
+        b.seed(jobs, [1]);
+        let broken = b
+            .transition(
+                "Broken",
+                (TakeArc::new(odd).named("odd"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .guard(Guard::function("broken", ("odd",), |_: &u32| -> bool {
+                panic!("the guard fails")
+            }))
+            .id();
+        let work = b
+            .transition(
+                "Work",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(b.build().expect("it builds")))
+            .insert_resource(Executor::Blocking)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .add_systems(Update, refresh_panel.after(ThumbnailSystems));
+        app.world_mut().spawn((InspectorRoot, Node::default()));
+        app.insert_resource(Inspector { open: true });
+        let state_row = |app: &mut App, transition| {
+            *app.world_mut().resource_mut::<Selection>() = Selection::Transition(transition);
+            app.update();
+            app.update();
+            drawn_rows(app)
+                .into_iter()
+                .find(|row| row.starts_with("state: "))
+        };
+        assert_eq!(
+            state_row(&mut app, broken).as_deref(),
+            Some("state: its guard or a filter failed")
+        );
+        assert_eq!(state_row(&mut app, work).as_deref(), Some("state: enabled"));
+        let mut views = app.world_mut().query::<&TransitionView>();
+        let mut drawn: Vec<_> = views
+            .iter(app.world())
+            .map(|view| (view.id, view.state))
+            .collect();
+        drawn.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            drawn,
+            [
+                (broken, TransitionState::Idle),
+                (work, TransitionState::Enabled)
+            ]
+        );
+    }
+
     /// A transition whose firing timed out says so under its state while
     /// its abandoned function has not returned, and no more once it returns.
     #[test]

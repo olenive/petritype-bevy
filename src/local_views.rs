@@ -373,7 +373,7 @@ fn transition_name(net: &Net, transition: TransitionId) -> Option<String> {
 /// transitions, whether it is encapsulated or declared exposed, and whether it
 /// marks a port, read straight off it.
 pub(crate) fn peek_of(net: &Net) -> Peek {
-    let enabled = net.enabled();
+    let enabled = crate::reader::local_enabled(net);
     Peek::new(
         net.state_counter(),
         net.places()

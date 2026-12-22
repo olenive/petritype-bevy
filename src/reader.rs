@@ -1881,12 +1881,11 @@ impl<'a> NetView<'a> {
 
     /// What the net waits for, where nothing in it, or in a net its deep
     /// step enters, can launch and it is not quiescent: for a net in
-    /// process the library's answer ([`Net::waiting`]); `None` for a
+    /// process the library's answer ([`local_waiting`]); `None` for a
     /// mirror, whose source does not say it.
     pub(crate) fn waiting(&self) -> Option<NetWaits> {
         match self.source {
-            Source::Local(net) => net
-                .waiting()
+            Source::Local(net) => local_waiting(net)
                 .as_ref()
                 .map(|waiting| NetWaits::of_local(net, waiting)),
             Source::Mirror { .. } => None,
@@ -2651,10 +2650,14 @@ impl<'a> NetView<'a> {
     }
 
     /// The enabled transitions, in declaration order: those whose arcs,
-    /// guard and switch would let them fire, whatever their priority.
+    /// guard and switch would let them fire, whatever their priority. A net
+    /// in process tells it as a reader does ([`Net::transition_statuses`]),
+    /// a transition whose guard or a filter fails not enabled, the failure
+    /// going no further; a remote net as its state and its `enabled`
+    /// notifications said.
     pub fn enabled(&self) -> Vec<TransitionId> {
         match self.source {
-            Source::Local(net) => net.enabled(),
+            Source::Local(net) => local_enabled(net),
             Source::Mirror { net, .. } => net.mirror.enabled(),
         }
     }
@@ -2709,18 +2712,16 @@ impl<'a> NetView<'a> {
     }
 
     /// The priority of the transition's binding right now, or `None` if
-    /// it has no binding, the source does not know it or the net has no
-    /// such transition. A net in process gives a `NaN` or an infinity as
-    /// it is ([`local_priority`]); a runner leaves a priority that is not
-    /// a finite number out of its state (protocol §5.2), so a remote net's
-    /// is `None` for both.
+    /// it has no binding, its guard or a filter failed, the source does not
+    /// know it or the net has no such transition. A net in process gives a
+    /// `NaN` or an infinity as it is ([`local_priority`]); a runner leaves a
+    /// priority that is not a finite number out of its state (protocol
+    /// §5.2), so a remote net's is `None` for both.
     pub fn priority_of(&self, transition: TransitionId) -> Option<f64> {
         match self.source {
             Source::Local(net) => net
-                .transitions()
-                .any(|(t, _)| t == transition)
-                .then(|| local_priority(net, transition))
-                .flatten(),
+                .transition_status(transition)
+                .and_then(|status| local_priority(net, transition, &status)),
             Source::Mirror { net, .. } => {
                 net.mirror.transition(transition).and_then(|t| t.priority)
             }
@@ -2742,6 +2743,36 @@ impl<'a> NetView<'a> {
                 .mirror
                 .transition(transition)
                 .is_some_and(|t| t.priority_failed),
+        }
+    }
+
+    /// The transitions whose guard or one of their filters failed as their
+    /// enabling was worked out, which tells them not enabled, not firable
+    /// and holding nothing back, in declaration order: for a net in process
+    /// each status's `enabling_failed`, from one reading of them all
+    /// ([`Net::transition_statuses`]); for a remote net, its
+    /// `enabling_failed`.
+    pub(crate) fn enabling_failures(&self) -> Vec<TransitionId> {
+        let ids = |failed: Vec<bool>| -> Vec<TransitionId> {
+            failed
+                .into_iter()
+                .enumerate()
+                .filter(|(_, failed)| *failed)
+                .filter_map(|(index, _)| u32::try_from(index).ok().map(TransitionId::new))
+                .collect()
+        };
+        match self.source {
+            Source::Local(net) => ids(net
+                .transition_statuses()
+                .iter()
+                .map(|status| status.enabling_failed)
+                .collect()),
+            Source::Mirror { net, .. } => ids(net
+                .mirror
+                .transitions
+                .iter()
+                .map(|t| t.enabling_failed)
+                .collect()),
         }
     }
 
@@ -2966,11 +2997,20 @@ pub(crate) fn tokens_in(net: &Net) -> usize {
 }
 
 /// The priority of a transition of a net in process, asked of its binding:
-/// `None` for one with no binding. A priority function that answers `NaN`
-/// or an infinity is an error to the core, since a priority is a finite
-/// number, and a step that meets it fails; the viewer shows that priority
-/// as the number it is, for the inspector to say so.
-pub(crate) fn local_priority(net: &Net, transition: TransitionId) -> Option<f64> {
+/// `None` for one with no binding, and for one whose guard or a filter
+/// failed as its `status` was worked out, which has none to ask of. A
+/// priority function that answers `NaN` or an infinity is an error to the
+/// core, since a priority is a finite number, and a step that meets it
+/// fails; the viewer shows that priority as the number it is, for the
+/// inspector to say so.
+pub(crate) fn local_priority(
+    net: &Net,
+    transition: TransitionId,
+    status: &TransitionStatus,
+) -> Option<f64> {
+    if status.enabling_failed {
+        return None;
+    }
     match net.priority_of(transition) {
         Ok(priority) => priority,
         Err(SelectionFailed {
@@ -3202,6 +3242,29 @@ pub(crate) fn local_firable(net: &Net) -> Vec<TransitionId> {
         .iter()
         .enumerate()
         .filter(|(_, status)| status.firable)
+        .filter_map(|(index, _)| u32::try_from(index).ok().map(TransitionId::new))
+        .collect()
+}
+
+/// What a net in process waits for, the library's answer
+/// ([`Net::waiting`]), or `None` where a guard or a filter the answer asks
+/// fails: the failure goes no further, as the Rust runner reads it, and the
+/// transition's status says it ([`NetView::enabling_failures`]).
+pub(crate) fn local_waiting(net: &Net) -> Option<petritype::Waiting> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| net.waiting()))
+        .ok()
+        .flatten()
+}
+
+/// The enabled transitions of a net in process, in declaration order, as a
+/// reader tells them ([`Net::transition_statuses`]): a transition whose
+/// guard or a filter fails is not enabled, and the failure goes no further,
+/// where [`Net::enabled`] would let it go on.
+pub(crate) fn local_enabled(net: &Net) -> Vec<TransitionId> {
+    net.transition_statuses()
+        .iter()
+        .enumerate()
+        .filter(|(_, status)| status.enabled)
         .filter_map(|(index, _)| u32::try_from(index).ok().map(TransitionId::new))
         .collect()
 }

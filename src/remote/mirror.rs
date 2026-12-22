@@ -301,6 +301,10 @@ pub(crate) struct RemoteTransition {
     /// What holds it back by priority, as the library names it: as the
     /// state gave it, set since by each `enabled` that names it.
     pub(crate) outranked_by: Option<Outranker>,
+    /// Whether its guard or a filter failed as its enabling was worked
+    /// out, which tells it not enabled: as the state gave it, set since by
+    /// each `enabled` that names it.
+    pub(crate) enabling_failed: bool,
     /// Whether its priority function failed: as the state gave it, set
     /// since by each `enabled` that names it.
     pub(crate) priority_failed: bool,
@@ -1194,6 +1198,7 @@ impl Mirror {
                 counts: live.map(|t| t.counts).unwrap_or_default(),
                 priority: live.and_then(|t| t.priority),
                 outranked_by: live.and_then(|t| t.outranked_by.as_ref()).map(outranker),
+                enabling_failed: live.is_some_and(|t| t.enabling_failed),
                 priority_failed: live.is_some_and(|t| t.priority_failed),
                 reads_external_state: transition.reads_external_state.map(external_state),
                 timing: transition.timing.map(|timing| timing.0),
@@ -1593,13 +1598,16 @@ impl Mirror {
         }
         let statuses = net.transition_statuses();
         for ((id, info), status) in net.transitions().zip(statuses) {
+            if status.enabled {
+                mirror.enabled.insert(id);
+            }
             mirror.transition_ids.insert(info.name.to_string(), id);
             mirror.transitions.push(RemoteTransition {
                 name: info.name.to_string(),
                 switched_on: info.switched_on,
                 in_flight: info.in_flight,
                 counts: info.counts,
-                priority: crate::reader::local_priority(net, id),
+                priority: crate::reader::local_priority(net, id, &status),
                 declared_priority: Some(PrioritySummary::of(info.priority)),
                 detail: Vec::new(),
                 group: info.group.map(str::to_string),
@@ -1615,6 +1623,7 @@ impl Mirror {
                 firable: status.firable,
                 waiting_for_thread: net.is_waiting_for_thread(id),
                 outranked_by: crate::reader::local_outranker(net, &status),
+                enabling_failed: status.enabling_failed,
                 priority_failed: status.priority_failed,
                 reads_external_state: info.reads_external_state.cloned(),
                 timing: info.timing.cloned(),
@@ -1635,7 +1644,6 @@ impl Mirror {
             .map(AbandonedFiring::of_local)
             .collect();
         mirror.threads = Some(ThreadLimit::of_net(net));
-        mirror.enabled = net.enabled().into_iter().collect();
         mirror.arcs = net.arcs().filter_map(ArcSummary::of).collect();
         mirror.controls = ControlInfo::of_net(net);
         mirror.groups = net.groups().map(str::to_string).collect();
@@ -2009,6 +2017,7 @@ impl Mirror {
             transition.firable = false;
             transition.waiting_for_thread = false;
             transition.outranked_by = None;
+            transition.enabling_failed = false;
             transition.priority_failed = false;
             transition.held_back = None;
         }
@@ -2631,7 +2640,8 @@ impl Mirror {
 
     /// Applies what an `enabled` notification told: each transition it
     /// names takes the degree, the waiting, the firable, what outranks it
-    /// and whether its priority failed as it says, and is enabled while
+    /// and whether its enabling or its priority failed as it says, and is
+    /// enabled while
     /// either of the first two is said; one it does not name keeps what it
     /// had. A name the net does not have is passed over. The thread
     /// limit and the threads in use, when they came with them, replace
@@ -2660,6 +2670,7 @@ impl Mirror {
                 record.firable = told.firable;
                 record.waiting_for_thread = told.waiting_for_thread;
                 record.outranked_by = told.outranked_by.as_ref().map(outranker);
+                record.enabling_failed = told.enabling_failed;
                 record.priority_failed = told.priority_failed;
                 record.enabled_since = instant(told.enabled_since.as_deref());
                 record.due = instant(told.due.as_deref());

@@ -1,8 +1,9 @@
 //! A transition that is enabled and not launching (DESIGN §3.18): drawn in
 //! one look between idle and lit ([`TransitionState::Waiting`]), whatever
 //! the reason, with the reason ([`WaitReason`]) on hover and in the
-//! inspector. What outranks one, whether its priority function or its
-//! timing failed, and when a timed one is due, is the library's answer,
+//! inspector. What outranks one, whether its guard, a filter, its priority
+//! function or its timing failed, and when a timed one is due, is the
+//! library's answer,
 //! never worked out here; only whether the clock's reading has reached that
 //! instant is.
 //!
@@ -52,6 +53,11 @@ pub(crate) enum WaitReason {
     /// back, as a failed priority function does: `its timing failed`. No
     /// wait: it is not drawn waiting.
     TimingFailed,
+    /// Its guard or one of its filters failed as its enabling was worked
+    /// out, which tells it not enabled and holds nothing back: `its guard
+    /// or a filter failed`. Said of a transition drawn idle, as a failed
+    /// priority function is.
+    EnablingFailed,
 }
 
 /// What holds a transition back by priority, as the library names it: the
@@ -143,6 +149,7 @@ impl fmt::Display for WaitReason {
             WaitReason::Thread => f.write_str("waiting for a thread"),
             WaitReason::PriorityFailed => f.write_str("its priority function failed"),
             WaitReason::TimingFailed => f.write_str("its timing failed"),
+            WaitReason::EnablingFailed => f.write_str("its guard or a filter failed"),
         }
     }
 }
@@ -165,6 +172,9 @@ pub(crate) struct Ready {
     /// The enabled transitions whose timing failed: not firable, and no
     /// wait.
     pub(crate) timing_failed: HashSet<TransitionId>,
+    /// The transitions whose guard or a filter failed as their enabling
+    /// was worked out: not enabled, and no wait.
+    pub(crate) enabling_failed: HashSet<TransitionId>,
 }
 
 impl Ready {
@@ -208,6 +218,7 @@ impl Ready {
             waiting,
             priority_failed,
             timing_failed,
+            enabling_failed: net.enabling_failures().into_iter().collect(),
         }
     }
 }
@@ -216,6 +227,9 @@ impl Ready {
 /// it is not: what the hover and the inspector say of it.
 pub(crate) fn reason(net: &NetView, transition: TransitionId) -> Option<WaitReason> {
     let mut ready = Ready::of(net);
+    if ready.enabling_failed.contains(&transition) {
+        return Some(WaitReason::EnablingFailed);
+    }
     if ready.priority_failed.contains(&transition) {
         return Some(WaitReason::PriorityFailed);
     }
@@ -523,6 +537,57 @@ mod tests {
         );
     }
 
+    /// A transition whose guard fails as its enabling is worked out is not
+    /// enabled, as the library tells it, and holds nothing back: drawn idle
+    /// as one whose priority function failed is, and saying that its guard
+    /// or a filter failed, in a net in process. The panic goes no further
+    /// than the library's status.
+    #[test]
+    fn a_transition_whose_guard_fails_is_idle_and_says_so() {
+        use petritype::Guard;
+        let mut b = NetBuilder::new();
+        let odd = b.place::<u32>("Odd");
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(odd, [7]);
+        b.seed(jobs, [1]);
+        let broken = b
+            .transition(
+                "Broken",
+                (TakeArc::new(odd).named("odd"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .guard(Guard::function("broken", ("odd",), |_: &u32| -> bool {
+                panic!("the guard fails")
+            }))
+            .id();
+        let work = b
+            .transition(
+                "Work",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        let net = b.build().expect("the net builds");
+        let view = NetView::of_local(&net);
+        assert_eq!(view.enabling_failures(), [broken]);
+        assert_eq!(view.enabled(), [work], "not enabled");
+        let ready = Ready::of(&view);
+        assert!(ready.waiting.is_empty(), "{:?}", ready.waiting);
+        assert_eq!(ready.enabling_failed, HashSet::from([broken]));
+        assert_eq!(
+            states(&view, &ready, &[broken, work]),
+            [TransitionState::Idle, TransitionState::Enabled]
+        );
+        assert_eq!(reason(&view, broken), Some(WaitReason::EnablingFailed));
+        assert_eq!(reason(&view, work), None);
+        assert_eq!(
+            crate::controls::state_line(TransitionState::Idle, Some(&WaitReason::EnablingFailed)),
+            "its guard or a filter failed"
+        );
+    }
+
     /// The hover and the inspector say a waiting transition's state as why
     /// it waits, and any other state by its name.
     #[test]
@@ -737,6 +802,104 @@ mod tests {
             ],
             "held by a firing in flight"
         );
+    }
+
+    /// On a runner a transition whose guard or a filter failed says so as
+    /// the wire tells it, `enabling_failed`, and is drawn idle as one whose
+    /// priority function failed is: by the state, and by each `enabled`
+    /// that names it, one that leaves it out ending it.
+    #[test]
+    fn on_a_runner_a_transition_whose_guard_failed_says_so_while_the_wire_tells_it() {
+        use TransitionState::{Enabled, Idle};
+        let mut failed = told(false, false, false, None);
+        failed["enabling_failed"] = json!(true);
+        let (mut remote, handle) = live_on(state(
+            [json!(0.0), json!(0.0), json!(0.0)],
+            [
+                told(true, false, true, None),
+                failed,
+                told(false, false, false, None),
+            ],
+        ));
+        let rush = TransitionId::new(1);
+        let reasons = |remote: &crate::remote::RemoteNet| {
+            let view = NetView::of_remote(remote);
+            let ready = Ready::of(&view);
+            (
+                view.enabling_failures().contains(&rush),
+                states(&view, &ready, &[rush])[0],
+                reason(&view, rush).map(|why| why.to_string()),
+            )
+        };
+        let failing = (true, Idle, Some("its guard or a filter failed".to_string()));
+        assert_eq!(reasons(&remote), failing, "the state's");
+        let tell = |entry: Value, version: u64| {
+            handle.push(
+                json!({"method": "enabled", "params": {"transitions": {"Rush": entry},
+                                                        "marking_version": version,
+                                                        "running": false}})
+                .to_string(),
+            );
+        };
+        tell(
+            json!({"enabling_degree": 1, "waiting_for_free_token": false, "firable": true,
+                   "waiting_for_thread": false}),
+            4,
+        );
+        remote.pump();
+        assert_eq!(reasons(&remote), (false, Enabled, None), "left out");
+        tell(
+            json!({"enabling_degree": 0, "waiting_for_free_token": false, "firable": false,
+                   "waiting_for_thread": false, "enabling_failed": true}),
+            5,
+        );
+        remote.pump();
+        assert_eq!(reasons(&remote), failing, "told again");
+    }
+
+    /// A transition whose guard fails, served by the Rust runner's state
+    /// machine, is said as the same net in process says it.
+    #[test]
+    fn the_rust_runner_tells_a_guard_that_failed_as_a_net_in_process_does() {
+        use crate::remote::testing::live_carrying;
+        use petritype::Guard;
+        fn broken() -> petritype::Net {
+            let mut b = NetBuilder::new();
+            let odd = b.place::<u32>("Odd");
+            b.seed(odd, [7]);
+            b.transition(
+                "Broken",
+                (TakeArc::new(odd).named("odd"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .guard(Guard::function("broken", ("odd",), |_: &u32| -> bool {
+                panic!("the guard fails")
+            }));
+            b.build().expect("the net builds")
+        }
+        let entry =
+            petritype_runner::NetEntry::new("broken", |_: &petritype_runner::Params| Ok(broken()));
+        let remote = live_carrying(vec![entry], "broken");
+        let net = broken();
+        let broken_id = TransitionId::new(0);
+        let said = |view: &NetView| {
+            (
+                view.enabling_failures().contains(&broken_id),
+                view.enabled(),
+                reason(view, broken_id).map(|why| why.to_string()),
+            )
+        };
+        let local = said(&NetView::of_local(&net));
+        assert_eq!(
+            local,
+            (
+                true,
+                Vec::new(),
+                Some("its guard or a filter failed".to_string())
+            )
+        );
+        assert_eq!(said(&NetView::of_remote(&remote)), local, "the runner's");
     }
 
     /// The loaded net's `enabled` telling its `threads` alone, at `version`.

@@ -1055,10 +1055,11 @@ pub(crate) fn move_clock(
 /// Whether the net waits for a clock that moves: on the real clock or a
 /// simulated one at a rate above 0, a run of it at rest would sleep for
 /// what is due later ([`Net::waiting`] says the clock, or a launch with the
-/// clock beside it). Not at rest, since what it waits for comes by itself.
+/// clock beside it, [`local_waiting`](crate::reader::local_waiting)). Not
+/// at rest, since what it waits for comes by itself.
 pub(crate) fn waits_for_moving_clock(net: &Net) -> bool {
     net.clock_rate() != Some(0.0)
-        && match net.waiting() {
+        && match crate::reader::local_waiting(net) {
             Some(petritype::Waiting::Clock(_)) => true,
             Some(petritype::Waiting::Launch(launch)) => launch.clock.is_some(),
             _ => false,
