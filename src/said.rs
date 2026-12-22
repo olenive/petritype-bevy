@@ -755,22 +755,14 @@ mod tests {
                 "the runner, {template:?}"
             );
 
-            let busy = |net: &str| {
-                format!(
-                    "transition \"Unload\" cannot launch now: a firing of transition \"Inspect\" \
-                     is in flight in {net}, which a token it would take at place \"Yard\" \
-                     carries, until it lands, and every arc passes over a token whose net, at \
-                     any depth, has a firing in flight, so that the firing lands in a net no \
-                     firing of the net around it has. Fire it again once that firing has landed"
-                )
-            };
+            // A press refused says it in the words of what the net waits for.
             let pressed = net.press("unload", Value::None);
             let answer = PressAnswer::of_local(&net, "unload", &pressed);
             assert_eq!(
                 (answer.status, answer.reason),
                 (
                     PressStatus::Error("carrier_busy".to_owned()),
-                    Some(busy(&wire_name(template, &local)))
+                    Some(waits(&wire_name(template, &local)))
                 ),
                 "in process, {template:?}"
             );
@@ -780,7 +772,7 @@ mod tests {
                     "carrier_busy".to_owned(),
                     format!(
                         "a press of \"unload\" is refused: {}",
-                        busy(&wire_name(template, &ship))
+                        waits(&wire_name(template, &ship))
                     )
                 ),
                 "the runner, {template:?}"
@@ -1135,8 +1127,8 @@ mod tests {
             assert_eq!(
                 PressAnswer::of_local(&net, "unload", &pressed).reason,
                 Some(format!(
-                    "transition \"Unload\" cannot launch now: a firing of transition \"Check\" \
-                     is in flight in {nets}, {why}"
+                    "transition \"Unload\" waits for a free token: a firing of transition \
+                     \"Check\" is in flight in {nets}, {why}"
                 )),
                 "{ship:?}"
             );
@@ -1213,9 +1205,11 @@ mod tests {
             assert_eq!(
                 PressAnswer::of_local(&net, "grab", &pressed).reason,
                 Some(format!(
-                    "transition \"Grab\" cannot launch now: a token it would take is being read \
-                     by the firing of transition \"Peek\" in {desk}, the subnet of place \
-                     \"Desk\", until its firing lands"
+                    "transition \"Grab\" waits for a free token: the firing of transition \
+                     \"Peek\" in {desk}, the subnet of place \"Desk\", reads a token it would \
+                     take, until it lands, and a firing that takes a token needs it alone, and \
+                     one being read is held, shared, until its firing lands. Fire it again once \
+                     that firing has landed"
                 )),
                 "{template:?}"
             );
@@ -1335,9 +1329,10 @@ mod tests {
         assert_eq!(
             refusal(&net, &net, &refused),
             format!(
-                "the net launches nothing while the function of firing 1 of transition \
-                 \"Dawdle\" in the net with nested_id {}, which token 0 at place \"Yard\" \
-                 carries, has not returned: it was abandoned when its firing ran out of time",
+                "the function of firing 1 of transition \"Dawdle\" in the net with nested_id \
+                 {}, which token 0 at place \"Yard\" carries, has not returned, and neither its \
+                 net, the nets around it nor the nets inside them launch anything until it \
+                 returns: it was abandoned when its firing ran out of time",
                 carried_net(&net, "Yard").id()
             )
         );
@@ -1534,10 +1529,11 @@ mod tests {
             (
                 "function_still_running",
                 format!(
-                    "the net launches nothing while the function of firing 1 of transition \
-                     \"Watch\" in the net with nested_id {lamp}, which token 0 at place \
-                     \"Lamps\" carries, has not returned: it was abandoned when its firing ran \
-                     out of time"
+                    "the function of firing 1 of transition \"Watch\" in the net with \
+                     nested_id {lamp}, which token 0 at place \"Lamps\" carries, has not \
+                     returned, and neither its net, the nets around it nor the nets inside them \
+                     launch anything until it returns: it was abandoned when its firing ran out \
+                     of time"
                 )
             )
         );

@@ -22,7 +22,7 @@ use petritype::{
     FiringId, GuardInfo, Holder, InputToken, KeyKind, KeyValue, Keys, Net, NetError, NetId,
     NotEnabledReason, Operand, OutputCount, PlaceId, PlaceInfo, PlacedToken, PressError,
     PriorityInfo, Query, Reach, Removal, SelectionFailed, SelectionFault, Stepping, TokenId,
-    TransitionId, TransitionInfo,
+    TransitionId, TransitionInfo, TransitionStatus,
 };
 use petritype_layout::{LayoutPlace, LayoutTransition, PlaceKind};
 use serde_json::json;
@@ -1528,11 +1528,14 @@ impl<'a> NetView<'a> {
     }
 
     /// Since when a timed transition has been enabled, the start its due
-    /// instant is worked out from: [`Net::enabled_since`], or the remote
-    /// net's `enabled_since`. `None` for one not enabled or not timed.
+    /// instant is worked out from: its status's `enabled_since`
+    /// ([`Net::transition_status`]), or the remote net's `enabled_since`.
+    /// `None` for one not enabled or not timed.
     pub(crate) fn enabled_since(&self, transition: TransitionId) -> Option<LaunchTime> {
         match self.source {
-            Source::Local(net) => net.enabled_since(transition),
+            Source::Local(net) => net
+                .transition_status(transition)
+                .and_then(|status| status.enabled_since),
             Source::Mirror { net, .. } => net
                 .mirror
                 .transition(transition)
@@ -1541,21 +1544,27 @@ impl<'a> NetView<'a> {
     }
 
     /// When a timed transition that is enabled is due, from which it is
-    /// firable, priority allowing: [`Net::due`], or the remote net's `due`.
-    /// `None` for one not enabled, not timed, or whose timing failed.
+    /// firable, priority allowing: its status's `due`
+    /// ([`Net::transition_status`]), or the remote net's `due`. `None` for
+    /// one not enabled, not timed, or whose timing failed.
     pub(crate) fn due(&self, transition: TransitionId) -> Option<LaunchTime> {
         match self.source {
-            Source::Local(net) => net.due(transition),
+            Source::Local(net) => net
+                .transition_status(transition)
+                .and_then(|status| status.due),
             Source::Mirror { net, .. } => net.mirror.transition(transition).and_then(|t| t.due),
         }
     }
 
     /// Whether a timed transition's timing failed, which makes it not
     /// firable and holding nothing back, as a failed priority function
-    /// does: [`Net::timing_failed`], or the remote net's `timing_failed`.
+    /// does: its status's `timing_failed` ([`Net::transition_status`]), or
+    /// the remote net's `timing_failed`.
     pub(crate) fn timing_failed(&self, transition: TransitionId) -> bool {
         match self.source {
-            Source::Local(net) => net.timing_failed(transition),
+            Source::Local(net) => net
+                .transition_status(transition)
+                .is_some_and(|status| status.timing_failed),
             Source::Mirror { net, .. } => net
                 .mirror
                 .transition(transition)
@@ -1589,8 +1598,9 @@ impl<'a> NetView<'a> {
         let reading = clock.reading(now);
         let dues: Vec<LaunchTime> = match self.source {
             Source::Local(net) => net
-                .transitions()
-                .filter_map(|(transition, _)| net.due(transition))
+                .transition_statuses()
+                .into_iter()
+                .filter_map(|status| status.due)
                 .collect(),
             Source::Mirror { net, .. } => net
                 .mirror
@@ -1857,10 +1867,13 @@ impl<'a> NetView<'a> {
     /// Every transition, in declaration order.
     pub fn transitions(&self) -> Vec<TransitionSummary> {
         match self.source {
-            Source::Local(net) => net
-                .transitions()
-                .map(|(id, info)| transition_summary(net, id, info))
-                .collect(),
+            Source::Local(net) => {
+                let statuses = net.transition_statuses();
+                net.transitions()
+                    .zip(&statuses)
+                    .map(|((id, info), status)| transition_summary(id, info, status))
+                    .collect()
+            }
             Source::Mirror { net, .. } => net.mirror.transition_summaries(),
         }
     }
@@ -1868,10 +1881,11 @@ impl<'a> NetView<'a> {
     /// One transition, or `None` if the net has no such transition.
     pub fn transition(&self, id: TransitionId) -> Option<TransitionSummary> {
         match self.source {
-            Source::Local(net) => net
-                .transitions()
-                .find(|(t, _)| *t == id)
-                .map(|(id, info)| transition_summary(net, id, info)),
+            Source::Local(net) => {
+                let (id, info) = net.transitions().find(|(t, _)| *t == id)?;
+                let status = net.transition_status(id)?;
+                Some(transition_summary(id, info, &status))
+            }
             Source::Mirror { net, .. } => net.mirror.transition_summary(id),
         }
     }
@@ -2497,10 +2511,13 @@ impl<'a> NetView<'a> {
     }
 
     /// Whether the transition is enabled with an enabling degree of 0,
-    /// waiting for a free token: every token it fits is in use.
+    /// waiting for a free token: every token it fits is in use (its
+    /// status's `waiting_for_free_token`, [`Net::transition_status`]).
     pub fn is_waiting_for_free_token(&self, transition: TransitionId) -> bool {
         match self.source {
-            Source::Local(net) => net.is_waiting_for_free_token(transition),
+            Source::Local(net) => net
+                .transition_status(transition)
+                .is_some_and(|status| status.waiting_for_free_token),
             Source::Mirror { net, .. } => net
                 .mirror
                 .transition(transition)
@@ -2561,9 +2578,9 @@ impl<'a> NetView<'a> {
     /// back by no transition of higher priority in the net that is firable
     /// or has a firing in flight. A step, a named fire or a press launches
     /// only a firable transition. A net in process tells it as a reader does
-    /// ([`Net::standing`]), a transition whose priority function fails not
-    /// firable and holding nothing back; a remote net as its state and its
-    /// `enabled` notifications said.
+    /// ([`Net::transition_statuses`]), a transition whose priority function
+    /// fails not firable and holding nothing back; a remote net as its state
+    /// and its `enabled` notifications said.
     pub fn firable(&self) -> Vec<TransitionId> {
         self.firable_at(crate::clock::now())
     }
@@ -2637,11 +2654,14 @@ impl<'a> NetView<'a> {
     /// Whether the transition's priority function failed when the net
     /// asked it of the binding a launch would take (it panicked, or
     /// answered what is not a finite number), which makes it not firable,
-    /// holding nothing back and outranked by nothing:
-    /// [`Net::priority_failed`], or the remote net's `priority_failed`.
+    /// holding nothing back and outranked by nothing: its status's
+    /// `priority_failed` ([`Net::transition_status`]), or the remote net's
+    /// `priority_failed`.
     pub(crate) fn priority_failed(&self, transition: TransitionId) -> bool {
         match self.source {
-            Source::Local(net) => net.priority_failed(transition),
+            Source::Local(net) => net
+                .transition_status(transition)
+                .is_some_and(|status| status.priority_failed),
             Source::Mirror { net, .. } => net
                 .mirror
                 .transition(transition)
@@ -2650,11 +2670,14 @@ impl<'a> NetView<'a> {
     }
 
     /// What holds back an enabled transition by priority, as the library
-    /// names it ([`Net::outranked_by`], or the remote net's
-    /// `outranked_by`): `None` for one nothing outranks.
+    /// names it (its status's `outranked_by`, [`Net::transition_status`],
+    /// or the remote net's `outranked_by`): `None` for one nothing
+    /// outranks.
     pub(crate) fn outranked_by(&self, transition: TransitionId) -> Option<Outranker> {
         match self.source {
-            Source::Local(net) => local_outranker(net, transition),
+            Source::Local(net) => net
+                .transition_status(transition)
+                .and_then(|status| local_outranker(net, &status)),
             Source::Mirror { net, .. } => net
                 .mirror
                 .transition(transition)
@@ -2822,10 +2845,11 @@ pub(crate) fn local_holding(
 }
 
 /// Why a transition of a net in process is held back by a place's limit
-/// alone ([`Net::why_held_back`]), or `None` where it is enabled or
-/// something else holds it back.
-pub(crate) fn local_held_back(net: &Net, id: TransitionId) -> Option<HeldBackSummary> {
-    net.why_held_back(id)
+/// alone, as its status says (`held_back`), or `None` where it is enabled
+/// or something else holds it back.
+pub(crate) fn local_held_back(status: &TransitionStatus) -> Option<HeldBackSummary> {
+    status
+        .held_back
         .as_ref()
         .and_then(HeldBackSummary::of_reason)
 }
@@ -3001,10 +3025,10 @@ fn local_net_words(net: &Net, own: &Option<String>, id: Option<&str>) -> Option<
 }
 
 /// What holds back a transition of a net in process by priority, as the
-/// library names it ([`Net::outranked_by`]), with the outranking
+/// library names it in its status (`outranked_by`), with the outranking
 /// transition's name.
-pub(crate) fn local_outranker(net: &Net, transition: TransitionId) -> Option<Outranker> {
-    let by = net.outranked_by(transition)?;
+pub(crate) fn local_outranker(net: &Net, status: &TransitionStatus) -> Option<Outranker> {
+    let by = status.outranked_by.as_ref()?;
     Some(Outranker {
         name: net
             .transitions()
@@ -3082,13 +3106,13 @@ fn net_within(net: &Net, id: NetId) -> Option<&Net> {
 }
 
 /// The firable transitions of a net in process, in declaration order, as a
-/// reader tells them ([`Net::standing`]): a transition whose priority
-/// function fails is not firable and holds nothing back.
+/// reader tells them ([`Net::transition_statuses`]): a transition whose
+/// priority function fails is not firable and holds nothing back.
 pub(crate) fn local_firable(net: &Net) -> Vec<TransitionId> {
-    net.standing()
+    net.transition_statuses()
         .iter()
         .enumerate()
-        .filter(|(_, standing)| standing.firable)
+        .filter(|(_, status)| status.firable)
         .filter_map(|(index, _)| u32::try_from(index).ok().map(TransitionId::new))
         .collect()
 }
@@ -3106,10 +3130,15 @@ pub(crate) fn local_template(_net: &Net) -> Option<String> {
     None
 }
 
-/// A transition of a net in process as a [`TransitionSummary`]: its
-/// enabling degree is the net's search for what could launch, made again.
-fn transition_summary(net: &Net, id: TransitionId, info: TransitionInfo<'_>) -> TransitionSummary {
-    let enabling_degree = net.enabling_degree(id);
+/// A transition of a net in process as a [`TransitionSummary`], from its
+/// definition and its status, which says its enabling degree, whether it
+/// waits for a free token and what a place's limit holds it back by.
+fn transition_summary(
+    id: TransitionId,
+    info: TransitionInfo<'_>,
+    status: &TransitionStatus,
+) -> TransitionSummary {
+    let enabling_degree = status.enabling_degree;
     TransitionSummary {
         id,
         name: info.name.to_string(),
@@ -3134,7 +3163,7 @@ fn transition_summary(net: &Net, id: TransitionId, info: TransitionInfo<'_>) -> 
         per_thread: Some(info.per_thread),
         priority: Some(PrioritySummary::of(info.priority)),
         enabling_degree,
-        waiting_for_free_token: enabling_degree == 0 && net.is_waiting_for_free_token(id),
+        waiting_for_free_token: enabling_degree == 0 && status.waiting_for_free_token,
         reads_external_state: info.reads_external_state.cloned(),
         timing: info.timing.cloned(),
         net_time_deadline: info.net_time_deadline.cloned(),
@@ -3142,7 +3171,7 @@ fn transition_summary(net: &Net, id: TransitionId, info: TransitionInfo<'_>) -> 
         wait_between_tries: info.wait_between_tries.cloned(),
         switched_off_when_failed: info.switched_off_when_failed,
         batch: info.batch,
-        held_back: local_held_back(net, id),
+        held_back: local_held_back(status),
     }
 }
 
@@ -3949,7 +3978,9 @@ mod tests {
             PressStatus::Error("function_still_running".into())
         );
         assert!(answer.reason.is_some_and(|reason| reason.contains(
-            "\"Dry\" has not returned: it was abandoned when its firing ran out of time"
+            "\"Dry\" has not returned, and neither its net, the nets around it nor the nets \
+             inside them launch anything until it returns: it was abandoned when its firing ran \
+             out of time"
         )));
 
         // Let through, it returns, and its return wakes the test: the net

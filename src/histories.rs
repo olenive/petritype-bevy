@@ -1429,7 +1429,7 @@ pub(crate) fn record(
     // tokens that stand.
     let events = Some(settings.events.max(1));
     for history in histories.nets.values_mut() {
-        if history.log.capacity() == events {
+        if history.log.entry_limit() == events {
             continue;
         }
         let mut tokens = history.log.base_tokens().clone();

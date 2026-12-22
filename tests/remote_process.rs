@@ -4063,7 +4063,11 @@ fn reads_the_roll_calls_read_arcs(runner: &Runner) {
         .expect("Checks holds strings");
     here.put(to_checks, "Ada".to_string());
     here.put(to_checks, "Cy".to_string());
-    assert_eq!(here.enabling_degree(check), 2, "in process");
+    assert_eq!(
+        here.transition_status(check).map(|s| s.enabling_degree),
+        Some(2),
+        "in process"
+    );
     let told = |app: &mut App| {
         read(app, |view| {
             let check = view
@@ -4096,7 +4100,10 @@ fn reads_the_roll_calls_read_arcs(runner: &Runner) {
         .expect("Dismissals holds strings");
     here.put(to_dismissals, "Sarge".to_string());
     assert_eq!(here.firable(), Ok(vec![dismiss]), "in process");
-    assert!(here.is_enabled(check), "in process, enabled all the same");
+    assert!(
+        here.transition_status(check).is_some_and(|s| s.enabled),
+        "in process, enabled all the same"
+    );
     wait_for(&mut app, "Dismiss firable over the wire", move |app| {
         read(app, |view| view.firable()) == [dismiss]
     });

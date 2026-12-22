@@ -3207,7 +3207,7 @@ mod tests {
         let at_eleven = "waits for the clock: transition \"Board Depot\" is due to fire at \
                          2026-12-08T11:00:00.000Z";
         let clock_wait = json!({"kind": "clock", "words": at_eleven,
-                                "at": "2026-12-08T11:00:00.000Z", "due": "fire",
+                                "at": "2026-12-08T11:00:00.000Z", "what": "fire",
                                 "transition": "Board Depot", "switched_off": false});
         let mut state = city(2);
         state["waiting"] = clock_wait.clone();
@@ -4400,7 +4400,7 @@ mod tests {
         assert_eq!(
             (
                 clock.at,
-                clock.due,
+                clock.what,
                 clock.name.as_str(),
                 clock.switched_off,
                 clock.path.len()
@@ -4738,7 +4738,7 @@ mod tests {
                 assert_eq!(
                     (
                         clock.name.as_str(),
-                        clock.due,
+                        clock.what,
                         clock.at,
                         clock.switched_off,
                         clock.path.len()
@@ -5231,7 +5231,9 @@ mod tests {
                 .map(str::to_owned);
             assert!(
                 note.as_deref().is_some_and(|note| note.contains(
-                    "has not returned: it was abandoned when its firing ran out of time"
+                    "has not returned, and neither its net, the nets around it nor the nets \
+                     inside them launch anything until it returns: it was abandoned when its \
+                     firing ran out of time"
                 )),
                 "round {round}: the refusal is said: {note:?}"
             );

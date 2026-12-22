@@ -2235,8 +2235,7 @@ pub(crate) struct Enabling {
 /// nothing from the words.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct Waiting {
-    /// `"launch"`, `"clock"`, `"switch"`, `"free_token"`, `"no_binding"` or
-    /// `"held"`.
+    /// `"launch"`, `"clock"`, `"switch"`, `"free_token"` or `"held"`.
     pub(crate) kind: String,
     /// The runtime's own words, which end where it is.
     pub(crate) words: String,
@@ -7220,7 +7219,7 @@ mod tests {
         assert_eq!(clock.running(), Some(false));
         assert!(matches!(&clock, Notification::Clock { rate, .. } if *rate == 60.0));
         let rise = json!({"kind": "clock", "words": "waits for the clock: transition \"Rise\" is due to fire at 2026-12-12T07:00:00.000Z",
-                          "at": "2026-12-12T07:00:00.000Z", "due": "fire", "transition": "Rise", "switched_off": false});
+                          "at": "2026-12-12T07:00:00.000Z", "what": "fire", "transition": "Rise", "switched_off": false});
         let stopped = notification(json!({"method": "execution_stopped", "params": {
             "reason": "waiting", "next_due": "2026-12-12T07:00:00.000Z", "waiting": rise,
             "marking_version": 4, "running": false}}));

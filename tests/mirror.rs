@@ -1087,7 +1087,10 @@ fn a_failing_transition_function_shows_failed_keeps_its_token_and_stops_the_run(
         "a failed firing keeps its token"
     );
     assert_eq!(net(&app).counts().landed, 0, "Repeat Step stopped at Boom");
-    assert!(net(&app).is_enabled(boom), "with Boom still enabled");
+    assert!(
+        net(&app).transition_status(boom).is_some_and(|s| s.enabled),
+        "with Boom still enabled"
+    );
 
     // The flash runs out, and both are drawn as the net has them: enabled.
     for _ in 0..30 {
@@ -1105,7 +1108,7 @@ fn a_failing_transition_function_shows_failed_keeps_its_token_and_stops_the_run(
     assert_eq!(net(&app).count(a.id()), 3, "the token kept again");
     assert_eq!(net(&app).counts().landed, 1, "Fine landed");
     assert!(
-        net(&app).is_enabled(boom),
+        net(&app).transition_status(boom).is_some_and(|s| s.enabled),
         "Activate stopped at the failure"
     );
 }

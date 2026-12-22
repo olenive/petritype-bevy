@@ -1591,8 +1591,8 @@ impl Mirror {
                 },
             );
         }
-        let firable = crate::reader::local_firable(net);
-        for (id, info) in net.transitions() {
+        let statuses = net.transition_statuses();
+        for ((id, info), status) in net.transitions().zip(statuses) {
             mirror.transition_ids.insert(info.name.to_string(), id);
             mirror.transitions.push(RemoteTransition {
                 name: info.name.to_string(),
@@ -1610,12 +1610,12 @@ impl Mirror {
                 real_time_limit: Some(info.real_time_limit),
                 auto_concurrency: Some(info.auto_concurrency),
                 per_thread: Some(info.per_thread),
-                enabling_degree: net.enabling_degree(id),
-                waiting_for_free_token: net.is_waiting_for_free_token(id),
-                firable: firable.contains(&id),
+                enabling_degree: status.enabling_degree,
+                waiting_for_free_token: status.waiting_for_free_token,
+                firable: status.firable,
                 waiting_for_thread: net.is_waiting_for_thread(id),
-                outranked_by: crate::reader::local_outranker(net, id),
-                priority_failed: net.priority_failed(id),
+                outranked_by: crate::reader::local_outranker(net, &status),
+                priority_failed: status.priority_failed,
                 reads_external_state: info.reads_external_state.cloned(),
                 timing: info.timing.cloned(),
                 net_time_deadline: info.net_time_deadline.cloned(),
@@ -1623,10 +1623,10 @@ impl Mirror {
                 wait_between_tries: info.wait_between_tries.cloned(),
                 switched_off_when_failed: info.switched_off_when_failed,
                 batch: info.batch,
-                enabled_since: net.enabled_since(id),
-                due: net.due(id),
-                timing_failed: net.timing_failed(id),
-                held_back: crate::reader::local_held_back(net, id),
+                enabled_since: status.enabled_since,
+                due: status.due,
+                timing_failed: status.timing_failed,
+                held_back: crate::reader::local_held_back(&status),
             });
         }
         mirror.abandoned = net

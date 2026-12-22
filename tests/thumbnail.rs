@@ -1068,7 +1068,7 @@ fn the_log_drops_past_its_events_and_the_history_position_holds_to_the_oldest_ke
             break;
         }
     }
-    assert_eq!(log(&app).capacity(), Some(4));
+    assert_eq!(log(&app).entry_limit(), Some(4));
     assert_eq!(log(&app).len(), 4, "the ring is full");
     assert!(log(&app).dropped() >= 2, "and drops");
 
@@ -1116,7 +1116,7 @@ fn the_log_drops_past_its_events_and_the_history_position_holds_to_the_oldest_ke
     // newest.
     record_settings(&mut app).events = 6;
     app.update();
-    assert_eq!(log(&app).capacity(), Some(6));
+    assert_eq!(log(&app).entry_limit(), Some(6));
     assert!(log(&app).len() <= 2, "afresh: {}", log(&app).len());
 }
 

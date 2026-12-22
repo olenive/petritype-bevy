@@ -2333,7 +2333,7 @@ mod tests {
         let said = note(&app).expect("the refusal is noted");
         assert!(
             said.starts_with("Serve: transition \"Serve\"")
-                && said.contains("cannot launch now")
+                && said.contains("waits for a free token")
                 && said.contains("\"Look\""),
             "{said}"
         );
