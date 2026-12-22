@@ -262,63 +262,54 @@ pub(crate) enum Holds {
 }
 
 impl Told {
-    /// A remote net's `waiting`, from its fields; `None` where a field its
-    /// kind needs is missing or does not read, or the kind or a word in it
-    /// is one this version does not know.
+    /// A remote net's `waiting`, from its fields, which the wire has
+    /// checked its kind carries ([`wire::Waiting`]); `None` where the kind,
+    /// or a word of `what`, `use` or a holder's `state`, is one this version
+    /// does not know, or a path or the instant does not read.
     pub(crate) fn of_wire(waiting: &wire::Waiting) -> Option<Told> {
-        let field = |name: &str| waiting.fields.get(name);
-        let text = |name: &str| field(name)?.as_str().map(str::to_owned);
-        let number = |name: &str| field(name)?.as_u64();
-        let path = wire_path(field("path"))?;
+        let path = wire_path(waiting.path.as_ref())?;
+        let transition = || waiting.transition.clone();
         Some(match waiting.kind.as_str() {
             "launch" => Told::Launch {
-                firing: number("firing")?,
-                transition: text("transition")?,
+                firing: waiting.firing?,
+                transition: transition()?,
                 path,
             },
-            "clock" => {
-                let firing = number("firing");
-                Told::Clock {
-                    at: crate::clock::parse(waiting.at.as_deref()?)?,
-                    what: match text("what")?.as_str() {
-                        "fire" => Due::Fire,
-                        "recheck" => Due::Recheck,
-                        "try" => Due::Try(firing?),
-                        "deadline" => Due::Deadline(firing?),
-                        _ => return None,
-                    },
-                    transition: text("transition")?,
-                    path,
-                    switched_off: field("switched_off")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                }
-            }
+            "clock" => Told::Clock {
+                at: crate::clock::parse(waiting.at.as_deref()?)?,
+                what: match waiting.what.as_deref()? {
+                    "fire" => Due::Fire,
+                    "recheck" => Due::Recheck,
+                    "try" => Due::Try(waiting.firing?),
+                    "deadline" => Due::Deadline(waiting.firing?),
+                    _ => return None,
+                },
+                transition: transition()?,
+                path,
+                switched_off: waiting.switched_off?,
+            },
             "switch" => Told::Switch {
-                firing: number("firing")?,
-                transition: text("transition")?,
+                firing: waiting.firing?,
+                transition: transition()?,
                 path,
             },
             "free_token" => Told::FreeToken {
-                transition: text("transition")?,
+                transition: transition()?,
                 path,
-                token: wire_token(field("token")?)?,
-                token_use: match text("use")?.as_str() {
+                token: wire_token(waiting.token.as_ref()?),
+                token_use: match waiting.token_use.as_deref()? {
                     "take" => Use::Take,
                     "read" => Use::Read,
                     "handed" => Use::Handed,
                     "at_place" => Use::AtPlace,
                     _ => return None,
                 },
-                holder: match field("holder") {
-                    Some(holder) => Some(wire_holder(holder)?),
-                    None => None,
-                },
+                holder: Some(wire_holder(waiting.holder.as_ref()?)?),
             },
             "held" => Told::Held {
                 path,
-                token: wire_token(field("token")?)?,
-                holder: wire_holder(field("holder")?)?,
+                token: wire_token(waiting.token.as_ref()?),
+                holder: wire_holder(waiting.holder.as_ref()?)?,
             },
             _ => return None,
         })
@@ -546,21 +537,22 @@ fn wire_path(path: Option<&Value>) -> Option<Vec<PathStep>> {
 }
 
 /// A wait's `token`, `{place, port?, id}`.
-fn wire_token(token: &Value) -> Option<TokenAt> {
-    Some(TokenAt {
-        place: token.get("place")?.as_str()?.to_owned(),
-        port: token.get("port").and_then(Value::as_str).map(str::to_owned),
-        id: token.get("id")?.as_str()?.to_owned(),
-    })
+fn wire_token(token: &wire::WaitingToken) -> TokenAt {
+    TokenAt {
+        place: token.place.clone(),
+        port: token.port.clone(),
+        id: token.id.clone(),
+    }
 }
 
-/// A wait's `holder`, `{firing?, transition, path?, state}`.
-fn wire_holder(holder: &Value) -> Option<HolderTold> {
+/// A wait's `holder`, `{firing?, transition, path?, state}`; `None` for a
+/// `state` this version does not know, or a path that does not read.
+fn wire_holder(holder: &wire::WaitingHolder) -> Option<HolderTold> {
     Some(HolderTold {
-        firing: holder.get("firing").and_then(Value::as_u64),
-        transition: holder.get("transition")?.as_str()?.to_owned(),
-        path: wire_path(holder.get("path"))?,
-        state: match holder.get("state")?.as_str()? {
+        firing: holder.firing,
+        transition: holder.transition.clone(),
+        path: wire_path(holder.path.as_ref())?,
+        state: match holder.state.as_str() {
             "reads" => Holds::Reads,
             "keeps" => Holds::Keeps,
             "in_flight" => Holds::InFlight,

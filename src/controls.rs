@@ -3355,6 +3355,66 @@ mod tests {
         assert_eq!(waiting(&remote), None, "launched");
     }
 
+    /// A wait that lacks a field its kind always carries is no wait the
+    /// viewer shows: a stop that carries one is skipped, the wait told
+    /// before it standing, and a state that carries one is not read, the
+    /// connection closing with the field named, as for any field the
+    /// protocol always sends.
+    #[test]
+    fn a_remote_wait_that_lacks_a_field_is_refused_and_not_shown() {
+        use crate::remote::testing::{answer, city, describe, live_on};
+        use serde_json::json;
+        let words = "firing 4 of transition \"Board Depot\" waits for a launch";
+        let mut state = city(2);
+        state["waiting"] = json!({"kind": "launch", "words": words, "firing": 4,
+                                  "transition": "Board Depot"});
+        let (mut remote, handle) = live_on(state.clone());
+        let said = |remote: &RemoteNet| {
+            WaitingWords::default()
+                .of(&NetView::of_remote(remote))
+                .map(|said| said.line.text())
+        };
+        let launch = Some("waiting: firing 4 of Board Depot waits for its launch".to_string());
+        assert_eq!(said(&remote), launch, "the state's");
+        handle.push(
+            json!({"method": "execution_stopped", "params": {
+                "reason": "waiting", "marking_version": 3, "running": false,
+                "waiting": {"kind": "clock", "words": "waits for the clock",
+                            "at": "2026-12-08T11:00:00.000Z", "what": "fire",
+                            "transition": "Board Depot"}}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(
+            said(&remote),
+            launch,
+            "the stop without `switched_off` skipped"
+        );
+
+        let (transport, handle) = ScriptedTransport::new();
+        let mut remote = RemoteNet::connect(transport, None, json!({}));
+        remote.pump();
+        answer(&handle, describe("transit"));
+        remote.pump();
+        answer(
+            &handle,
+            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+        );
+        remote.pump();
+        state["waiting"]
+            .as_object_mut()
+            .expect("a wait")
+            .remove("firing");
+        answer(&handle, state);
+        remote.pump();
+        assert!(!remote.is_live(), "{}", remote.status());
+        assert!(
+            remote.status().contains("missing field `firing` of a wait"),
+            "{}",
+            remote.status()
+        );
+    }
+
     /// What a remote net waits for is what its wire last told, in the
     /// wire's words, while nothing of the net's own is in flight, as for a
     /// net in process: a state's `waiting` once live, an `idle`'s, a stop's.

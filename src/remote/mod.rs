@@ -3013,7 +3013,7 @@ impl RemoteNet {
                 ..
             } => {
                 debug!("the net process is idle since {idle_since:?}, next due {next_due:?}");
-                self.waiting = waiting;
+                self.waiting = waiting.map(|waiting| *waiting);
                 self.revision += 1;
                 self.tell_next_due(next_due.as_deref());
             }
@@ -3024,7 +3024,9 @@ impl RemoteNet {
                 waiting,
                 ..
             } => {
-                self.waiting = waiting.filter(|_| reason == WAITING);
+                self.waiting = waiting
+                    .filter(|_| reason == WAITING)
+                    .map(|waiting| *waiting);
                 self.revision += 1;
                 self.tell_next_due(next_due.as_deref());
                 let reason = match message {

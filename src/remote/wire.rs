@@ -326,7 +326,7 @@ pub(crate) struct State {
     pub(crate) threads: ThreadLimit,
     /// What the net waits for, worked out as the state was read (protocol
     /// §5); absent where nothing waits.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "checked")]
     pub(crate) waiting: Option<Waiting>,
     /// The path of the inner net this is the state of (protocol §12.3);
     /// absent for the outer net.
@@ -2242,26 +2242,143 @@ pub(crate) struct Enabling {
 /// an `execution_stopped` tells it: the kind, the words for people, and the
 /// fields its kind carries, from which the status line is composed
 /// ([`Told::of_wire`](crate::marked::Told::of_wire)); nothing is read from
-/// the words. The fields beside `kind` and `words` are read leniently, each
-/// as an object or a value as it comes: one missing or unreadable leaves
-/// the words to be shown as they are, and refuses nothing.
+/// the words. Read through [`checked`]: a wait that lacks a field its kind
+/// always carries is refused, naming the field, with the message that
+/// carries it (DESIGN §4.1). A kind, or a word of `what`, `use` or a
+/// holder's `state`, that this version does not know, and a path or an
+/// instant that does not read, leave the words to be shown as they are.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 pub(crate) struct Waiting {
     /// `"launch"`, `"clock"`, `"switch"`, `"free_token"` or `"held"`.
     pub(crate) kind: String,
     /// The runtime's own words, which end where it is.
     pub(crate) words: String,
+    /// For a launch, a switch, and a try or a deadline on the clock, the
+    /// firing.
+    #[serde(default)]
+    pub(crate) firing: Option<u64>,
+    /// The transition, by its name in its net; for every kind but `held`.
+    #[serde(default)]
+    pub(crate) transition: Option<String>,
+    /// The way down to the net it is about; absent for the loaded net.
+    #[serde(default)]
+    pub(crate) path: Option<Value>,
     /// For the clock, the instant.
     #[serde(default)]
     pub(crate) at: Option<String>,
-    /// For a launch, what the net waits for on the clock beside it.
+    /// For the clock, what is due then: `"fire"`, `"recheck"`, `"try"` or
+    /// `"deadline"`.
+    #[serde(default)]
+    pub(crate) what: Option<String>,
+    /// For the clock, whether it is the deadline of a firing between tries
+    /// whose transition is switched off.
+    #[serde(default)]
+    pub(crate) switched_off: Option<bool>,
+    /// For a launch, what the net waits for on the clock beside it; absent
+    /// where nothing is.
     #[serde(default)]
     pub(crate) clock: Option<Box<Waiting>>,
-    /// Every other field its kind carries, as it comes (protocol §5
-    /// `waiting`): `firing`, `transition`, `path`, `nested_id`, `what`,
-    /// `switched_off`, `token`, `use` and `holder`.
-    #[serde(flatten)]
-    pub(crate) fields: serde_json::Map<String, Value>,
+    /// For a free token and a net held still, the token.
+    #[serde(default)]
+    pub(crate) token: Option<WaitingToken>,
+    /// For a free token, what the transition would do with it: `"take"`,
+    /// `"read"`, `"handed"` or `"at_place"`.
+    #[serde(default, rename = "use")]
+    pub(crate) token_use: Option<String>,
+    /// For a free token and a net held still, the firing that holds the
+    /// token.
+    #[serde(default)]
+    pub(crate) holder: Option<WaitingHolder>,
+}
+
+/// A token a wait names (protocol §5 `waiting`): `{place, port?, id}`, a
+/// port's by its subnet place and its name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct WaitingToken {
+    /// The place, or the subnet place whose port it is.
+    pub(crate) place: String,
+    /// The port, for a token at one.
+    #[serde(default)]
+    pub(crate) port: Option<String>,
+    /// Its id, a string.
+    pub(crate) id: String,
+}
+
+/// The firing that holds a token a wait names (protocol §5 `waiting`):
+/// `{firing?, transition, path?, nested_id?, state}`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct WaitingHolder {
+    /// The firing, where one is listed.
+    #[serde(default)]
+    pub(crate) firing: Option<u64>,
+    /// Its transition, by its name in its net.
+    pub(crate) transition: String,
+    /// The way down to its net; absent for the loaded net.
+    #[serde(default)]
+    pub(crate) path: Option<Value>,
+    /// How it holds the token: `"reads"`, `"keeps"`, `"in_flight"` or
+    /// `"reserved"`.
+    pub(crate) state: String,
+}
+
+impl Waiting {
+    /// The field this wait lacks that the protocol always sends with its
+    /// kind, or with the clock beside a launch, or `None`; a kind this
+    /// version does not know needs none.
+    fn lacks(&self) -> Option<String> {
+        let kind = self.kind.as_str();
+        let has = |field: &'static str, present: bool| (!present).then_some(field);
+        let missing = match kind {
+            "launch" | "switch" => has("firing", self.firing.is_some())
+                .or_else(|| has("transition", self.transition.is_some())),
+            "clock" => has("at", self.at.is_some())
+                .or_else(|| has("what", self.what.is_some()))
+                .or_else(|| has("transition", self.transition.is_some()))
+                .or_else(|| has("switched_off", self.switched_off.is_some())),
+            "free_token" => has("transition", self.transition.is_some())
+                .or_else(|| has("token", self.token.is_some()))
+                .or_else(|| has("use", self.token_use.is_some()))
+                .or_else(|| has("holder", self.holder.is_some())),
+            "held" => {
+                has("token", self.token.is_some()).or_else(|| has("holder", self.holder.is_some()))
+            }
+            _ => None,
+        };
+        if let Some(field) = missing {
+            return Some(format!(
+                "missing field `{field}` of a wait, which the protocol always sends with \
+                 `kind: {kind:?}`"
+            ));
+        }
+        // A try or a deadline is a firing's.
+        if let Some(what @ ("try" | "deadline")) = self.what.as_deref()
+            && kind == "clock"
+            && self.firing.is_none()
+        {
+            return Some(format!(
+                "missing field `firing` of a wait, which the protocol always sends with \
+                 `what: {what:?}`"
+            ));
+        }
+        self.clock.as_deref().and_then(Waiting::lacks)
+    }
+}
+
+/// Reads a wait ([`Waiting`]), refusing one that lacks a field its kind
+/// always carries, naming the field ([`Waiting::lacks`]); `null` as none.
+fn checked<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Waiting>, D::Error> {
+    let waiting = Option::<Waiting>::deserialize(deserializer)?;
+    match waiting.as_ref().and_then(Waiting::lacks) {
+        Some(why) => Err(de::Error::custom(why)),
+        None => Ok(waiting),
+    }
+}
+
+/// [`checked`], boxed, for a notification, which a wait would make large.
+fn checked_boxed<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Waiting>>, D::Error> {
+    checked(deserializer).map(|waiting| waiting.map(Box::new))
 }
 
 /// The loaded net's thread limit (protocol §5, §6.3): how many threads the
@@ -3295,8 +3412,8 @@ pub(crate) enum Notification {
         #[serde(default)]
         next_due: Option<String>,
         /// What it waits for, where it waits.
-        #[serde(default)]
-        waiting: Option<Waiting>,
+        #[serde(default, deserialize_with = "checked_boxed")]
+        waiting: Option<Box<Waiting>>,
         /// The version now.
         marking_version: u64,
         /// Whether the net process is running.
@@ -3318,8 +3435,8 @@ pub(crate) enum Notification {
         #[serde(default)]
         next_due: Option<String>,
         /// For `"waiting"`, what it waits for.
-        #[serde(default)]
-        waiting: Option<Waiting>,
+        #[serde(default, deserialize_with = "checked_boxed")]
+        waiting: Option<Box<Waiting>>,
         /// The version now.
         marking_version: u64,
         /// Whether the net process is running.
@@ -7328,17 +7445,12 @@ mod tests {
                     2026-12-12T07:00:00.000Z"
                 .to_string(),
             at: Some("2026-12-12T07:00:00.000Z".to_string()),
-            clock: None,
-            fields: [
-                ("transition", json!("Rise")),
-                ("what", json!("fire")),
-                ("switched_off", json!(false)),
-            ]
-            .into_iter()
-            .map(|(name, value)| (name.to_string(), value))
-            .collect(),
+            transition: Some("Rise".to_string()),
+            what: Some("fire".to_string()),
+            switched_off: Some(false),
+            ..Waiting::default()
         };
-        assert_eq!(waiting.as_ref(), Some(&rise_read));
+        assert_eq!(waiting.as_deref(), Some(&rise_read));
         let idle = notification(json!({"method": "idle", "params": {
             "idle_since": "2026-12-12T06:10:00.000Z", "next_due": "2026-12-12T07:00:00.000Z",
             "waiting": rise, "marking_version": 4, "running": true}}));
@@ -7348,7 +7460,7 @@ mod tests {
                 next_due: Some(_),
                 waiting: Some(waiting),
                 ..
-            } if *waiting == rise_read
+            } if **waiting == rise_read
         ));
         let quiet = notification(json!({"method": "execution_stopped", "params": {
             "reason": "no_enabled_transitions", "marking_version": 4, "running": false}}));
@@ -7383,6 +7495,131 @@ mod tests {
             crate::remote::mirror::failure_kind("deadline_passed"),
             petritype::FailureKind::DeadlinePassed
         );
+    }
+
+    /// Every kind of wait whole, as the protocol writes it (§5
+    /// `waiting`), each field its kind always carries present and each it
+    /// may leave out absent.
+    fn whole_waits() -> Vec<Value> {
+        let holder = json!({"transition": "Look", "state": "reads"});
+        vec![
+            json!({"kind": "launch", "words": "w", "firing": 4, "transition": "Hold",
+                   "clock": {"kind": "clock", "words": "w", "at": "2026-12-08T11:00:00.000Z",
+                             "what": "fire", "transition": "Ring", "switched_off": false}}),
+            json!({"kind": "clock", "words": "w", "at": "2026-12-08T11:00:00.000Z",
+                   "what": "fire", "transition": "Ring", "switched_off": false}),
+            json!({"kind": "clock", "words": "w", "at": "2026-12-08T11:00:00.000Z",
+                   "what": "try", "firing": 2, "transition": "Charge", "switched_off": false}),
+            json!({"kind": "clock", "words": "w", "at": "2026-12-08T11:00:00.000Z",
+                   "what": "deadline", "firing": 2, "transition": "Charge",
+                   "switched_off": true}),
+            json!({"kind": "switch", "words": "w", "firing": 2, "transition": "Charge"}),
+            json!({"kind": "free_token", "words": "w", "transition": "Change",
+                   "token": {"place": "Light", "id": "0"}, "use": "take", "holder": holder}),
+            json!({"kind": "held", "words": "w", "token": {"place": "Shelf", "id": "0"},
+                   "holder": holder}),
+        ]
+    }
+
+    /// A wait that lacks a field its kind always carries (protocol §5
+    /// `waiting`), a token or a holder that lacks one of its own, or a
+    /// launch whose clock beside it lacks one, is refused naming the field,
+    /// as any message that lacks a field the protocol always sends (DESIGN
+    /// §4.1): the state that carries it is not read, and an `idle` or an
+    /// `execution_stopped` that carries it is skipped. The fields a wait
+    /// may leave out (`path`, `nested_id`, a launch's `clock`, a token's
+    /// `port`, a holder's `firing` and `path`) are not needed.
+    #[test]
+    fn a_wait_that_lacks_a_field_its_kind_always_carries_is_refused_naming_it() {
+        let state_with = |waiting: &Value| {
+            let mut state = full_state(json!([]));
+            state["waiting"] = waiting.clone();
+            decode::<State>("get_state", state)
+        };
+        let stopped_with = |waiting: &Value| {
+            read_notification(
+                "execution_stopped",
+                json!({"reason": "waiting", "waiting": waiting, "marking_version": 5,
+                       "running": false}),
+            )
+        };
+        let idle_with = |waiting: &Value| {
+            read_notification(
+                "idle",
+                json!({"idle_since": null, "waiting": waiting, "marking_version": 5,
+                       "running": true}),
+            )
+        };
+        for whole in whole_waits() {
+            assert!(state_with(&whole).is_ok(), "{whole}");
+            assert!(matches!(stopped_with(&whole), Ok(Some(_))), "{whole}");
+            assert!(matches!(idle_with(&whole), Ok(Some(_))), "{whole}");
+            // Each field it carries, each of a token's and a holder's, and
+            // each of the clock beside a launch, which may itself be left
+            // out.
+            let mut pointers: Vec<String> = Vec::new();
+            let object = whole.as_object().expect("a wait");
+            for (field, value) in object {
+                if field != "clock" {
+                    pointers.push(format!("/{field}"));
+                }
+                if let Some(inner) = value.as_object() {
+                    pointers.extend(inner.keys().map(|key| format!("/{field}/{key}")));
+                }
+            }
+            for pointer in pointers {
+                let (parent, field) = pointer.rsplit_once('/').expect("a pointer");
+                let mut bare = whole.clone();
+                bare.pointer_mut(parent)
+                    .and_then(Value::as_object_mut)
+                    .expect("an object")
+                    .remove(field);
+                let named = format!("`{field}`");
+                let refused = state_with(&bare).expect_err(&format!("{whole}: {pointer}"));
+                assert!(refused.contains(&named), "{pointer}: {refused}");
+                let refused = stopped_with(&bare).expect_err(&format!("{whole}: {pointer}"));
+                assert!(refused.contains(&named), "{pointer}: {refused}");
+                assert!(
+                    idle_with(&bare).is_err_and(|refused| refused.contains(&named)),
+                    "{pointer}"
+                );
+                assert_eq!(
+                    parse_line(
+                        &json!({"method": "execution_stopped", "params": {
+                            "reason": "waiting", "waiting": bare, "marking_version": 5,
+                            "running": false}})
+                        .to_string()
+                    ),
+                    None,
+                    "{pointer}: skipped"
+                );
+            }
+        }
+        // What a wait may leave out.
+        let path = json!([{"place": "Tills", "token": "0", "net": ""}]);
+        for mut wait in whole_waits() {
+            wait["path"] = path.clone();
+            wait["nested_id"] = json!("7");
+            if wait.get("token").is_some() {
+                wait["token"]["port"] = json!("Inbox");
+            }
+            if wait.get("holder").is_some() {
+                wait["holder"]["firing"] = json!(3);
+                wait["holder"]["path"] = path.clone();
+                wait["holder"]["nested_id"] = json!("7");
+            }
+            assert!(state_with(&wait).is_ok(), "{wait}");
+        }
+        let mut launch = whole_waits().remove(0);
+        launch.as_object_mut().expect("a wait").remove("clock");
+        assert!(
+            state_with(&launch).is_ok(),
+            "a launch with nothing beside it"
+        );
+        // A field of the wrong kind does not read.
+        let mut odd = whole_waits().remove(4);
+        odd["firing"] = json!("two");
+        assert!(state_with(&odd).is_err(), "a firing is a number");
     }
 
     /// A2. A timing of no shape refuses the topology, as both runners refuse
