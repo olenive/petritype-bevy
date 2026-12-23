@@ -3142,7 +3142,7 @@ mod tests {
         let dan = TokenId::new(2);
         let value = |name: &str| {
             json!({"id": "2", "place": "Platform@Depot", "type_name": "Passenger",
-                   "running": false, "running_stamp": 0, "kind": "json", "value": {"name": name, "ticket": 7}})
+                   "marking_stamp": 3, "running": false, "running_stamp": 0, "kind": "json", "value": {"name": name, "ticket": 7}})
         };
         let pretty = |name: &str| {
             serde_json::to_string_pretty(&json!({"name": name, "ticket": 7})).expect("JSON")
@@ -5907,7 +5907,7 @@ mod tests {
                 "nets": [{"name": "luggage", "nested_id": "9",
                           "path": [{"place": "Depot", "token": "1", "net": "cabin"},
                                    {"place": "Racks", "token": "3", "net": "luggage"}],
-                          "count": 0}]}]}}},
+                          "marking_stamp": 0, "count": 0}]}]}}},
             "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         if exposed {

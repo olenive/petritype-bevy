@@ -1599,7 +1599,7 @@ fn a_slow_fire_does_not_hold_up_a_token_fetched_after_it() {
         &net_path("/tokens/1"),
         Answer::ok(
             json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
-                          "running": false, "running_stamp": 0,
+                          "marking_stamp": 0, "running": false, "running_stamp": 0,
                           "kind": "json", "value": {"id": 1, "deferrals": 0}}),
         ),
     );
@@ -1686,7 +1686,7 @@ fn city(aboard: usize) -> Value {
         "marking": {"places": {
             "Depot": {"count": 1, "tokens": [{"id": "1", "label": "Bus 1",
                 "nets": [{"name": "cabin", "nested_id": CABIN, "path": cabin_path(),
-                          "template": "Cabin", "count": aboard}]}]},
+                          "template": "Cabin", "marking_stamp": INNER, "count": aboard}]}]},
             "Platform@Depot": {"count": 1, "tokens": [{"id": "2", "label": "\"P9\""}]},
         }},
         "progress": {"counts": {"reserved": 3, "launched": 3, "landed": 3, "failed": 0}, "last_landed": "Board Depot",
@@ -2008,7 +2008,7 @@ fn levels_world() -> Value {
     let port = |level: &str, port: &str| json!({"place": level, "port": port});
     let empty = |nested_id: &str, name: &str| {
         json!({"subnet": {"nested_id": nested_id, "path": [{"place": name}],
-                          "template": "Level", "count": 0},
+                          "template": "Level", "marking_stamp": 0, "count": 0},
                "ports": {"Lobby": {"count": 0, "tokens": []},
                          "Exit Hall": {"count": 0, "tokens": []}}})
     };

@@ -2636,9 +2636,36 @@ pub(crate) struct NetRef {
     /// The template that built it, when the runtime knows one.
     #[serde(default)]
     pub(crate) template: Option<String>,
+    /// Its own marking stamp, which its `count` is as of: which of its
+    /// lines the count has in it, and whether what a reader holds of the
+    /// net is older.
+    pub(crate) marking_stamp: u64,
     /// How many tokens it holds over all its places: a hint, read with the
     /// outer state.
     pub(crate) count: usize,
+}
+
+impl NetRef {
+    /// Counts a line of the net that brought it to `stamp` and moved its
+    /// count by `delta`, unless the entry is as of that stamp or a later
+    /// one, and so has it already; whether it counted.
+    pub(crate) fn count_line(&mut self, stamp: u64, delta: isize) -> bool {
+        if stamp <= self.marking_stamp {
+            return false;
+        }
+        self.marking_stamp = stamp;
+        self.count = self.count.saturating_add_signed(delta);
+        true
+    }
+
+    /// Takes the count of `other`, an entry of the same net, where that is
+    /// as of a later stamp.
+    pub(crate) fn no_older_than(&mut self, other: &NetRef) {
+        if other.nested_id == self.nested_id && other.marking_stamp > self.marking_stamp {
+            self.marking_stamp = other.marking_stamp;
+            self.count = other.count;
+        }
+    }
 }
 
 /// The runner's firing statistics (protocol §5.4).
@@ -2721,6 +2748,9 @@ pub(crate) struct TokenValue {
     #[serde(deserialize_with = "present")]
     #[allow(dead_code)]
     pub(crate) type_name: Option<String>,
+    /// The marking stamp of the net the token is in, which the answer is
+    /// as of.
+    pub(crate) marking_stamp: u64,
     /// `"json"` or `"text"`.
     pub(crate) kind: String,
     /// The value, for `kind: "json"`.
@@ -5186,7 +5216,7 @@ mod tests {
             {"id": "1", "label": "Bus", "nets": [
                 {"name": "cabin", "nested_id": "3",
                  "path": [{"place": "Depot", "token": "1", "net": "cabin"}],
-                 "template": "Cabin", "count": 2, "unknown": true}]},
+                 "template": "Cabin", "marking_stamp": 2, "count": 2, "unknown": true}]},
             {"id": "2", "label": "Tram"},
         ]}}});
         let state: State = decode("get_state", value).expect("it reads");
@@ -5213,6 +5243,7 @@ mod tests {
                 nested_id: "3".into(),
                 path: vec![PathStep::token("Depot", "1", "cabin")],
                 template: Some("Cabin".into()),
+                marking_stamp: 2,
                 count: 2,
             }]
         );
@@ -6409,7 +6440,7 @@ mod tests {
         let marking: Marking = serde_json::from_value(json!({"places": {
             "Crane": {"count": 5, "out": 1, "coming": 2, "tokens": []},
             "Inbox": {"count": 1, "tokens": []},
-            "Garage": {"subnet": {"nested_id": "2", "path": [], "count": 1},
+            "Garage": {"subnet": {"nested_id": "2", "path": [], "marking_stamp": 0, "count": 1},
                        "ports": {"Bay": {"count": 1, "out": 0, "coming": 1, "tokens": []}}},
         }}))
         .expect("the marking reads");
@@ -6983,7 +7014,7 @@ mod tests {
         state["transitions"] = json!({"Enter": crate::remote::testing::transition_state(1)});
         state["marking"] = json!({"places": {"Level 1": {
             "subnet": {"nested_id": "5", "path": [{"place": "Level 1"}],
-                       "template": "Level", "count": 2},
+                       "template": "Level", "marking_stamp": 7, "count": 2},
             "ports": {
                 "Lobby": {"count": 1, "tokens": [{"id": "3",
                     "label": r#"{"name":"Bram","xp":0,"fought":false}"#}]},
@@ -7198,7 +7229,7 @@ mod tests {
             "Dock": {"count": 1, "tokens": [{"id": "1", "label": "Crate(1)"}]},
             "Shelf": {"count": 0, "tokens": []},
             "Yard": {"count": 0, "tokens": []},
-            "Hold": {"subnet": {"nested_id": "7", "path": [], "count": 0},
+            "Hold": {"subnet": {"nested_id": "7", "path": [], "marking_stamp": 0, "count": 0},
                      "ports": {"Bay": {"count": 0, "tokens": []}}},
         }});
         decode::<State>("get_state", whole.clone()).expect("the whole state reads");
@@ -7260,6 +7291,7 @@ mod tests {
             ("/marking/places/Hold", "ports"),
             ("/marking/places/Hold/subnet", "nested_id"),
             ("/marking/places/Hold/subnet", "path"),
+            ("/marking/places/Hold/subnet", "marking_stamp"),
             ("/marking/places/Hold/subnet", "count"),
             ("/marking/places/Hold/ports/Bay", "tokens"),
             ("/progress", "counts"),

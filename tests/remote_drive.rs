@@ -1691,7 +1691,7 @@ fn the_selected_token_is_fetched_once_per_generation() {
         &handle,
         &id,
         json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
-               "running": false, "running_stamp": 0, "kind": "json", "value": value}),
+               "marking_stamp": 0, "running": false, "running_stamp": 0, "kind": "json", "value": value}),
     );
     update(&mut app);
     assert_eq!(
@@ -1725,7 +1725,7 @@ fn the_selected_token_is_fetched_once_per_generation() {
         &handle,
         &id,
         json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
-               "running": false, "running_stamp": 0, "kind": "text", "text": "Parcel(id=1, deferrals=0)"}),
+               "marking_stamp": 0, "running": false, "running_stamp": 0, "kind": "text", "text": "Parcel(id=1, deferrals=0)"}),
     );
     update(&mut app);
     assert_eq!(
@@ -1746,7 +1746,7 @@ fn the_selected_tokens_value_is_read_again_after_it_is_changed_in_place() {
     };
     let parcel = |deferrals: u64| {
         json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
-               "running": false, "running_stamp": 0, "kind": "json",
+               "marking_stamp": 0, "running": false, "running_stamp": 0, "kind": "json",
                "value": {"id": 1, "deferrals": deferrals}})
     };
     update(&mut app);
@@ -1834,7 +1834,7 @@ fn the_revision_moves_with_what_the_version_does_not_say() {
         &handle,
         &id,
         json!({"id": "8", "place": "Sorting", "type_name": "Parcel",
-               "running": false, "running_stamp": 0, "kind": "json",
+               "marking_stamp": 0, "running": false, "running_stamp": 0, "kind": "json",
                "value": {"id": 1}}),
     );
     update(&mut app);

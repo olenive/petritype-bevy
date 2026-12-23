@@ -107,11 +107,13 @@ view has not drained. A word this version does not know is never guessed
 at: an arc's `does` is kept as unknown and drawn as such, and a control of
 an unknown kind, or a stepping rule, is dropped, each with a warning.
 
-A token's fetched value (`get_token`) is dropped whenever a line says the
-token may have changed, and an answer whose request was in the air when
-such a line was heard is not kept, since an answer names no version. Open:
-while a token changes faster than a read of it comes back, its value is
-never shown.
+A token's fetched value (`get_token`) is dropped when a line tells a change
+it does not hold, and an answer that does not hold every change heard while
+it was in the air is not kept (`src/remote/values.rs`). The marking stamps
+the answer gives, of the token's net and of each net the token holds, say
+which; a change of a net deeper inside has no stamp there, and over a relay
+the token is asked again. Open: over a relay, while a token changes faster
+than a read of it comes back, its value is never shown.
 
 ### 3.4 HTTP and server-sent events through petritype-server
 
@@ -255,8 +257,10 @@ beside the outer one, over one connection, and shows each four ways.
   a place of five soldiers showed five overlapping badges over tokens that
   could be neither seen nor clicked.
 - **The count is kept from `nested` events** between full listings rather
-  than read after each, so a busy net costs no extra requests; a read
-  replaces it. It is a hint (protocol §12.3), not versioned. A token put
+  than read after each, so a busy net costs no extra requests. A listing
+  gives the net's marking stamp with its count, so that a line it counts
+  already is not counted again, and an older listing does not put the count
+  back, whatever order they come in. A token put
   into a nested place, or replaced there, is read for its nets, which a
   `produced`, `added` or `mutated` does not carry.
 - **Several views over one connection, the outer mirror kept live.** Each
@@ -281,7 +285,13 @@ beside the outer one, over one connection, and shows each four ways.
   net it is opened on, its root, goes down and back up on its own, never
   above the root (`Drill` in `inner_views.rs`). *A window* per inner net,
   read-only. *A peek*: the inspector lists the net's counts, read once and
-  again only when its version moves.
+  again only when a line or a listing gives the net a higher marking stamp.
+- **A net inside that has not moved is not read again** with the state of
+  the net that holds it: a view, or a record for the history, only where
+  that state lists its net at a higher stamp, lines of it having been
+  missed. Not over a relay, where a state may only be ahead of the stream,
+  and a loss is told by a gap, after which every net followed is read
+  whatever its stamp, since another net process may stand there.
 - **Inner windows are read-only**: every control acts on the outer net
   anyway (protocol §12.3), and a bar per window would drive one net from
   several places.

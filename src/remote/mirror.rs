@@ -529,10 +529,35 @@ pub(crate) struct RemoteToken {
     pub(crate) keys: Option<Keys>,
 }
 
+/// What a line of a net inside means for what lists that net, the token or
+/// the subnet place that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InsideLine {
+    /// It brought the net to `stamp`, and put `delta` more tokens into its
+    /// own places than it took out ([`inside_delta`]).
+    Moved { stamp: u64, delta: isize },
+    /// The net was replaced wholesale: its count can only be read again.
+    Replaced,
+}
+
+impl InsideLine {
+    /// What `event`, a notification of a net inside, means, or `None` for
+    /// one that moves no marking stamp of that net, which changes nothing a
+    /// token holds.
+    pub(crate) fn of(event: &Notification) -> Option<Self> {
+        let Some(delta) = inside_delta(event) else {
+            return Some(InsideLine::Replaced);
+        };
+        let stamp = event.state_stamp()?;
+        Some(InsideLine::Moved { stamp, delta })
+    }
+}
+
 /// What a `nested` notification came to for the net shown (DESIGN §3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Touch {
-    /// No token the mirror knows holds that net.
+    /// No token the mirror knows holds that net, or the token's entry is as
+    /// of the line's stamp or a later one, and has it already.
     Nobody,
     /// The token holding it: its inner net changed, and its count is kept.
     Held(TokenId),
@@ -1466,6 +1491,7 @@ impl Mirror {
                     nested_id: subnet.id().to_string(),
                     path: Vec::new(),
                     template: crate::reader::local_template(subnet),
+                    marking_stamp: subnet.state_counter(),
                     count: crate::reader::tokens_in(subnet),
                 }),
                 port_in: crate::reader::port_in(net, id),
@@ -1484,6 +1510,7 @@ impl Mirror {
                             nested_id: inner.id().to_string(),
                             path: Vec::new(),
                             template: crate::reader::local_template(inner),
+                            marking_stamp: inner.state_counter(),
                             count: crate::reader::tokens_in(inner),
                         })
                         .collect::<Vec<_>>()
@@ -2511,13 +2538,22 @@ impl Mirror {
     }
 
     /// Sets the nets a token known to be in `place` holds, from a full
-    /// listing of it: an empty list is none. The view reads its count again.
+    /// listing of it: an empty list is none. A net listed as of a lower
+    /// stamp than the mirror has it at keeps the count the mirror has. The
+    /// view reads its count again.
     pub(crate) fn set_nets(&mut self, place: PlaceId, token: TokenId, nets: Option<Vec<NetRef>>) {
         let Some(mut known) = self.remove_known(place, token) else {
             return;
         };
         self.unindex(&known);
-        known.nets = nets.filter(|nets| !nets.is_empty());
+        // A listing read before lines heard since is behind them.
+        let mut nets = nets.filter(|nets| !nets.is_empty());
+        for net in nets.iter_mut().flatten() {
+            for had in known.nets.iter().flatten() {
+                net.no_older_than(had);
+            }
+        }
+        known.nets = nets;
         self.index(token, &known);
         self.insert_known(token, known);
         // A port's token has no count to read again out here.
@@ -2562,55 +2598,69 @@ impl Mirror {
         self.owner(place).is_none().then_some(token)
     }
 
-    /// Keeps the count of the inner net `nested_id` from one of its events,
+    /// What this mirror lists of the inner net `nested_id`, as of its
+    /// marking stamp there: on a token of one of its places, on its subnet
+    /// place, or on a token a firing took.
+    pub(crate) fn listed(&self, nested_id: &str) -> Option<&NetRef> {
+        if let Some(&(place, token)) = self.carriers.get(nested_id) {
+            return self
+                .inner_nets(place, token)?
+                .iter()
+                .find(|net| net.nested_id == nested_id);
+        }
+        if let Some(subnet) = self.subnet_place_of(nested_id) {
+            return self.place(subnet)?.subnet.as_ref();
+        }
+        self.flights
+            .values()
+            .flat_map(|flight| &flight.took)
+            .flat_map(|(_, known)| known.nets.iter().flatten())
+            .find(|net| net.nested_id == nested_id)
+    }
+
+    /// Keeps the count of the inner net `nested_id` from one of its lines,
     /// if a token the mirror knows holds it (DESIGN §3.5), or if it is the
-    /// subnet of one of this net's subnet places (§3.12), by the rule of
-    /// [`inside_delta`]: the tokens it put into the net's own places less
-    /// those it took out, a port of one of that net's subnet places left to
-    /// its subnet. An inner `reloaded` says the net was replaced wholesale,
-    /// and a token's count can only be read again.
-    pub(crate) fn apply_nested(&mut self, nested_id: &str, event: &Notification) -> Touch {
-        let delta = inside_delta(event);
+    /// subnet of one of this net's subnet places (§3.12): the tokens it put
+    /// into the net's own places less those it took out, a port of one of
+    /// that net's subnet places left to its subnet. A line at or below the
+    /// stamp the net is listed at is in the count already, and a net
+    /// replaced wholesale has a count that can only be read again.
+    pub(crate) fn apply_nested(&mut self, nested_id: &str, line: &InsideLine) -> Touch {
         // A hint, as a token's count is (protocol §12.7).
-        if let (Some(delta), Some(subnet)) = (delta, self.subnet_place_of(nested_id))
-            && delta != 0
+        if let InsideLine::Moved { stamp, delta } = *line
+            && let Some(subnet) = self.subnet_place_of(nested_id)
             && let Some(net) = self
                 .place_mut(subnet)
                 .and_then(|record| record.subnet.as_mut())
         {
-            net.count = net.count.saturating_add_signed(delta);
+            net.count_line(stamp, delta);
         }
         let Some(&(place, token)) = self.carriers.get(nested_id) else {
-            self.count_in_flight(nested_id, delta);
+            self.count_in_flight(nested_id, line);
             return Touch::Nobody;
         };
         // A port's token has no count out here, and its id is its subnet's:
         // it is read through the subnet, never through this net.
         let window = self.owner(place).is_some();
-        let Some(delta) = delta else {
+        let InsideLine::Moved { stamp, delta } = *line else {
             return if window {
                 Touch::Nobody
             } else {
                 Touch::Lost(token)
             };
         };
+        let counted = self
+            .record_of_mut(place, token)
+            .and_then(|known| known.nets.as_mut())
+            .and_then(|nets| nets.iter_mut().find(|net| net.nested_id == nested_id))
+            .is_some_and(|net| net.count_line(stamp, delta));
+        if window || !counted {
+            return Touch::Nobody;
+        }
         if delta != 0 {
-            let net = self
-                .record_of_mut(place, token)
-                .and_then(|known| known.nets.as_mut())
-                .and_then(|nets| nets.iter_mut().find(|net| net.nested_id == nested_id));
-            if let Some(net) = net {
-                net.count = net.count.saturating_add_signed(delta);
-                if !window {
-                    self.touched.push(token);
-                }
-            }
+            self.touched.push(token);
         }
-        if window {
-            Touch::Nobody
-        } else {
-            Touch::Held(token)
-        }
+        Touch::Held(token)
     }
 
     /// A state's `abandoned` in this net's ids, a firing of a transition
@@ -2732,6 +2782,22 @@ impl Mirror {
                 .and_then(|record| record.subnet.as_mut())
             {
                 net.count = net.count.saturating_add_signed(delta);
+            }
+        }
+    }
+
+    /// Takes the new marking stamp of each subnet whose ports a line of this
+    /// net changed, by subnet place, as the line gives them (protocol
+    /// §12.7): what its entry is as of, the count moved by the line itself.
+    fn move_subnets(&mut self, stamps: BTreeMap<String, u64>) {
+        for (name, stamp) in stamps {
+            let subnet = self
+                .place_id(&name)
+                .ok()
+                .and_then(|place| self.place_mut(place))
+                .and_then(|record| record.subnet.as_mut());
+            if let Some(net) = subnet {
+                net.marking_stamp = net.marking_stamp.max(stamp);
             }
         }
     }
@@ -2974,8 +3040,10 @@ impl Mirror {
             });
         }
         let before = self.events.len();
+        let across = notification.subnet_stamps().cloned();
         let unknown = self.translate(notification)?;
         self.marking_stamp = version;
+        self.move_subnets(across.unwrap_or_default());
         if unknown.is_empty() {
             Ok(Applied {
                 queued: self.events.len() - before,
@@ -3681,9 +3749,9 @@ impl Mirror {
 
     /// Counts a `nested` of a net held by a token a launch took, on the
     /// token in flight, which a landing that passes it on keeps. One whose
-    /// count can no longer be told (`None`, an inner `reloaded`) is read
-    /// again once it lands or is put back.
-    fn count_in_flight(&mut self, nested_id: &str, delta: Option<isize>) {
+    /// net was replaced wholesale is read again once it lands or is put
+    /// back.
+    fn count_in_flight(&mut self, nested_id: &str, line: &InsideLine) {
         for (token, known) in self
             .flights
             .values_mut()
@@ -3697,9 +3765,11 @@ impl Mirror {
             else {
                 continue;
             };
-            match delta {
-                Some(delta) => net.count = net.count.saturating_add_signed(delta),
-                None => {
+            match *line {
+                InsideLine::Moved { stamp, delta } => {
+                    net.count_line(stamp, delta);
+                }
+                InsideLine::Replaced => {
                     self.recount.insert(*token);
                 }
             }
@@ -4150,8 +4220,12 @@ impl Mirror {
             if let Some(subnet) = record.subnet.as_mut()
                 && let Some(inside) = marking.and_then(|entry| entry.subnet.as_ref())
             {
-                moved |= subnet.count != inside.count;
-                subnet.count = inside.count;
+                let had = subnet.count;
+                if inside.marking_stamp >= subnet.marking_stamp {
+                    subnet.marking_stamp = inside.marking_stamp;
+                    subnet.count = inside.count;
+                }
+                moved |= subnet.count != had;
             }
             let count = marking.map_or(0, |marking| marking.count);
             let matching = marking.and_then(|marking| marking.matching);
@@ -5678,7 +5752,7 @@ mod tests {
                 "Crane": {"count": 1, "out": 0, "coming": 0,
                           "tokens": [{"id": "4", "label": "p4"}]},
                 "Inbox": {"count": 1, "tokens": [{"id": "5", "label": "car"}]},
-                "Garage": {"subnet": {"nested_id": "9", "path": [], "count": 3},
+                "Garage": {"subnet": {"nested_id": "9", "path": [], "marking_stamp": 0, "count": 3},
                            "ports": {"Bay": {"count": 3, "out": 0, "coming": 0,
                                              "tokens": [{"id": "1", "label": "a"},
                                                         {"id": "2", "label": "b"},
@@ -7151,7 +7225,7 @@ mod tests {
         };
         let entry = |id: &str, name: &str, lobby: Value| {
             json!({"subnet": {"nested_id": id, "path": [{"place": name}], "template": "Level",
-                              "count": 3},
+                              "marking_stamp": 0, "count": 3},
                    "ports": {"Lobby": lobby, "Exit Hall": {"count": 0, "tokens": []}}})
         };
         mirror_of(
@@ -7348,7 +7422,7 @@ mod tests {
             json!({"Bays": {"count": 1, "tokens": [{"id": "1", "label": "Bus 1", "nets": [
                 {"name": "cabin", "nested_id": "7",
                  "path": [{"place": "Garage"}, {"place": "Bays", "token": "1", "net": "cabin"}],
-                 "template": "Cabin", "count": 3}]}]}}),
+                 "template": "Cabin", "marking_stamp": 5, "count": 3}]}]}}),
         );
         let (bays, bus) = (PlaceId::new(0), TokenId::new(1));
         assert_eq!(mirror.inner_count(bays, bus), Some(3));
@@ -7414,9 +7488,22 @@ mod tests {
                                      "id": "2", "label": "Bram"}],
                        "duration_ms": 1.0, "marking_stamp": 10, "running": false, "running_stamp": 0},
         }));
-        assert_eq!(mirror.apply_nested("2", &launch), Touch::Nobody);
-        assert_eq!(mirror.apply_nested("2", &landing), Touch::Nobody);
+        let line = |event: &Notification| InsideLine::of(event).expect("it moves its net");
+        assert_eq!(mirror.apply_nested("2", &line(&launch)), Touch::Nobody);
+        assert_eq!(mirror.apply_nested("2", &line(&landing)), Touch::Nobody);
         assert_eq!(inside(&mirror, 4), Some(2));
+        // Lines the entry has already, as an answer may be ahead of the
+        // stream, count nothing.
+        mirror.apply_nested("2", &line(&launch));
+        assert_eq!(inside(&mirror, 4), Some(2));
+        // The world's landing brought level 1 to its stamp 1: a line of the
+        // level at that stamp is before it, and the next is not.
+        let arrives = |stamp: u64| InsideLine::Moved { stamp, delta: 1 };
+        mirror.apply_nested("1", &arrives(1));
+        assert_eq!(inside(&mirror, 1), Some(4));
+        mirror.apply_nested("1", &arrives(2));
+        assert_eq!(inside(&mirror, 1), Some(5));
+        assert_eq!(mirror.listed("1").map(|net| net.marking_stamp), Some(2));
     }
 
     /// A world of two levels built from one definition, each with a
@@ -8223,7 +8310,7 @@ mod tests {
                             "id": "3",
                             "label": "t3",
                             "keys": {"k1": "init"},
-                            "nets": [{"name": "inner", "nested_id": "n1", "path": [], "count": 2}]
+                            "nets": [{"name": "inner", "nested_id": "n1", "path": [], "marking_stamp": 0, "count": 2}]
                         }]
                     },
                     "S": {
@@ -8231,6 +8318,7 @@ mod tests {
                             "nested_id": "sub1",
                             "path": [{"place": "S"}],
                             "template": "Sub",
+                            "marking_stamp": 0,
                             "count": 1
                         },
                         "ports": {

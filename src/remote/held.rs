@@ -41,10 +41,12 @@
 //!   once, which supersedes the read on its way, so what was kept before it
 //!   is dropped (the fresh read reflects it), and what comes after it is
 //!   kept for the fresh read. Its generation is therefore never weighed.
-//! - **A `nested`'s count of the token that holds its net** is not kept,
-//!   as before: it moves no version of the net that holds the token, so it
-//!   cannot be ordered against that net's state, and it is a hint the state
-//!   gives afresh.
+//! - **A line of a net inside**, for the count of the token or the subnet
+//!   place that holds that net, whose own stamp the line does not move:
+//!   kept apart, as its nested id, its own marking stamp and what it put in
+//!   ([`InsideLine`]), and counted once the state is in, unless the state
+//!   lists the net at that stamp or a later one. Past [`HELD_EVENTS`] of
+//!   them the oldest go, the likeliest to be in the state.
 //! - **Everything else** is handled as it comes, as before: `idle`,
 //!   `execution_stopped` and `load_progress` (logged, the controls told),
 //!   `heartbeat` (kept as the last heartbeat across the state), `stream_gap`
@@ -61,10 +63,10 @@ use std::collections::BTreeMap;
 
 use bevy::prelude::*;
 
-use super::mirror::Told;
+use super::mirror::{InsideLine, Told};
 use super::record::{self, NetChange};
 use super::wire::{Enabling, Notification};
-use super::{Phase, RemoteNet, Scope};
+use super::{Followed, Phase, RemoteNet, Scope};
 use crate::clock::NetClock;
 
 /// The most kept for one net while its state is on its way, half of what
@@ -100,6 +102,17 @@ pub(crate) enum Held {
     },
 }
 
+impl Followed {
+    /// Keeps a line of the net `nested_id`, inside this one, until the state
+    /// of this one is in: past [`HELD_EVENTS`] in place of the oldest.
+    pub(crate) fn hold_inside(&mut self, nested_id: &str, line: InsideLine) {
+        if self.held_inside.len() >= HELD_EVENTS {
+            self.held_inside.pop_front();
+        }
+        self.held_inside.push_back((nested_id.to_string(), line));
+    }
+}
+
 impl RemoteNet {
     /// Whether a whole state of the net `scope` is on its way: what the
     /// version rule would apply to it waits for it.
@@ -133,16 +146,21 @@ impl RemoteNet {
     /// notifications and told changes by the version rule, an enabled set
     /// and the loaded net's clock only if at or above the state's version. A
     /// gap among them reads the state again and ends it; so does the net's
-    /// view closing. What hearing a line did, a token's full value
-    /// forgotten among it, was done when it came, and is not done again.
+    /// view closing. Then the lines of the nets inside it are counted, each
+    /// where the state's listing of its net does not have it. What hearing a
+    /// line did, a token's full value forgotten among it, was done when it
+    /// came, and is not done again.
     pub(crate) fn replay_held(&mut self, scope: Scope, held: Vec<Held>, version: u64) {
-        if held.is_empty() {
-            return;
+        let inside = self
+            .followed_mut(scope)
+            .map(|net| std::mem::take(&mut net.held_inside))
+            .unwrap_or_default();
+        if !held.is_empty() {
+            debug!(
+                "applying {} lines that came while the state was read",
+                held.len()
+            );
         }
-        debug!(
-            "applying {} lines that came while the state was read",
-            held.len()
-        );
         for item in held {
             if self.awaits_state(scope) || !self.holds_state(scope) {
                 break;
@@ -181,6 +199,9 @@ impl RemoteNet {
                     }
                 }
             }
+        }
+        for (nested_id, line) in inside {
+            self.count_inside(scope, &nested_id, &line);
         }
     }
 

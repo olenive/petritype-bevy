@@ -112,10 +112,10 @@ fn world_topology() -> Value {
     })
 }
 
-/// A subnet place's entry in the world's marking: its subnet, with the
-/// count inside, and its ports' tokens.
+/// A subnet place's entry in the world's marking: its subnet, with its
+/// marking stamp and the count inside, and its ports' tokens.
 fn subnet_entry(
-    nested_id: &str,
+    (nested_id, stamp): (&str, u64),
     name: &str,
     inside: usize,
     lobby: &[Value],
@@ -123,7 +123,7 @@ fn subnet_entry(
 ) -> Value {
     json!({
         "subnet": {"nested_id": nested_id, "path": [{"place": name}], "template": "Level",
-                   "count": inside},
+                   "marking_stamp": stamp, "count": inside},
         "ports": {"Lobby": listed(lobby), "Exit Hall": listed(exit)},
     })
 }
@@ -152,8 +152,8 @@ fn seeded() -> Value {
         0,
         json!({
             "Door": listed(&[hero(1, "Ada", false)]),
-            "Level 1": subnet_entry(ONE, "Level 1", 0, &[], &[]),
-            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Level 1": subnet_entry((ONE, 0), "Level 1", 0, &[], &[]),
+            "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
             "Outside": listed(&[]),
         }),
     )
@@ -612,7 +612,7 @@ fn a_ports_token_replaced_from_the_world_is_read_again_in_the_levels_view() {
     };
     let ada = |fought: bool| {
         json!({"id": "1", "place": "Lobby", "type_name": "Hero",
-               "running": false, "running_stamp": 0, "kind": "json",
+               "marking_stamp": 1 + u64::from(fought), "running": false, "running_stamp": 0, "kind": "json",
                "value": {"name": "Ada", "fought": fought}, "nested_id": ONE})
     };
     let read = |app: &mut App, handle: &ScriptedHandle| {
@@ -664,8 +664,8 @@ fn a_firing_wholly_inside_moves_the_level_alone_and_flashes_the_box() {
         3,
         json!({
             "Door": listed(&[]),
-            "Level 1": subnet_entry(ONE, "Level 1", 1, &[], &[]),
-            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Level 1": subnet_entry((ONE, 3), "Level 1", 1, &[], &[]),
+            "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
             "Outside": listed(&[]),
         }),
     );
@@ -739,8 +739,8 @@ fn one_firing_from_one_subnets_port_into_anothers_moves_both_levels() {
         4,
         json!({
             "Door": listed(&[]),
-            "Level 1": subnet_entry(ONE, "Level 1", 1, &[], &[hero(4, "Ada", true)]),
-            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Level 1": subnet_entry((ONE, 7), "Level 1", 1, &[], &[hero(4, "Ada", true)]),
+            "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
             "Outside": listed(&[]),
         }),
     );
@@ -830,7 +830,7 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
         "transitions": {},
         "marking": {"places": {"Level 1": {
             "subnet": {"nested_id": "5", "path": [{"place": "Level 1"}], "template": "Level",
-                       "count": 1},
+                       "marking_stamp": 10, "count": 1},
             "ports": {"Hall": listed(&[hero(1, "Ada", false)])}}}},
         "progress": no_progress(),
         "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
@@ -867,7 +867,7 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
         "marking": {"places": {
             "Hall": listed(&[hero(1, "Ada", false)]),
             "Floor": {"subnet": {"nested_id": "6", "path": [{"place": "Level 1"}, {"place": "Floor"}],
-                                 "count": 1},
+                                 "marking_stamp": 20, "count": 1},
                       "ports": {"Stairs": listed(&[hero(7, "Guide", false)])}},
         }},
         "progress": no_progress(),
@@ -1139,8 +1139,8 @@ fn a_skipped_version_is_a_gap_in_that_net_alone() {
             5,
             json!({
                 "Door": listed(&[]),
-                "Level 1": subnet_entry(ONE, "Level 1", 1, &[], &[]),
-                "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+                "Level 1": subnet_entry((ONE, 4), "Level 1", 1, &[], &[]),
+                "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
                 "Outside": listed(&[]),
             }),
         ),
@@ -1164,8 +1164,8 @@ fn a_failed_outer_firing_puts_a_ports_token_back_in_both_views() {
         4,
         json!({
             "Door": listed(&[]),
-            "Level 1": subnet_entry(ONE, "Level 1", 2, &[], &[hero(4, "Ada", true), hero(5, "Bram", true)]),
-            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Level 1": subnet_entry((ONE, 7), "Level 1", 2, &[], &[hero(4, "Ada", true), hero(5, "Bram", true)]),
+            "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
             "Outside": listed(&[]),
         }),
     );
@@ -1248,8 +1248,8 @@ fn a_failure_at_a_port_puts_the_token_back_in_its_slot_in_both_views_whatever_it
         4,
         json!({
             "Door": listed(&[]),
-            "Level 1": subnet_entry(ONE, "Level 1", 5, &lobby, &exit),
-            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Level 1": subnet_entry((ONE, 7), "Level 1", 5, &lobby, &exit),
+            "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
             "Outside": listed(&[]),
         }),
     );
@@ -1360,8 +1360,8 @@ fn a_token_passed_back_to_its_port_stands_where_it_stood_in_both_views() {
         4,
         json!({
             "Door": listed(&[]),
-            "Level 1": subnet_entry(ONE, "Level 1", 5, &lobby, &exit),
-            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Level 1": subnet_entry((ONE, 7), "Level 1", 5, &lobby, &exit),
+            "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
             "Outside": listed(&[]),
         }),
     );
@@ -1459,8 +1459,8 @@ fn a_ports_token_the_world_passes_back_is_read_again_in_the_levels_view() {
         4,
         json!({
             "Door": listed(&[]),
-            "Level 1": subnet_entry(ONE, "Level 1", 1, &[], &exit),
-            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Level 1": subnet_entry((ONE, 7), "Level 1", 1, &[], &exit),
+            "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
             "Outside": listed(&[]),
         }),
     );
@@ -1488,7 +1488,7 @@ fn a_ports_token_the_world_passes_back_is_read_again_in_the_levels_view() {
             .cloned()
     };
     let ada = json!({"id": "4", "place": "Exit Hall", "type_name": "Hero",
-                     "running": false, "running_stamp": 0, "kind": "json",
+                     "marking_stamp": 7, "running": false, "running_stamp": 0, "kind": "json",
                      "value": {"name": "Ada", "fought": true}, "nested_id": ONE});
     let read = |app: &mut App, handle: &ScriptedHandle| {
         app.world_mut()
@@ -1549,8 +1549,8 @@ fn a_ports_token_the_world_puts_back_is_read_again_after_a_read_in_its_flight_fa
         4,
         json!({
             "Door": listed(&[]),
-            "Level 1": subnet_entry(ONE, "Level 1", 2, &[], &exit),
-            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Level 1": subnet_entry((ONE, 7), "Level 1", 2, &[], &exit),
+            "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
             "Outside": listed(&[]),
         }),
     );
@@ -1618,7 +1618,7 @@ fn a_ports_token_the_world_puts_back_is_read_again_after_a_read_in_its_flight_fa
         &handle,
         &id,
         json!({"id": "4", "place": "Exit Hall", "type_name": "Hero",
-               "running": false, "running_stamp": 0, "kind": "json",
+               "marking_stamp": 7, "running": false, "running_stamp": 0, "kind": "json",
                "value": {"name": "Ada", "fought": true}, "nested_id": ONE}),
     );
     tick(&mut app);
@@ -1644,8 +1644,8 @@ fn a_page_and_a_query_name_a_port_by_its_pair() {
         2,
         json!({
             "Door": listed(&[]),
-            "Level 1": subnet_entry(ONE, "Level 1", 2, &[hero(1, "Ada", false)], &[]),
-            "Level 2": subnet_entry(TWO, "Level 2", 0, &[], &[]),
+            "Level 1": subnet_entry((ONE, 8), "Level 1", 2, &[hero(1, "Ada", false)], &[]),
+            "Level 2": subnet_entry((TWO, 0), "Level 2", 0, &[], &[]),
             "Outside": listed(&[]),
         }),
     );

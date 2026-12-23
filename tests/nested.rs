@@ -59,7 +59,7 @@ fn path(place: &str, bus: u64) -> Value {
 
 fn bus_nets(place: &str, bus: u64, aboard: usize) -> Value {
     json!([{"name": "cabin", "nested_id": CABIN, "path": path(place, bus),
-            "template": "Cabin", "count": aboard}])
+            "template": "Cabin", "marking_stamp": INNER, "count": aboard}])
 }
 
 fn bus_label() -> String {
@@ -313,8 +313,9 @@ fn a_token_that_holds_nets_carries_the_count_of_the_tokens_inside() {
 fn a_nested_event_moves_the_count_and_not_the_version() {
     let (mut app, handle) = live_city(2, 3);
     let epoch_before = epoch(&app);
+    // The cabin's `line`th line since the state was read.
     let inner =
-        |version: u64| json!({"marking_stamp": version, "running": false, "running_stamp": 0});
+        |line: u64| json!({"marking_stamp": INNER + line, "running": false, "running_stamp": 0});
     let p = path("Depot", BUS);
 
     // `Board Depot` as the runner writes it: the passenger and the bus
@@ -462,8 +463,10 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
         &handle,
         &id,
         json!({"id": "9", "place": "In Transit", "type_name": "transit::Vehicle",
-               "running": false, "running_stamp": 0, "kind": "json",
-               "value": {"name": "Bus 1"}, "nets": bus_nets("In Transit", 9, 4)}),
+               "marking_stamp": OUTER + 2, "running": false, "running_stamp": 0, "kind": "json",
+               "value": {"name": "Bus 1"},
+               "nets": [{"name": "cabin", "nested_id": CABIN, "path": path("In Transit", 9),
+                         "template": "Cabin", "marking_stamp": INNER + 2, "count": 4}]}),
     );
     update(&mut app);
     assert_eq!(count_inside(&mut app, token(9)), Some(4));
@@ -1226,7 +1229,7 @@ fn city_and_ferry(aboard: usize) -> Value {
     state["marking"]["places"]["Harbour"] = json!({"count": 1, "tokens": [
         {"id": FERRY.to_string(), "label": "Vehicle { name: \"Ferry 1\", kind: Ferry, .. }",
          "nets": [{"name": "deck", "nested_id": DECK, "path": deck_path(),
-                   "template": "Deck", "count": aboard}]}]});
+                   "template": "Deck", "marking_stamp": DECK_VERSION, "count": aboard}]}]});
     state
 }
 
@@ -2805,7 +2808,7 @@ fn cabin_with_rack(door: u64, bags: usize) -> Value {
     state["marking"]["places"]["Racks"] = json!({"count": 1, "tokens": [
         {"id": RACK.to_string(), "label": "Rack",
          "nets": [{"name": "luggage", "nested_id": LUGGAGE, "path": luggage_path(),
-                   "template": "Luggage", "count": bags}]}]});
+                   "template": "Luggage", "marking_stamp": 2, "count": bags}]}]});
     state
 }
 
@@ -3009,7 +3012,7 @@ fn city_with_hold() -> Value {
         .as_array_mut()
         .expect("the bus's nets")
         .push(json!({"name": "hold", "nested_id": "9", "path": [{"place": "Depot", "token": BUS.to_string(), "net": "hold"}],
-                     "template": "Hold", "count": 4}));
+                     "template": "Hold", "marking_stamp": INNER, "count": 4}));
     state
 }
 

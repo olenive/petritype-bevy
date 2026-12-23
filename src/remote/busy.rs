@@ -185,10 +185,12 @@ impl RemoteNet {
     }
 
     /// A whole state of one net was refused by a busy net: it is owed, and
-    /// the net is syncing until it comes, its mirror kept as it was.
+    /// the net is syncing until it comes, its mirror kept as it was. What
+    /// came while it was asked for the read owed reflects.
     pub(crate) fn owe_state(&mut self, scope: Scope) {
         let owed = self.refused_now();
         if let Some(net) = self.followed_mut(scope) {
+            net.drop_held();
             net.owed = Some(owed);
         }
     }
@@ -205,7 +207,7 @@ impl RemoteNet {
             // An answer to a read made before is let go: the one asked
             // later is after the gap.
             net.awaiting_state = None;
-            net.held.clear();
+            net.drop_held();
             net.owed.get_or_insert(Owed::Free);
         }
     }
@@ -261,7 +263,7 @@ mod tests {
             .map(|n| {
                 json!({"id": n.to_string(), "label": format!("Bus {n}"),
                        "nets": [{"name": "cabin", "nested_id": cabin_id(n), "path": cabin_path(n),
-                                 "template": "Cabin", "count": 1}]})
+                                 "template": "Cabin", "marking_stamp": 5, "count": 1}]})
             })
             .collect();
         json!({

@@ -911,9 +911,23 @@ impl RemoteNet {
         });
     }
 
+    /// The recorded nets whose state has been read, and is not being read
+    /// again, that `above` says have moved past the stamp given with their
+    /// nested id, the one their record stands at.
+    pub(super) fn records_where(&self, above: impl Fn(&str, u64) -> bool) -> Vec<String> {
+        self.recorded
+            .iter()
+            .filter(|(_, recorded)| {
+                recorded.begun && recorded.asking.is_none() && recorded.owed.is_none()
+            })
+            .filter(|(id, recorded)| above(id, recorded.version))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Asks again for a recorded net's state, after a gap in what was heard
     /// of it: at once, or while the net is busy, once the busy time is over.
-    fn reread_recorded(&mut self, nested_id: &str) {
+    pub(super) fn reread_recorded(&mut self, nested_id: &str) {
         if self.busy {
             if let Some(recorded) = self
                 .recorded
@@ -1759,6 +1773,7 @@ mod tests {
                                     "name": "sub",
                                     "nested_id": nid,
                                     "path": [{"place": p_name, "token": tok_num.to_string(), "net": "sub"}],
+                                    "marking_stamp": 0,
                                     "count": 0,
                                 })
                             })
