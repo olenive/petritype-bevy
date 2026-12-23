@@ -581,7 +581,7 @@ fn a_places_tokens_are_listed_in_the_wires_order_not_by_id() {
         &id,
         json!({"place": "Sorting", "marking_stamp": 3, "count": 3, "offset": 0,
                "limit": 200, "tokens": [wire_token(9), wire_token(4), wire_token(2)],
-               "has_more": false}),
+               "running": false, "running_stamp": 0, "has_more": false}),
     );
     update(&mut app);
     assert_eq!(tokens_of(&mut app, SORTING), [token(9), token(4), token(2)]);
@@ -1026,7 +1026,7 @@ fn a_capped_place_is_paged_when_an_unknown_token_is_named() {
         &handle,
         &id,
         json!({"place": "Receiving", "marking_stamp": 4, "count": 298, "offset": 0,
-               "limit": 200, "tokens": page, "has_more": true}),
+               "limit": 200, "tokens": page, "running": false, "running_stamp": 0, "has_more": true}),
     );
     app.world_mut().resource_mut::<Seen>().0.clear();
     update(&mut app);

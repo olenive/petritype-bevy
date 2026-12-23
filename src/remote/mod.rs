@@ -71,7 +71,7 @@ use crate::reader::PressStatus;
 use crate::waiting::NetWaits;
 use busy::Owed;
 use held::Held;
-use running::RunningWord;
+use running::Believed;
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 pub use browser::BrowserTransport;
@@ -827,16 +827,9 @@ pub struct RemoteNet {
     read_only: bool,
     /// Whether the transport has been handed a wake.
     woken: bool,
-    /// The last place taken on the connection's sequence of the loaded
-    /// net's notifications heard and of the requests sent whose answers say
-    /// whether it runs (`running`).
-    sequence: u64,
-    /// Where those requests stand on it, by id, until answered.
-    asked_at: HashMap<String, u64>,
-    /// What the viewer's belief that the net runs, or not, last came from.
-    running_word: Option<RunningWord>,
-    /// Where on the sequence the last `reloaded` was heard.
-    reloaded_at: u64,
+    /// Whether the net process runs, by the line of the highest stamp read
+    /// (`running`).
+    believed: Believed,
     /// What the loaded net waits for, as the wire last told it: by a state
     /// read with nothing heard since it was asked that may change it, by an
     /// `execution_stopped` or by an `idle`; until a line that may change it
@@ -918,10 +911,7 @@ impl RemoteNet {
             busy: false,
             read_only: false,
             woken: false,
-            sequence: 0,
-            asked_at: HashMap::new(),
-            running_word: None,
-            reloaded_at: 0,
+            believed: Believed::default(),
             waiting: None,
             waiting_moved: false,
         }
@@ -1358,11 +1348,6 @@ impl RemoteNet {
     /// The marking stamp the mirror of the net shown has applied up to.
     pub fn marking_stamp(&self) -> u64 {
         self.canvas().mirror.marking_stamp
-    }
-
-    /// Whether the net process last said it is running on its own.
-    pub fn running(&self) -> bool {
-        self.outer.mirror.running
     }
 
     /// What the loaded net waits for, as the wire last told it (protocol
@@ -2146,14 +2131,6 @@ impl RemoteNet {
             self.close(format!("could not send `{method}`: {error}"));
             return Err(error);
         }
-        // Its answer says whether the loaded net runs, which is weighed by
-        // where the request stands (`running`).
-        if matches!(
-            pending,
-            Pending::Start | Pending::Stop | Pending::Launch(_) | Pending::GetState(Scope::Outer)
-        ) {
-            self.note_asked(&id);
-        }
         self.pending.insert(id.clone(), pending);
         Ok(id)
     }
@@ -2354,17 +2331,11 @@ impl RemoteNet {
             warn!("the net process answered request {id:?}, which was never sent");
             return;
         };
-        let sent = self.asked_at(&id);
-        // The version an answer saying whether the net runs was given at.
-        let said_at = |outcome: &Result<Value, wire::ErrorBody>, now: u64| {
-            outcome
-                .as_ref()
-                .ok()
-                .and_then(|result| result.get("marking_stamp"))
-                .and_then(Value::as_u64)
-                .unwrap_or(now)
-        };
-        let said_stamp = said_at(&outcome, self.outer.mirror.marking_stamp);
+        // Every answer but `describe`'s says whether the net runs, whatever
+        // becomes of the rest of it (`running`).
+        if let Some(said) = outcome.as_ref().ok().and_then(wire::Running::of_answer) {
+            self.hear_running(said);
+        }
         // The status says the net is busy from such an answer until the
         // next answer of the net or notification, a heartbeat aside
         // (`ends_busy`). An answer to `set_filter`
@@ -2386,7 +2357,7 @@ impl RemoteNet {
             (Pending::Describe, Err(error)) => self.close(format!("describe failed: {error}")),
             (Pending::Load, Ok(result)) => self.on_loaded(result),
             (Pending::Load, Err(error)) => self.close(format!("load failed: {error}")),
-            (Pending::GetState(Scope::Outer), outcome) => self.on_state(&id, sent, outcome),
+            (Pending::GetState(Scope::Outer), outcome) => self.on_state(&id, outcome),
             (Pending::GetState(Scope::Inner(view)), outcome) => {
                 self.on_inner_state(view, &id, outcome);
             }
@@ -2421,7 +2392,6 @@ impl RemoteNet {
             (Pending::Launch(method), Ok(result)) => {
                 match wire::decode::<wire::FireResult>(&method, result) {
                     Ok(answer) => {
-                        self.answered_running(sent, said_stamp, answer.running, false);
                         self.outcomes.push(Outcome::Launched {
                             firings: answer.firings,
                             reserved: answer.reserved,
@@ -2467,10 +2437,11 @@ impl RemoteNet {
                     message: error.message,
                 });
             }
+            // What they did is in `running`, heard above.
             (Pending::Start, Ok(result)) | (Pending::Stop, Ok(result)) => {
-                debug!("the net process answered: {result}");
-                if let Some(running) = result.get("running").and_then(Value::as_bool) {
-                    self.answered_running(sent, said_stamp, running, false);
+                match wire::decode::<wire::Running>("start or stop", result) {
+                    Ok(said) => debug!("the net process answered: {said:?}"),
+                    Err(error) => warn!("{error}"),
                 }
             }
             // It goes on, and the notifications say when the net runs;
@@ -2591,7 +2562,7 @@ impl RemoteNet {
     /// full value held goes: in a new generation its id may be another
     /// token's, and a state of the same one says nothing of values
     /// ([`values_unknown`](RemoteNet::values_unknown)).
-    fn on_state(&mut self, id: &str, sent: Option<u64>, outcome: Result<Value, wire::ErrorBody>) {
+    fn on_state(&mut self, id: &str, outcome: Result<Value, wire::ErrorBody>) {
         if self.outer.awaiting_state.as_deref() != Some(id) {
             debug!("discarded the answer to an earlier get_state");
             return;
@@ -2627,12 +2598,7 @@ impl RemoteNet {
         } else {
             self.values_unknown(Scope::Outer);
         }
-        // Whether the net runs: the state's word, if it is at least as new
-        // as the one held; otherwise the one held, which a stop heard while
-        // the state was read is (`running`).
-        let before = self.outer.mirror.running;
-        let (version, said) = (mirror.marking_stamp, mirror.running);
-        let counts = self.running_counts(sent, version, said, true);
+        let version = mirror.marking_stamp;
         self.outer.install(mirror);
         // Right as the state was read, unless something heard since it was
         // asked may have changed it.
@@ -2642,16 +2608,6 @@ impl RemoteNet {
             self.bump_canvas();
         }
         self.replay_held(Scope::Outer, held, version);
-        let running = if counts {
-            self.note_answered(sent, version);
-            said
-        } else {
-            before
-        };
-        self.outer.mirror.set_running(running);
-        if running != before {
-            self.revision += 1;
-        }
     }
 
     /// `get_token` answered: keep the value, if it is for this generation
@@ -2914,9 +2870,9 @@ impl RemoteNet {
         if ends_busy(&notification) && self.busy {
             self.end_busy();
         }
-        let said = notification.running().zip(notification.said_stamp());
-        let reloaded = matches!(notification, Notification::Reloaded { .. });
-        let was_running = self.outer.mirror.running;
+        if let Some(said) = notification.running() {
+            self.hear_running(said);
+        }
         self.waiting_moved |= may_change_waiting(&notification, false);
         let launch = self
             .waiting
@@ -3072,7 +3028,7 @@ impl RemoteNet {
                 // others' once the net is no longer busy.
                 info!("stream gap: {reason}");
                 self.log_line(format!("stream gap: {reason}"));
-                self.forget_running_word();
+                self.forget_running_stamp();
                 match self.phase {
                     Phase::Live => {
                         self.set_phase(Phase::Syncing);
@@ -3117,13 +3073,6 @@ impl RemoteNet {
             });
         }
         self.arriving = None;
-        // The stream's word on whether the net runs is believed as it comes.
-        if let Some((running, version)) = said {
-            self.heard_running(version, running, reloaded);
-        }
-        if self.outer.mirror.running != was_running {
-            self.revision += 1;
-        }
     }
 
     /// A state notification of the loaded net. A firing is remembered from
@@ -3263,7 +3212,6 @@ impl RemoteNet {
         &mut self,
         scope: Scope,
         version: u64,
-        running: Option<bool>,
         changes: &[mirror::Told],
         tell: bool,
     ) {
@@ -3278,15 +3226,12 @@ impl RemoteNet {
             let changes = changes.to_vec();
             let held = Held::Told {
                 version,
-                running,
                 changes,
                 tell,
             };
             return self.hold(scope, held);
         }
-        self.apply_with(scope, |mirror| {
-            mirror.apply_told(version, running, changes, tell)
-        });
+        self.apply_with(scope, |mirror| mirror.apply_told(version, changes, tell));
     }
 
     /// Applies something to one net's mirror while its state is in and no
@@ -4093,7 +4038,7 @@ pub(crate) mod testing {
         remote.pump();
         answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         answer(&handle, zoo());
@@ -4116,7 +4061,7 @@ pub(crate) mod testing {
         remote.pump();
         answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         answer(&handle, state);
@@ -4163,7 +4108,7 @@ mod tests {
         remote.pump();
         testing::answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         let mut state = testing::city(2);
@@ -4196,7 +4141,8 @@ mod tests {
             handle.push(
                 json!({"id": id, "result": {"place": "Platform@Depot", "marking_stamp": version,
                                             "count": count, "offset": 0, "limit": 200,
-                                            "tokens": tokens, "has_more": false}})
+                                            "tokens": tokens,
+                                            "running": false, "running_stamp": 0, "has_more": false}})
                 .to_string(),
             );
         };
@@ -4256,7 +4202,7 @@ mod tests {
         testing::answer(
             &handle,
             json!({"id": "2", "place": "Platform@Depot", "type_name": "String",
-                   "kind": "json", "value": "Dan"}),
+                   "running": false, "running_stamp": 0, "kind": "json", "value": "Dan"}),
         );
         remote.pump();
         assert!(remote.token_value(dan).is_some());
@@ -4301,7 +4247,7 @@ mod tests {
         testing::answer(
             &handle,
             json!({"id": "2", "place": "Platform@Depot", "type_name": "String",
-                   "kind": "json", "value": "Dan"}),
+                   "running": false, "running_stamp": 0, "kind": "json", "value": "Dan"}),
         );
         remote.pump();
         remote.fetch_token(bus);
@@ -4382,7 +4328,8 @@ mod tests {
         );
         testing::answer(
             &handle,
-            json!({"id": "1", "place": "Door", "type_name": "String", "kind": "json",
+            json!({"id": "1", "place": "Door", "type_name": "String",
+                   "running": false, "running_stamp": 0, "kind": "json",
                    "value": "P1", "path": testing::cabin_path(), "nested_id": testing::CABIN}),
         );
         remote.pump();
@@ -4428,7 +4375,7 @@ mod tests {
         remote.pump();
         testing::answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         testing::answer(&handle, state);
@@ -4463,7 +4410,8 @@ mod tests {
         let answer = |id: &str, name: &str| {
             handle.push(
                 json!({"id": id, "result": {"id": "2", "place": "Platform@Depot",
-                                            "type_name": "String", "kind": "json",
+                                            "type_name": "String",
+                                            "running": false, "running_stamp": 0, "kind": "json",
                                             "value": name}})
                 .to_string(),
             );
@@ -4504,7 +4452,8 @@ mod tests {
         let answer = |id: &str, aboard: usize| {
             handle.push(
                 json!({"id": id, "result": {
-                    "id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+                    "id": "1", "place": "Depot", "type_name": "Vehicle",
+                    "running": false, "running_stamp": 0, "kind": "text",
                     "text": format!("Vehicle {{ name: \"Bus 1\", aboard: {aboard} }}"),
                     "nets": [{"name": "cabin", "nested_id": testing::CABIN,
                               "path": testing::cabin_path(), "template": "Cabin",
@@ -4556,7 +4505,8 @@ mod tests {
         let answer = |id: &str, name: &str| {
             handle.push(
                 json!({"id": id, "result": {"id": "2", "place": "Platform@Depot",
-                                            "type_name": "String", "kind": "json",
+                                            "type_name": "String",
+                                            "running": false, "running_stamp": 0, "kind": "json",
                                             "value": name}})
                 .to_string(),
             );
@@ -4603,7 +4553,8 @@ mod tests {
             let read = token_read(&handle, "1");
             handle.push(
                 json!({"id": read, "result": {
-                    "id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+                    "id": "1", "place": "Depot", "type_name": "Vehicle",
+                    "running": false, "running_stamp": 0, "kind": "text",
                     "text": "Vehicle { name: \"Bus 1\", aboard: 3 }",
                     "nets": [{"name": "cabin", "nested_id": testing::CABIN,
                               "path": testing::cabin_path(), "template": "Cabin", "count": 3}]}})
@@ -4642,7 +4593,8 @@ mod tests {
     /// The bus read with three aboard, as its JSON writes its cabin.
     fn bus_value(aboard: usize) -> Value {
         let door: Vec<String> = (1..=aboard).map(|n| format!("P{n}")).collect();
-        json!({"id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "json",
+        json!({"id": "1", "place": "Depot", "type_name": "Vehicle",
+               "running": false, "running_stamp": 0, "kind": "json",
                "value": {"name": "Bus 1", "cabin": {"template": "Cabin",
                                                     "marking": {"Door": door, "Seats": []}}},
                "nets": [{"name": "cabin", "nested_id": testing::CABIN,
@@ -4892,7 +4844,8 @@ mod tests {
         let again = token_read(&handle, "2");
         handle.push(
             json!({"id": again, "result": {"id": "2", "place": "Platform@Depot",
-                                           "type_name": "String", "kind": "json",
+                                           "type_name": "String",
+                                           "running": false, "running_stamp": 0, "kind": "json",
                                            "value": "Dan"}})
             .to_string(),
         );
@@ -4941,7 +4894,8 @@ mod tests {
         );
         testing::answer(
             &handle,
-            json!({"id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+            json!({"id": "1", "place": "Depot", "type_name": "Vehicle",
+                   "running": false, "running_stamp": 0, "kind": "text",
                    "text": "Vehicle { name: \"Bus 2\" }",
                    "nets": [{"name": "cabin", "nested_id": "12", "path": testing::cabin_path(),
                              "template": "Cabin", "count": 0}]}),
@@ -5019,7 +4973,8 @@ mod tests {
         let answer = |id: &str, aboard: usize| {
             handle.push(
                 json!({"id": id, "result": {
-                    "id": "5", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+                    "id": "5", "place": "Depot", "type_name": "Vehicle",
+                    "running": false, "running_stamp": 0, "kind": "text",
                     "text": format!("Vehicle {{ name: \"Coach\", aboard: {aboard} }}"),
                     "nets": [{"name": "cabin", "nested_id": "20",
                               "path": [{"place": "Depot", "token": "5", "net": "cabin"}],
@@ -5076,7 +5031,7 @@ mod tests {
         assert!(remote.is_projected());
         let fox_value = |id: &str, name: &str| {
             json!({"id": id, "result": {"id": "1", "place": "Forest", "type_name": "Species",
-                                        "kind": "json",
+                                        "running": false, "running_stamp": 0, "kind": "json",
                                         "value": {"species": name, "class": "Mammal"}}})
             .to_string()
         };

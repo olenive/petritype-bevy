@@ -1145,7 +1145,7 @@ impl RemoteNet {
             });
         }
         if let Some(version) = event.outer_stamp() {
-            self.apply_told(scope, version, event.running(), &changes, false);
+            self.apply_told(scope, version, &changes, false);
         }
         if self.holds_state(scope)
             && let Some(net) = self.followed_mut(scope)
@@ -1272,10 +1272,9 @@ impl RemoteNet {
             }
             work.push((view, version, changes, places));
         }
-        let running = told.running();
         let firing = own_firing(told);
         for (view, version, changes, places) in work {
-            self.apply_told(Scope::Inner(view), version, running, &changes, true);
+            self.apply_told(Scope::Inner(view), version, &changes, true);
             self.follow_released_holders(Scope::Inner(view));
             for place in places {
                 self.touch_view(view, Some(&place), firing.clone());
@@ -2419,14 +2418,16 @@ mod tests {
         remote.fetch_token(bus);
         answer(
             &handle,
-            json!({"id": "1", "place": "Depot", "type_name": "Vehicle", "kind": "text",
+            json!({"id": "1", "place": "Depot", "type_name": "Vehicle",
+                   "running": false, "running_stamp": 0, "kind": "text",
                    "text": "Vehicle { name: \"Bus 1\" }"}),
         );
         remote.pump();
         remote.fetch_inner_token(view, bag);
         answer(
             &handle,
-            json!({"id": "3", "place": "Racks", "type_name": "Bag", "kind": "text",
+            json!({"id": "3", "place": "Racks", "type_name": "Bag",
+                   "running": false, "running_stamp": 0, "kind": "text",
                    "text": "Bag", "path": cabin_path(), "nested_id": CABIN}),
         );
         remote.pump();

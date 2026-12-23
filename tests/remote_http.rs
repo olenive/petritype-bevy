@@ -1337,7 +1337,7 @@ fn a_start_answered_after_its_run_has_ended_leaves_the_net_stopped_and_activate_
     );
     rig.event(
         "execution_stopped",
-        json!({"reason": "no_enabled_transitions", "marking_stamp": 1, "running": false, "running_stamp": 0}),
+        json!({"reason": "no_enabled_transitions", "marking_stamp": 1, "running": false, "running_stamp": 2}),
     );
     let lines = rig.lines.clone();
     rig.wait("the run's end", |_| {
@@ -1599,6 +1599,7 @@ fn a_slow_fire_does_not_hold_up_a_token_fetched_after_it() {
         &net_path("/tokens/1"),
         Answer::ok(
             json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
+                          "running": false, "running_stamp": 0,
                           "kind": "json", "value": {"id": 1, "deferrals": 0}}),
         ),
     );
@@ -1912,6 +1913,7 @@ fn an_inject_into_an_inner_net_names_it_and_its_answer_waits_for_the_inner_event
         &net_path("/inject"),
         Answer::ok(
             json!({"status": "injected", "id": "9", "marking_stamp": INNER + 1,
+                   "running": false, "running_stamp": 0,
                           "path": cabin_path(), "nested_id": CABIN}),
         ),
     );
@@ -2948,6 +2950,7 @@ fn a_press_goes_to_its_route_and_its_answer_comes_back() {
         &route,
         Answer::ok(
             json!({"status": "nothing", "reason": "Change is not enabled",
+                   "running": false, "running_stamp": 0,
                           "marking_stamp": 0}),
         ),
     );
@@ -2966,7 +2969,9 @@ fn a_press_goes_to_its_route_and_its_answer_comes_back() {
     rig.cp.once(
         "POST",
         &route,
-        Answer::ok(json!({"status": "pressed", "marking_stamp": 1})),
+        Answer::ok(
+            json!({"status": "pressed", "marking_stamp": 1, "running": false, "running_stamp": 0}),
+        ),
     );
     assert_eq!(
         send_press(&mut rig.app, "car", ControlValue::Text("Taxi".into())),

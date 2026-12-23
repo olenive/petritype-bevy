@@ -461,7 +461,8 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
     respond(
         &handle,
         &id,
-        json!({"id": "9", "place": "In Transit", "type_name": "transit::Vehicle", "kind": "json",
+        json!({"id": "9", "place": "In Transit", "type_name": "transit::Vehicle",
+               "running": false, "running_stamp": 0, "kind": "json",
                "value": {"name": "Bus 1"}, "nets": bus_nets("In Transit", 9, 4)}),
     );
     update(&mut app);
@@ -2150,7 +2151,7 @@ fn a_firing_told_at_once_claims_what_it_did_inside_and_an_inject_is_from_outside
     respond(
         &handle,
         "998",
-        json!({"status": "injected", "id": "51", "marking_stamp": INNER + 4}),
+        json!({"status": "injected", "id": "51", "marking_stamp": INNER + 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let touch = remote(&app).outer_touch(view).expect("touched").clone();

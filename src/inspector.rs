@@ -3142,7 +3142,7 @@ mod tests {
         let dan = TokenId::new(2);
         let value = |name: &str| {
             json!({"id": "2", "place": "Platform@Depot", "type_name": "Passenger",
-                   "kind": "json", "value": {"name": name, "ticket": 7}})
+                   "running": false, "running_stamp": 0, "kind": "json", "value": {"name": name, "ticket": 7}})
         };
         let pretty = |name: &str| {
             serde_json::to_string_pretty(&json!({"name": name, "ticket": 7})).expect("JSON")

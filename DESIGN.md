@@ -715,14 +715,10 @@ thread (protocol §3). So:
   made after it read the state ahead of the read's answer, and dropping it
   left the mirror behind until the net next moved. Past 10 000 kept the
   state is read afresh (`src/remote/held.rs`).
-- **Whether the net runs** is the latest word (decided 2026-11-25,
-  `src/remote/running.rs`). On a transport that keeps order each word is
-  believed as it comes; over a relay a notification's is always believed and
-  an answer's or a state's only when it is at least as new. At a tie,
-  "stopped" is the safe side: a net that runs says so in its next line, while
-  a wrong "running" could stand for ever. Open: a line that moves no version
-  and says running, written just before a `stop` is read and brought after
-  its answer, is believed until the next heartbeat.
+- **Whether the net runs** is what the line with the highest
+  `running_stamp` read so far says (protocol §4, `src/remote/running.rs`),
+  over every transport and whatever order the lines come in: one word for the
+  whole tree. A gap forgets the stamp held, not the word.
 
 ### 4.2 Resync
 

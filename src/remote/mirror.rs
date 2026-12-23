@@ -858,7 +858,6 @@ pub(crate) struct Mirror {
     pub(crate) selector: Option<String>,
     pub(crate) generation: u64,
     pub(crate) marking_stamp: u64,
-    pub(crate) running: bool,
     pub(crate) progress: wire::Progress,
     /// The net's own firings whose functions the engine abandoned and which
     /// have not returned: as the last state gave them, less those told returned
@@ -1095,7 +1094,6 @@ impl Mirror {
         let mut mirror = Mirror {
             generation: state.generation,
             marking_stamp: state.marking_stamp,
-            running: state.running,
             progress: state.progress,
             runtime: Some(state.runtime),
             net_name: Some(state.net),
@@ -2003,7 +2001,6 @@ impl Mirror {
         kept.enabled.clear();
         kept.abandoned.clear();
         kept.doubt = false;
-        kept.running = false;
         kept.last_heartbeat = None;
         for place in &mut kept.places {
             place.tokens.clear();
@@ -2684,11 +2681,6 @@ impl Mirror {
         self.enabled_stamp += 1;
     }
 
-    /// Records whether the net process is running.
-    pub(crate) fn set_running(&mut self, running: bool) {
-        self.running = running;
-    }
-
     /// Records the last heartbeat.
     pub(crate) fn set_heartbeat(&mut self, heartbeat: Heartbeat) {
         self.last_heartbeat = Some(heartbeat);
@@ -2794,7 +2786,6 @@ impl Mirror {
     pub(crate) fn apply_told(
         &mut self,
         version: u64,
-        running: Option<bool>,
         changes: &[Told],
         tell: bool,
     ) -> Result<Applied, Gap> {
@@ -2913,9 +2904,6 @@ impl Mirror {
             }
         }
         self.marking_stamp = version;
-        if let Some(running) = running {
-            self.running = running;
-        }
         if unknown.is_empty() {
             Ok(Applied {
                 queued: self.events.len() - before,
@@ -2986,12 +2974,8 @@ impl Mirror {
             });
         }
         let before = self.events.len();
-        let running = notification.running();
         let unknown = self.translate(notification)?;
         self.marking_stamp = version;
-        if let Some(running) = running {
-            self.running = running;
-        }
         if unknown.is_empty() {
             Ok(Applied {
                 queued: self.events.len() - before,
@@ -7115,7 +7099,7 @@ mod tests {
             "place": "A", "marking_stamp": 1, "count": 3, "offset": 0, "limit": 200,
             "tokens": [{"id": "5", "label": "token 5"}, {"id": "9", "label": "token 9"},
                        {"id": "7", "label": "token 7"}],
-            "has_more": false,
+            "running": false, "running_stamp": 0, "has_more": false,
         }))
         .expect("the page reads");
         mirror.install_page(PlaceId::new(0), page);
@@ -7139,7 +7123,6 @@ mod tests {
         assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(mirror.tokens_of(PlaceId::new(0)).len(), 2);
         assert!(mirror.events.is_empty());
-        assert!(!mirror.running, "a stale notification says nothing");
 
         assert_eq!(
             mirror.apply(launched(7, "1")),
@@ -7298,12 +7281,12 @@ mod tests {
             },
         };
         assert_eq!(
-            mirror.apply_told(4, None, &[put("7")], true),
+            mirror.apply_told(4, &[put("7")], true),
             Ok(Applied { queued: 0 }),
             "stale"
         );
         assert_eq!(
-            mirror.apply_told(6, None, &[put("7")], true),
+            mirror.apply_told(6, &[put("7")], true),
             Err(Gap::Version {
                 expected: 5,
                 got: 6
@@ -7317,12 +7300,11 @@ mod tests {
             change: Change::Took,
         };
         assert_eq!(
-            mirror.apply_told(5, Some(true), &[put("7"), took, put("8")], true),
+            mirror.apply_told(5, &[put("7"), took, put("8")], true),
             Ok(Applied { queued: 3 })
         );
         assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(mirror.tokens_of(lobby_1), [TokenId::new(8)]);
-        assert!(mirror.running);
         assert_eq!(
             mirror
                 .place(PlaceId::new(1))
@@ -7333,9 +7315,7 @@ mod tests {
         );
         // Without `tell`, nothing for the view.
         let before = mirror.events.len();
-        mirror
-            .apply_told(6, None, &[put("9")], false)
-            .expect("applied");
+        mirror.apply_told(6, &[put("9")], false).expect("applied");
         assert_eq!(mirror.events.len(), before);
         // A token nothing says the label of is paged.
         let back = Told {
@@ -7344,7 +7324,7 @@ mod tests {
             change: Change::PutBack { known: None },
         };
         assert_eq!(
-            mirror.apply_told(7, None, &[back], true),
+            mirror.apply_told(7, &[back], true),
             Err(Gap::UnknownTokens(vec![(PlaceId::new(3), "4".into())]))
         );
         assert_eq!(mirror.marking_stamp, 7);
@@ -7382,9 +7362,7 @@ mod tests {
                 keys: None,
             },
         };
-        mirror
-            .apply_told(5, None, &[replaced], true)
-            .expect("applied");
+        mirror.apply_told(5, &[replaced], true).expect("applied");
         assert_eq!(mirror.label(bays, bus).as_deref(), Some("Bus 2"));
         assert_eq!(mirror.inner_nets(bays, bus), None, "the cabin from before");
         assert_eq!(mirror.holder("7"), None);
@@ -7890,7 +7868,6 @@ mod tests {
         #[derive(Debug, PartialEq)]
         struct MirrorSnapshot {
             marking_stamp: u64,
-            running: bool,
             enabled_stamp: u64,
             events_len: usize,
             places: Vec<PlaceSnapshot>,
@@ -7906,7 +7883,6 @@ mod tests {
         fn snapshot(mirror: &Mirror) -> MirrorSnapshot {
             MirrorSnapshot {
                 marking_stamp: mirror.marking_stamp,
-                running: mirror.running,
                 enabled_stamp: mirror.enabled_stamp,
                 events_len: mirror.events.len(),
                 places: mirror

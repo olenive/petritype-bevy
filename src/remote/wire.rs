@@ -207,11 +207,19 @@ pub(crate) fn decode<T: for<'de> Deserialize<'de>>(
         .map_err(|error| format!("the answer to `{method}` could not be read: {error}"))
 }
 
-/// The field an answer to `method` lacks that the protocol always sends
-/// where the answer says it is, or `None`: what a firing it names carries
-/// by its `status` (§6.3, [`firing_lacks`]), a press's `reason` where it did
-/// nothing (§6.6), and a token's `value` or `text` by its `kind` (§6.5).
+/// The field an answer to `method` lacks that the protocol always sends,
+/// in every answer but `describe`'s ([`Running`], §6), or where the answer
+/// says it is, or `None`: what a firing it names carries by its `status`
+/// (§6.3, [`firing_lacks`]), a press's `reason` where it did nothing (§6.6),
+/// and a token's `value` or `text` by its `kind` (§6.5).
 fn answer_lacks(method: &str, answer: &Value) -> Option<String> {
+    if method != "describe"
+        && let Some(field) = ["running", "running_stamp"]
+            .into_iter()
+            .find(|field| answer.get(field).is_none())
+    {
+        return Some(format!("missing field `{field}`"));
+    }
     let lacks = |field: &str, given: &str| {
         answer.get(field).is_none().then(|| {
             format!("missing field `{field}`, which the protocol always sends with {given}")
@@ -272,6 +280,29 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 
 // ----- results ---------------------------------------------------------------
 
+/// Whether the net process is running on its own, and how often that has
+/// changed (protocol §4), which stand beside each other in every
+/// notification and in every answer but `describe`'s: what orders one word
+/// on `running` against another (`running`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct Running {
+    /// Whether it is running.
+    pub(crate) running: bool,
+    /// How often that has changed, from 0.
+    pub(crate) running_stamp: u64,
+}
+
+impl Running {
+    /// What an answer's `result` says, or `None` for one that does not say
+    /// both, `describe`'s among them.
+    pub(crate) fn of_answer(result: &Value) -> Option<Running> {
+        Some(Running {
+            running: result.get("running")?.as_bool()?,
+            running_stamp: result.get("running_stamp")?.as_u64()?,
+        })
+    }
+}
+
 /// The answer to `describe` (protocol §6.1).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct Describe {
@@ -327,10 +358,6 @@ pub(crate) struct State {
     pub(crate) generation: u64,
     /// The version this state reflects.
     pub(crate) marking_stamp: u64,
-    /// Whether the net process is running on its own.
-    pub(crate) running: bool,
-    /// How often that has changed (protocol §4).
-    pub(crate) running_stamp: u64,
     /// The clock the net goes by, the loaded net's for every net inside it
     /// (protocol §5).
     pub(crate) clock: Clock,
@@ -2727,10 +2754,6 @@ pub(crate) struct FireResult {
     /// The version after the launches.
     #[allow(dead_code)]
     pub(crate) marking_stamp: u64,
-    /// Whether the net process is running.
-    pub(crate) running: bool,
-    /// How often that has changed (protocol §4).
-    pub(crate) running_stamp: u64,
 }
 
 /// One firing an answer names (protocol §6.3): its id and transition, the
@@ -3784,63 +3807,124 @@ impl Notification {
         )
     }
 
-    /// Whether the net process said it is running, or `None` for a
-    /// relay's `stream_gap` or `projection`, which do not say.
-    pub(crate) fn running(&self) -> Option<bool> {
+    /// Whether the net process said it is running, and how often that has
+    /// changed, or `None` for a relay's `stream_gap` or `projection`, which
+    /// do not say.
+    pub(crate) fn running(&self) -> Option<Running> {
         match self {
-            Notification::Reserved { running, .. }
-            | Notification::Launched { running, .. }
-            | Notification::Landed { running, .. }
-            | Notification::Failed { running, .. }
-            | Notification::TryFailed { running, .. }
-            | Notification::TryLaunched { running, .. }
-            | Notification::FunctionReturned { running, .. }
-            | Notification::Held { running, .. }
-            | Notification::Added { running, .. }
-            | Notification::Removed { running, .. }
-            | Notification::Mutated { running, .. }
-            | Notification::Hidden { running, .. }
-            | Notification::Switched { running, .. }
-            | Notification::ParamChanged { running, .. }
-            | Notification::Reloaded { running, .. }
-            | Notification::Enabled { running, .. }
-            | Notification::Clock { running, .. }
-            | Notification::Idle { running, .. }
-            | Notification::ExecutionStopped { running, .. }
-            | Notification::Heartbeat { running, .. }
-            | Notification::LoadProgress { running, .. }
-            | Notification::Nested { running, .. } => Some(*running),
-            Notification::StreamGap { .. } | Notification::Projection { .. } => None,
-        }
-    }
-
-    /// The loaded net's marking stamp it was said at, which a
-    /// notification that moves no version gives as the version now, or
-    /// `None` for a relay's `stream_gap` or `projection`, which give none.
-    pub(crate) fn said_stamp(&self) -> Option<u64> {
-        match self {
-            Notification::Reserved { marking_stamp, .. }
-            | Notification::Launched { marking_stamp, .. }
-            | Notification::Landed { marking_stamp, .. }
-            | Notification::Failed { marking_stamp, .. }
-            | Notification::TryFailed { marking_stamp, .. }
-            | Notification::TryLaunched { marking_stamp, .. }
-            | Notification::FunctionReturned { marking_stamp, .. }
-            | Notification::Held { marking_stamp, .. }
-            | Notification::Added { marking_stamp, .. }
-            | Notification::Removed { marking_stamp, .. }
-            | Notification::Mutated { marking_stamp, .. }
-            | Notification::Hidden { marking_stamp, .. }
-            | Notification::Switched { marking_stamp, .. }
-            | Notification::ParamChanged { marking_stamp, .. }
-            | Notification::Reloaded { marking_stamp, .. }
-            | Notification::Enabled { marking_stamp, .. }
-            | Notification::Clock { marking_stamp, .. }
-            | Notification::Idle { marking_stamp, .. }
-            | Notification::ExecutionStopped { marking_stamp, .. }
-            | Notification::Heartbeat { marking_stamp, .. }
-            | Notification::LoadProgress { marking_stamp, .. }
-            | Notification::Nested { marking_stamp, .. } => Some(*marking_stamp),
+            Notification::Reserved {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Launched {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Landed {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Failed {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::TryFailed {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::TryLaunched {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::FunctionReturned {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Held {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Added {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Removed {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Mutated {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Hidden {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Switched {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::ParamChanged {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Reloaded {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Enabled {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Clock {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Idle {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::ExecutionStopped {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Heartbeat {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::LoadProgress {
+                running,
+                running_stamp,
+                ..
+            }
+            | Notification::Nested {
+                running,
+                running_stamp,
+                ..
+            } => Some(Running {
+                running: *running,
+                running_stamp: *running_stamp,
+            }),
             Notification::StreamGap { .. } | Notification::Projection { .. } => None,
         }
     }
@@ -3856,6 +3940,15 @@ mod tests {
             Some(Line::Notification(n)) => n,
             other => panic!("not a notification: {other:?}"),
         }
+    }
+
+    /// What a line says that a net at rest from the start says running, or
+    /// not: its stamp 1 or 0.
+    fn says(running: bool) -> Option<Running> {
+        Some(Running {
+            running,
+            running_stamp: u64::from(running),
+        })
     }
 
     fn result(line: &str) -> Value {
@@ -4824,8 +4917,7 @@ mod tests {
             "of an earlier generation: {earlier:?}"
         );
         assert_eq!(n.state_stamp(), Some(6));
-        assert_eq!(n.said_stamp(), Some(6));
-        assert_eq!(n.running(), Some(false));
+        assert_eq!(n.running(), says(false));
         assert!(!n.fires(), "nothing fires");
         assert_eq!((n.subnet_stamps(), n.outer_stamp()), (None, None));
         // What an abandoned function kept at a port comes free at its
@@ -4880,8 +4972,7 @@ mod tests {
             }
         );
         assert_eq!(event.state_stamp(), Some(3));
-        assert_eq!(event.said_stamp(), Some(3));
-        assert_eq!(event.running(), Some(false));
+        assert_eq!(event.running(), says(false));
         assert!(!event.fires());
         let let_go = read_notification(
             "held",
@@ -5055,7 +5146,7 @@ mod tests {
             None,
             "not a state notification of the outer net"
         );
-        assert_eq!(n.running(), Some(true));
+        assert_eq!(n.running(), says(true));
 
         // One around a method this viewer does not know is skipped, quietly.
         assert_eq!(
@@ -5176,7 +5267,8 @@ mod tests {
         ] {
             let page: PlaceTokens = serde_json::from_value(
                 json!({"place": "Door", "marking_stamp": 3, "count": 0, "offset": 0,
-                       "limit": 200, "tokens": [], "has_more": false, "path": bad,
+                       "limit": 200, "tokens": [],
+                       "running": false, "running_stamp": 0, "has_more": false, "path": bad,
                        "nested_id": "3"}),
             )
             .expect("the page reads");
@@ -5265,7 +5357,7 @@ mod tests {
                 running_stamp: 1,
             }
         );
-        assert_eq!((n.state_stamp(), n.running()), (Some(7), Some(true)));
+        assert_eq!((n.state_stamp(), n.running()), (Some(7), says(true)));
     }
 
     /// Every shape of filter protocol §13.2 gives reads, as the runners
@@ -6447,7 +6539,7 @@ mod tests {
         );
         assert_eq!(
             (failed.running(), launched.running()),
-            (Some(false), Some(true))
+            (says(false), says(true))
         );
         assert!(failed.fires() && launched.fires());
     }
@@ -7005,11 +7097,14 @@ mod tests {
             "absent when the net declares none"
         );
 
-        let pressed: PressResult =
-            serde_json::from_value(json!({"status": "pressed", "marking_stamp": 9})).unwrap();
+        let pressed: PressResult = serde_json::from_value(
+            json!({"status": "pressed", "marking_stamp": 9, "running": false, "running_stamp": 0}),
+        )
+        .unwrap();
         assert_eq!((pressed.status.as_str(), pressed.reason), ("pressed", None));
         let nothing: PressResult = serde_json::from_value(
-            json!({"status": "nothing", "reason": "Change is not enabled", "marking_stamp": 9}),
+            json!({"status": "nothing", "reason": "Change is not enabled", "marking_stamp": 9,
+                   "running": false, "running_stamp": 0}),
         )
         .unwrap();
         assert_eq!(nothing.reason.as_deref(), Some("Change is not enabled"));
@@ -7051,6 +7146,7 @@ mod tests {
         let pressed: PressResult = decode(
             "press",
             json!({"status": "pressed", "firings": [], "reserved": [reserved],
+                   "running": false, "running_stamp": 0,
                    "marking_stamp": 3}),
         )
         .expect("a press that reserved");
@@ -7314,16 +7410,19 @@ mod tests {
                 json!({"firings": [], "marking_stamp": 5, "running": false, "running_stamp": 0});
             assert!(answer(method, none).is_ok(), "nothing launched");
         }
-        let press = json!({"status": "nothing", "marking_stamp": 5});
+        let press =
+            json!({"status": "nothing", "marking_stamp": 5, "running": false, "running_stamp": 0});
         assert!(answer("press", press).is_err_and(|e| e.contains("`reason`")));
-        let pressed = json!({"status": "pressed", "marking_stamp": 5});
+        let pressed = json!({"status": "pressed", "marking_stamp": 5,
+                             "running": false, "running_stamp": 0});
         assert!(answer("press", pressed).is_ok());
         let fired = json!({"status": "pressed", "marking_stamp": 5,
+                           "running": false, "running_stamp": 0,
                            "firings": [{"firing": 2, "transition": "T", "status": "landed"}]});
         assert!(answer("press", fired).is_err_and(|e| e.contains("`produced`")));
         let token = |kind: &str| {
-            json!({"id": "1", "place": "Dock", "type_name": "Crate",
-                                        "kind": kind})
+            json!({"id": "1", "place": "Dock", "type_name": "Crate", "kind": kind,
+                   "running": false, "running_stamp": 0})
         };
         assert!(answer("get_token", token("json")).is_err_and(|e| e.contains("`value`")));
         assert!(answer("get_token", token("text")).is_err_and(|e| e.contains("`text`")));
@@ -7333,11 +7432,34 @@ mod tests {
                 .is_err_and(|e| e.contains("`runtime_version`"))
         );
         let tokens = json!({"place": "Dock", "marking_stamp": 5, "count": 1, "offset": 0,
-                            "limit": 200, "tokens": []});
+                            "limit": 200, "tokens": [], "running": false, "running_stamp": 0});
         assert!(
             decode::<PlaceTokens>("get_place_tokens", tokens)
                 .is_err_and(|e| e.contains("`has_more`"))
         );
+
+        // Every answer says whether the net runs and how often that has
+        // changed, but `describe`'s.
+        let says = json!({"running": false, "running_stamp": 0});
+        for method in [
+            "load",
+            "get_token",
+            "query",
+            "distinct",
+            "press",
+            "launch",
+            "start",
+        ] {
+            for field in ["running", "running_stamp"] {
+                let mut bare = says.clone();
+                bare.as_object_mut().expect("an answer").remove(field);
+                let refused = answer(method, bare).expect_err(&format!("{method} {field}"));
+                assert!(
+                    refused.contains(&format!("`{field}`")),
+                    "{method}: {refused}"
+                );
+            }
+        }
 
         // A response with neither `result` nor `error`, and an error
         // without its `code`, are errors naming what they lack.
@@ -7467,8 +7589,14 @@ mod tests {
         let clock = notification(json!({"method": "clock", "params": {
             "now": "2026-12-12T06:10:00.000Z", "rate": 60, "next_due": "2026-12-12T06:30:00.000Z",
             "marking_stamp": 4, "running": false, "running_stamp": 0}}));
-        assert_eq!(clock.said_stamp(), Some(4));
-        assert_eq!(clock.running(), Some(false));
+        assert!(matches!(
+            clock,
+            Notification::Clock {
+                marking_stamp: 4,
+                ..
+            }
+        ));
+        assert_eq!(clock.running(), says(false));
         assert!(matches!(&clock, Notification::Clock { rate, .. } if *rate == 60.0));
         let rise = json!({"kind": "clock", "words": "waits for the clock: transition \"Rise\" is due to fire at 2026-12-12T07:00:00.000Z",
                           "at": "2026-12-12T07:00:00.000Z", "what": "fire", "transition": "Rise", "switched_off": false});

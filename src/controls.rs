@@ -3406,7 +3406,7 @@ mod tests {
         remote.pump();
         answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         state["waiting"]

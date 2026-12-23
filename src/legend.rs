@@ -1949,6 +1949,7 @@ mod tests {
         handle.take_sent();
         handle.push(
             json!({"id": id, "result": {"status": "nothing", "reason": "the queue is full",
+                                        "running": false, "running_stamp": 0,
                                          "marking_stamp": 3}})
             .to_string(),
         );
@@ -1969,7 +1970,10 @@ mod tests {
         app.update();
         assert_eq!(note(&app).as_deref(), Some("+ Car: a name, please"));
         press(&mut app, LegendWidget::Press(0));
-        answer(&handle, json!({"status": "pressed", "marking_stamp": 4}));
+        answer(
+            &handle,
+            json!({"status": "pressed", "marking_stamp": 4, "running": false, "running_stamp": 0}),
+        );
         app.update();
         assert_eq!(note(&app).as_deref(), Some("+ Car: a name, please"));
         // Gone after three seconds.
@@ -2998,6 +3002,7 @@ mod tests {
         );
         handle.push(
             json!({"id": id, "result": {"status": "pressed", "marking_stamp": 4,
+                                        "running": false, "running_stamp": 0,
                        "firings": [{"firing": 4, "transition": "Load", "status": "failed",
                                     "kind": "cancelled", "error": "cancelled"}]}})
             .to_string(),

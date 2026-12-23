@@ -1363,6 +1363,7 @@ fn a_press_of_a_control_that_fires_is_answered_at_launch_or_refused_with_the_rea
         &handle,
         &id,
         json!({"status": "pressed", "firings": [{"firing": 1, "transition": "Sort"}],
+               "running": false, "running_stamp": 0,
                "marking_stamp": 1}),
     );
     update(&mut app);
@@ -1491,21 +1492,20 @@ fn a_read_only_connection_refuses_to_send_what_changes_the_net_whoever_asks_and_
 #[test]
 fn activate_sends_start_and_stop_and_follows_the_process() {
     let (mut app, handle) = live_python();
-    let started =
-        json!({"status": "started", "marking_stamp": 0, "running": true, "running_stamp": 1});
-    let stopped =
-        json!({"status": "stopped", "marking_stamp": 0, "running": false, "running_stamp": 0});
+    // Each start and each end of a run changes `running` once.
+    let started = |stamp: u64| json!({"status": "started", "marking_stamp": 0, "running": true, "running_stamp": stamp});
+    let stopped = |stamp: u64| json!({"status": "stopped", "marking_stamp": 0, "running": false, "running_stamp": stamp});
 
     // The process runs to quiescence and stops on its own.
     set_mode(&mut app, RunMode::Activate);
     update(&mut app);
     let (id, params) = one_request(&handle, "start");
     assert_eq!(params, json!({}));
-    respond(&handle, &id, started.clone());
+    respond(&handle, &id, started(1));
     notify(
         &handle,
         "execution_stopped",
-        json!({"reason": "no_enabled_transitions", "marking_stamp": 0, "running": false, "running_stamp": 0}),
+        json!({"reason": "no_enabled_transitions", "marking_stamp": 0, "running": false, "running_stamp": 2}),
     );
     update(&mut app);
     assert_eq!(mode(&app), RunMode::Idle);
@@ -1516,23 +1516,23 @@ fn activate_sends_start_and_stop_and_follows_the_process() {
     set_mode(&mut app, RunMode::Activate);
     update(&mut app);
     let (id, _) = one_request(&handle, "start");
-    respond(&handle, &id, started.clone());
+    respond(&handle, &id, started(3));
     set_mode(&mut app, RunMode::Idle);
     update(&mut app);
     let (id, _) = one_request(&handle, "stop");
-    respond(&handle, &id, stopped.clone());
+    respond(&handle, &id, stopped(4));
     update(&mut app);
 
     // A "24/7" net idles and keeps running.
     set_mode(&mut app, RunMode::Activate);
     update(&mut app);
     let (id, _) = one_request(&handle, "start");
-    respond(&handle, &id, started);
+    respond(&handle, &id, started(5));
     notify(
         &handle,
         "idle",
         json!({"idle_since": "2026-10-04T10:00:00Z", "marking_stamp": 0,
-               "running": true, "running_stamp": 1}),
+               "running": true, "running_stamp": 5}),
     );
     update(&mut app);
     update(&mut app);
@@ -1541,7 +1541,7 @@ fn activate_sends_start_and_stop_and_follows_the_process() {
     set_mode(&mut app, RunMode::Idle);
     update(&mut app);
     let (id, _) = one_request(&handle, "stop");
-    respond(&handle, &id, stopped);
+    respond(&handle, &id, stopped(6));
     update(&mut app);
     assert!(!remote(&app).running());
 
@@ -1630,7 +1630,7 @@ fn reset_sends_reset_while_live_and_the_reload_rebuilds_the_view() {
     respond(
         &handle,
         &id,
-        json!({"status": "reset", "generation": 2, "marking_stamp": 0}),
+        json!({"status": "reset", "generation": 2, "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_state");
@@ -1691,7 +1691,7 @@ fn the_selected_token_is_fetched_once_per_generation() {
         &handle,
         &id,
         json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
-               "kind": "json", "value": value}),
+               "running": false, "running_stamp": 0, "kind": "json", "value": value}),
     );
     update(&mut app);
     assert_eq!(
@@ -1725,7 +1725,7 @@ fn the_selected_token_is_fetched_once_per_generation() {
         &handle,
         &id,
         json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
-               "kind": "text", "text": "Parcel(id=1, deferrals=0)"}),
+               "running": false, "running_stamp": 0, "kind": "text", "text": "Parcel(id=1, deferrals=0)"}),
     );
     update(&mut app);
     assert_eq!(
@@ -1745,7 +1745,8 @@ fn the_selected_tokens_value_is_read_again_after_it_is_changed_in_place() {
         token: token(1),
     };
     let parcel = |deferrals: u64| {
-        json!({"id": "1", "place": "Receiving", "type_name": "Parcel", "kind": "json",
+        json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
+               "running": false, "running_stamp": 0, "kind": "json",
                "value": {"id": 1, "deferrals": deferrals}})
     };
     update(&mut app);
@@ -1832,7 +1833,8 @@ fn the_revision_moves_with_what_the_version_does_not_say() {
     respond(
         &handle,
         &id,
-        json!({"id": "8", "place": "Sorting", "type_name": "Parcel", "kind": "json",
+        json!({"id": "8", "place": "Sorting", "type_name": "Parcel",
+               "running": false, "running_stamp": 0, "kind": "json",
                "value": {"id": 1}}),
     );
     update(&mut app);

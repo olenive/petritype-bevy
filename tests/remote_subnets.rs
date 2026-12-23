@@ -209,7 +209,7 @@ fn live() -> (App, ScriptedHandle) {
         &handle,
         json!({"protocol_version": 4, "runtime": "python", "runtime_version": "0.9.0",
                "nets": [{"name": "dungeon"}]}),
-        json!({"status": "loaded", "generation": 1, "marking_stamp": 0}),
+        json!({"status": "loaded", "generation": 1, "marking_stamp": 0, "running": false, "running_stamp": 0}),
         seeded(),
     );
     (app, handle)
@@ -611,7 +611,8 @@ fn a_ports_token_replaced_from_the_world_is_read_again_in_the_levels_view() {
             .cloned()
     };
     let ada = |fought: bool| {
-        json!({"id": "1", "place": "Lobby", "type_name": "Hero", "kind": "json",
+        json!({"id": "1", "place": "Lobby", "type_name": "Hero",
+               "running": false, "running_stamp": 0, "kind": "json",
                "value": {"name": "Ada", "fought": fought}, "nested_id": ONE})
     };
     let read = |app: &mut App, handle: &ScriptedHandle| {
@@ -673,7 +674,7 @@ fn a_firing_wholly_inside_moves_the_level_alone_and_flashes_the_box() {
         &handle,
         json!({"protocol_version": 4, "runtime": "python", "runtime_version": "0.9.0",
                "nets": [{"name": "dungeon"}]}),
-        json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
+        json!({"status": "loaded", "generation": 1, "marking_stamp": 3, "running": false, "running_stamp": 0}),
         state,
     );
     let view = open(
@@ -839,7 +840,7 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
         &handle,
         json!({"protocol_version": 4, "runtime": "rust", "runtime_version": "0.1.0",
                "nets": [{"name": "tower"}]}),
-        json!({"status": "loaded", "generation": 1, "marking_stamp": 1}),
+        json!({"status": "loaded", "generation": 1, "marking_stamp": 1, "running": false, "running_stamp": 0}),
         tower,
     );
     let mut hall = hero_place("Hall");
@@ -1486,7 +1487,8 @@ fn a_ports_token_the_world_passes_back_is_read_again_in_the_levels_view() {
             .token_value(token(4))
             .cloned()
     };
-    let ada = json!({"id": "4", "place": "Exit Hall", "type_name": "Hero", "kind": "json",
+    let ada = json!({"id": "4", "place": "Exit Hall", "type_name": "Hero",
+                     "running": false, "running_stamp": 0, "kind": "json",
                      "value": {"name": "Ada", "fought": true}, "nested_id": ONE});
     let read = |app: &mut App, handle: &ScriptedHandle| {
         app.world_mut()
@@ -1615,7 +1617,8 @@ fn a_ports_token_the_world_puts_back_is_read_again_after_a_read_in_its_flight_fa
     respond(
         &handle,
         &id,
-        json!({"id": "4", "place": "Exit Hall", "type_name": "Hero", "kind": "json",
+        json!({"id": "4", "place": "Exit Hall", "type_name": "Hero",
+               "running": false, "running_stamp": 0, "kind": "json",
                "value": {"name": "Ada", "fought": true}, "nested_id": ONE}),
     );
     tick(&mut app);
@@ -1680,7 +1683,8 @@ fn a_page_and_a_query_name_a_port_by_its_pair() {
         &handle,
         &request,
         json!({"place": "Level 1", "port": "Lobby", "marking_stamp": 3, "count": 1,
-               "offset": 0, "limit": 200, "tokens": [hero(1, "Ada", false)], "has_more": false}),
+               "offset": 0, "limit": 200, "tokens": [hero(1, "Ada", false)],
+               "running": false, "running_stamp": 0, "has_more": false}),
     );
     tick(&mut app);
     assert_eq!(tokens(&mut app, LOBBY_1), [token(1)]);
@@ -1700,7 +1704,7 @@ fn a_page_and_a_query_name_a_port_by_its_pair() {
     respond(
         &handle,
         &request,
-        json!({"marking_stamp": 3, "count": 1, "matches": [
+        json!({"marking_stamp": 3, "count": 1, "running": false, "running_stamp": 0, "matches": [
             {"place": "Level 1", "port": "Lobby", "token": hero(1, "Ada", false),
              "json": {"name": "Ada", "fought": false}}]}),
     );

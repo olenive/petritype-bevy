@@ -49,9 +49,7 @@
 //!   `execution_stopped` and `load_progress` (logged, the controls told),
 //!   `heartbeat` (kept as the last heartbeat across the state), `stream_gap`
 //!   and `projection` (the relay's word), and every notification's
-//!   `running`, which is the latest word on whether the net runs, and
-//!   which over a relay the state's own replaces only when it is at least
-//!   as new (`running`).
+//!   `running`, which its own stamp orders (`running`).
 //!
 //! What is kept is dropped when a fresh read is sent (it reflects all of
 //! it), when the read is refused or the net is let go, and past
@@ -85,7 +83,6 @@ pub(crate) enum Held {
     /// given for this net.
     Told {
         version: u64,
-        running: Option<bool>,
         changes: Vec<Told>,
         tell: bool,
     },
@@ -146,7 +143,6 @@ impl RemoteNet {
             "applying {} lines that came while the state was read",
             held.len()
         );
-        let was_running = self.outer.mirror.running;
         for item in held {
             if self.awaits_state(scope) || !self.holds_state(scope) {
                 break;
@@ -161,13 +157,10 @@ impl RemoteNet {
                 }
                 Held::Told {
                     version,
-                    running,
                     changes,
                     tell,
                 } => {
-                    self.apply_with(scope, |mirror| {
-                        mirror.apply_told(version, running, &changes, tell)
-                    });
+                    self.apply_with(scope, |mirror| mirror.apply_told(version, &changes, tell));
                     self.follow_released_holders(scope);
                 }
                 Held::Enabled {
@@ -188,9 +181,6 @@ impl RemoteNet {
                     }
                 }
             }
-        }
-        if self.outer.mirror.running != was_running {
-            self.revision += 1;
         }
     }
 

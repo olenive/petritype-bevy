@@ -720,6 +720,7 @@ fn distinct_comes_from_the_mirror_and_from_the_process_when_it_knows_less() {
         &handle,
         &asked[2].0,
         json!({"marking_stamp": 0, "key": "diet",
+               "running": false, "running_stamp": 0,
                "values": ["Insectivore", "Omnivore", "Carnivore", "Herbivore"]}),
     );
     update(&mut app);
@@ -782,7 +783,7 @@ fn a_query_is_sent_with_names_and_read_in_ids() {
     respond(
         &handle,
         &id,
-        json!({"marking_stamp": 0, "count": 3, "matches": [
+        json!({"marking_stamp": 0, "count": 3, "running": false, "running_stamp": 0, "matches": [
             {"place": "Forest", "token": species_token(1),
              "json": {"name": "Fox", "class": "Mammal"}},
             {"place": "Tundra", "token": species_token(7)},

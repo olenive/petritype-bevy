@@ -626,7 +626,7 @@ pub fn python_describe() -> Value {
 }
 
 pub fn python_load(generation: u64) -> Value {
-    json!({"status": "loaded", "generation": generation, "marking_stamp": 0})
+    json!({"status": "loaded", "generation": generation, "marking_stamp": 0, "running": false, "running_stamp": 0})
 }
 
 /// A Python parcel's label.
