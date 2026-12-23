@@ -50,7 +50,7 @@ later than 0.5.0 and petritype later than 0.7.0.
 | Command | What it shows |
 |---|---|
 | `cargo run --example parcel --features serde` | petritype-rs's parcel distribution centre, in process: seven parcels sorted, staged and dispatched by truck; a truck takes the platform once it holds two, and `Dispatch Last Truck` what is left (its inhibitor arcs). |
-| `cargo run --example traffic_light --features serde` | The traffic light, in process, left to right. Its two controls are in the legend: `+ Car` adds a car named as typed, `Change` turns the light. |
+| `cargo run --example traffic_light --features serde` | The traffic light, in process, left to right. Its controls are in the legend: `+ Car` adds a car named as typed, `Change` turns the light, `Hold` reserves a hold of it and `Release` launches that with the reason chosen. |
 | `cargo run --example levels --features serde` | A world of two levels, each a subnet place; select one and press `Enter` to see inside it. |
 | `cargo run --example hike` | A hiker whose walking, eating and resting are three groups round the one `Energy` place, each closed at first; `O` or a double-click opens one, `]` all. |
 | `cargo run --example bakery --features serde` | Timed transitions on a simulated clock standing still at 06:00; **Advance** (`A`) moves it to what is next due. |
@@ -90,16 +90,19 @@ sent: the run controls are not drawn, and the legend's rows and the
 inspector's Launch are dim. Hovering a button for 400 ms names its key.
 
 The status line shows the firings landed (`fired`) and the note the last
-landing's transition function handed back, the net's version (`state`), the
-mode, the firings reserved, between tries and in flight, the clock where
-there is something to say of it (`clock 06:10 x60`, `next due 06:30`), what
-the net waits for while nothing of its own is in flight (`waiting: firing 3
-of Approve waits for its launch`), a refusal, and the token filter. What a
-net waits for, and a net in process's refusal of why a transition cannot
-launch, are composed from the answer's fields, names from the net and Petri
-net terms each in a colour of their own; hovering the line shows the
-library's or runner's own words. A remote net's refusal is shown in its
-runner's words. While an inner net is shown the line starts with where it
+landing's transition function handed back, the net's marking stamp (`state`;
+in process its state counter), the mode, the firings reserved, between tries
+and in flight, the clock where there is something to say of it (`clock 06:10
+x60`, `next due 06:30`), what the net waits for (`waiting: firing 3 of
+Approve waits for its launch`), a refusal or a failure, and the token filter.
+With a firing of its own in flight, a net waits only for what has come due in
+a net a firing holds. A key that could not be worked out again as a landing
+changed the net its token carries is said as `key crates of token 3 at Bays
+failed`; the landing stands. That line, what a net waits for, and why a
+transition of a net in process cannot launch are composed from the answer's
+fields, names from the net and Petri net terms each in a colour of their own;
+hovering shows the library's or runner's own words, in which any other
+refusal is shown. While an inner net is shown the line starts with where it
 is, `transit > Depot/#17/cabin`, and counts `fired: 3 inner | 5 outer`.
 
 ## Camera and inspector
@@ -168,21 +171,23 @@ app that sets its own.
 - **Step** launches a maximal step of the net's own transitions
   (`Net::step`).
 - **Repeat Fire** is for watching: Fire again and again, each waiting for
-  the last one's animation.
+  the last one's animation and, in process, for what is in flight in any net
+  inside.
 - **Activate** is for running: every frame fires the net's choice, and with
   a firing of the net's own launches a maximal step beside it, held to the
   thread limit (16 by default; an async function uses no thread).
 
 Both modes go back to idle when nothing can launch and nothing is in flight
 (Activate on a net in process sleeps instead where the library's run sleeps
-for a clock that moves), when a firing fails, or when the net cannot choose.
-Firings in flight when a mode stops still land: every frame the viewer calls
-`Net::catch_up_deep`.
+for a clock that moves), when a firing fails without that switching its
+transition off, or when the net cannot choose. Firings in flight when a mode
+stops still land.
 
 A transition that could fire now is lit. One enabled and not launching
 (timed and not yet due, outranked, waiting for a free token, or for a thread
 at the thread limit or while the system refuses one) is drawn *waiting*,
-with the reason on hover. One with a firing reserved, or between tries, and
+with the reason on hover, where one whose guard, a filter, priority function
+or timing failed says so too. One with a firing reserved, or between tries, and
 none in flight is drawn *reserved*, and the tokens that firing holds stay
 ringed in their places (`2 tokens (1 held)`). A transition function the net
 abandoned (out of time, or its firing cancelled) and that has not returned
@@ -193,10 +198,11 @@ every such transition: it waits for the return, as the library's run does.
 
 Under its name a transition's box has a row for each thing it declares away
 from the default, as petritype-dot's drawing has (`x3`, `batch 5..10`,
-`priority 5`, its guard, `after 5min`, `tries 3, waits 1s doubling`,
-`waits for launch`, and the like); hovering says what each means. A net
-that settles a tie otherwise than by the first declared says so under its
-drawing (`ties: round robin`, `selector: prefer_urgent`).
+`priority 5`, `binding even shares` for its binding function, its guard,
+`after 5min`, `tries 3, waits 1s doubling`, `waits for launch`, and the
+like); hovering says what each means. A net that settles a tie otherwise than
+by the first declared says so under its drawing (`ties: round robin`,
+`selector: prefer_urgent`).
 
 Every instant is on the net's clock (`Net::now`, or the state's `clock`
 carried forward at the rate told), written as a UTC time of day, `06:10`;
@@ -439,6 +445,7 @@ thing of what the arc declares:
 | | a number | a list of that many, or an inhibitor arc's count above 1 |
 | | a square, hollow or filled | every token, none needed or at least one |
 | | a number in a filled box | every token, at least that many |
+| | a double outline round the number or square | its transition's binding function chooses the tokens |
 
 An arc that takes tokens holding nets and reaches into them
 (`TakeArc::reaching`) has its reach drawn at its place: a small circle per
@@ -539,35 +546,25 @@ Splitting the plugins is what makes the mirror testable: `tests/mirror.rs`
 runs `MinimalPlugins` + `MirrorPlugin` with time stepped by hand, each frame
 waiting for the transition functions it launches (`Executor::Blocking`),
 and checks after every frame that the token entities *are* the net's
-marking. The other files in `tests/` take one subject each (`nested.rs`,
-`keys.rs`, `groups.rs`, `subnets.rs`, `thumbnail.rs`, ...), and the crate's
-own tests sit beside the systems they test. `tests/remote_process.rs`
-spawns the real runners: the Rust one from `PETRITYPE_RUNNER_BIN`, or
-`../petritype-rs/target/debug/examples/parcel_runner` once built, and the
-Python one from `PETRITYPE_PYTHON_RUNNER`, a whole command line such as
-`uv run --directory ../petritype python -m petritype.runner --module
-tests.protocol_nets.parcel_distribution`, from which the tests of other
-nets swap the module; a test whose runner is not there says so and passes.
-`tests/remote_http.rs`, with the `http` feature, runs against a fake control
-plane on a local socket, and against a real server when
+marking. `tests/remote_process.rs` spawns the real runners, the Rust one from
+`PETRITYPE_RUNNER_BIN` and the Python one from `PETRITYPE_PYTHON_RUNNER`, a
+whole command line, which `just check` sets; a test whose runner is not there
+says so and passes. `tests/remote_http.rs`, with the `http` feature, runs
+against a fake control plane on a local socket, and against a real server when
 `PETRITYPE_SERVER_URL`, `PETRITYPE_NET_ID` and `PETRITYPE_TOKEN` are set.
-
-The same gate runs on GitHub Actions on every push to `main` and every pull
-request; a weekly advisory audit and Dependabot cover the dependencies.
 
 ## Housekeeping
 
 This crate's build folder grows fast, since every test binary and example
-links all of Bevy. `just housekeeping` prints one line per check (free
-space, the size of `target`, what an earlier Rust built, Time Machine's
-local snapshots, newer dependencies and Rust, the advisory audit) and
-deletes nothing; it exits with 1 when something needs attention. `just
-housekeeping-clean` lists the build output the active Rust can never use,
-and `--yes` deletes it (`--older-than-days N` takes stale per-variant
-folders too). Both run `scripts/housekeeping.py`, the same file as in
-petritype-rs.
+links all of Bevy. `just housekeeping` prints one line per check, deletes
+nothing, and exits with 1 when something needs attention. `just
+housekeeping-clean` lists the build output the active Rust can never use, and
+`--yes` deletes it (`--older-than-days N` takes stale per-variant folders
+too).
 
 ## Not here yet
+
+What is open in how the viewer follows and shows a net is in `DESIGN.md` §9.
 
 - Marks petritype-dot draws, which this viewer reads and does not draw: a
   place's capacity and minimum (`capacity 5`, `keeps 2`); an output arc's
