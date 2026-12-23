@@ -1111,9 +1111,9 @@ pub(crate) fn wanted_rate(request: ClockRequest, rate: Option<f64>) -> Option<f6
 
 /// Does what the controls of a simulated clock ask of a net in process:
 /// [`Net::advance`], or [`Net::set_clock_rate`]. A refusal is said on the
-/// status line in the library's words as a runner sends them
-/// ([`refusal`](crate::said::refusal)), `due_first` and `clock_not_simulated`
-/// among them, as a launch refused is.
+/// status line, as a launch refused is, in the library's words with each net
+/// they name named as a runner names it ([`refusal`](crate::said::refusal)),
+/// `due_first` and `clock_not_simulated` among them.
 pub(crate) fn move_clock(
     mut requests: MessageReader<ClockRequest>,
     mut net: ResMut<NetRes>,

@@ -483,10 +483,18 @@ fn the_status_line_tells_a_simulated_clock_and_what_is_next_due() {
 
 /// Why `bakery`, its clock standing still at 06:10 with `Stir` due and not
 /// fired, refuses to advance: the library's words, which the status line
-/// says of the net in process and of the same net on a runner alike.
+/// says of the net in process, and which leave out the net asked.
 const STIR_DUE: &str = "the clock stands still, and transition \"Stir\" is due to fire at \
                         2026-12-12T06:10:00.000Z, the clock's reading, and has not been chosen: \
                         that happens when its net next chooses, once nothing holds it up";
+
+/// What the status line says of the same net on the Rust runner: the
+/// runner's words, which name the loaded net by the name `load` gave it
+/// (PROTOCOL.md §3).
+const STIR_OF_BAKERY_DUE: &str = "the clock stands still, and transition \"Stir\" of net \
+                                  \"bakery\" is due to fire at 2026-12-12T06:10:00.000Z, the \
+                                  clock's reading, and has not been chosen: that happens when \
+                                  its net next chooses, once nothing holds it up";
 
 /// E1, E2. The controls of a simulated clock step its rate through the
 /// ladder, stand it still or take a rate typed; a net in process moves its
@@ -591,7 +599,8 @@ fn a_net_in_process_moves_its_clock_and_a_refusal_is_told_in_words() {
 
 /// E1, E2, E3. A remote net is sent `advance` and `set_clock_rate` while
 /// its connection can move a clock, and a refusal is told on the status
-/// line in the net's words; over a relay, which has no route for them, the
+/// line in the runner's words, those of the net in process but for the
+/// loaded net's name; over a relay, which has no route for them, the
 /// controls are not offered, nor for a real clock or a read-only view.
 #[test]
 fn a_remote_net_is_sent_the_clocks_requests_and_a_relay_is_offered_no_controls() {
@@ -631,8 +640,13 @@ fn a_remote_net_is_sent_the_clocks_requests_and_a_relay_is_offered_no_controls()
         .map(str::to_string);
     assert_eq!(
         note.as_deref(),
-        Some(STIR_DUE),
-        "as the net in process says it"
+        Some(STIR_OF_BAKERY_DUE),
+        "refused, naming the loaded net"
+    );
+    assert_eq!(
+        STIR_OF_BAKERY_DUE,
+        STIR_DUE.replacen("\"Stir\"", "\"Stir\" of net \"bakery\"", 1),
+        "as the net in process says it, but for the net's name"
     );
 
     /// A relay's word on the clock: it has no route for it.

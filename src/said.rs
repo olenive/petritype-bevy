@@ -309,7 +309,9 @@ fn renamed(words: &str, nets: &[(&str, &Net)], outer: NetId) -> String {
 /// What `error` says, a refusal the net `asked` of the tree `outer` heads
 /// gave: the library's words for a reader outside the process, each net
 /// they name named as the wire names it. A choice that could not be made in
-/// a net inside names that net so too.
+/// a net inside names that net so too. Something due in `outer` itself,
+/// which refuses an advance, is said without its net, as the library says
+/// it, where a runner names the loaded net.
 pub(crate) fn refusal(outer: &Net, asked: &Net, error: &NetError) -> String {
     if let NetError::SelectionFailed(failed) = error {
         match failed.nested_id() {
