@@ -40,12 +40,12 @@ through `NetView::local`, anything only a remote one through `remote`.
 - **The layout is fed from either source** (`Layout::compute_from`), since
   the core's `Topology` cannot be built outside it.
 - **A net in process is asked for its statuses once for each change of
-  it** (`KeptStatuses`): a move of its version, another net in its place,
-  or its clock coming to something due. Each asking is a piece of work in
-  which a guard that failed is asked again and its panic printed, which
-  every system asking afresh did several times a frame. A transition that
-  reads external state is asked again then, or at its recheck instant, as
-  a waiting run asks it.
+  it** (`KeptStatuses`): a move of its state counter, another net in its
+  place, or its clock coming to something due. Each asking is a piece of
+  work in which a guard that failed is asked again and its panic printed,
+  which every system asking afresh did several times a frame. A transition
+  that reads external state is asked again then, or at its recheck instant,
+  as a waiting run asks it.
 
 ## 3. The remote net
 
@@ -70,11 +70,9 @@ Python-shaped lines are written by hand from the protocol.
 
 Dropping a `ChildTransport` closes the process's stdin, which is the
 protocol's way to ask it to exit, and kills one that has not exited two
-seconds later, so a drop never blocks for longer. On macOS a `send` to a
-process that had exited once succeeded, most likely because a pipe is made
-close-on-exec only after it is made, so a child spawned meanwhile by
-another thread inherits it; the process tests therefore assert nothing that
-depends on a pipe closing exactly when its process exits.
+seconds later, so a drop never blocks for longer. The process tests assert
+nothing that depends on a pipe closing exactly when its process exits: on
+macOS a child spawned meanwhile by another thread can inherit the pipe.
 
 ### 3.2 Connecting
 
@@ -136,8 +134,9 @@ the two carriers of those rules. So one test suite holds both to them.
   server's own bound (70 s for `start` and `reset`, 30 s otherwise), so that
   the viewer reads the server's `timeout` rather than give up first.
 - **Refusals are read by their `reason`, not their status**, which is the
-  protocol's code whatever the status; a refusal with none is named
-  `http_<status>` and marked `by_status`, the server's own word (below).
+  protocol's code whatever the status, and keep their `data`; a refusal with
+  no `reason` is named `http_<status>` and marked `by_status`, the server's
+  own word (below).
 - **The stream's cursor.** The first connection skips the replay; a later
   one resumes from the cursor, and a replay the worker cannot give whole, a
   restarted worker or any reopen is a `stream_gap`, which reads the state
@@ -157,16 +156,14 @@ the two carriers of those rules. So one test suite holds both to them.
   notifications come before its answer, since the mirror and the stepper
   were built on a pipe's order and one place that restores it leaves them
   unchanged. The answer to a request that changes the net is held until the
-  stream reaches its version. Two baselines (the stream's version and the
-  latest answer's) keep an answer that changed nothing from waiting on a
+  stream reaches its marking stamp. Two baselines (the stream's stamp and
+  the latest answer's) keep an answer that changed nothing from waiting on a
   quiet stream; both are the latest, not the highest, so that they follow a
-  net whose versions start over after a reload or a worker restart. An
-  answer is held two seconds at most: a step whose events come later is
-  shown after the stepper has moved on, in trade for controls that never
-  wedge. Versions are per net (protocol §12.3), so an inner net's answer is
-  weighed against that net's own.
-- **The stale rule** (§4.1): over a relay a state can overtake the
-  notifications it reflects, and the stream can overtake a state.
+  net whose stamps start over in a new net process. An answer is held two
+  seconds at most: a step whose events come later is shown after the stepper
+  has moved on, in trade for controls that never wedge. Stamps are per net
+  (protocol §12.3), so an inner net's answer is weighed against that net's
+  own. §4.1 orders a state and the stream.
 - **The filter gate.** Every request waits, before it is made, until every
   `set_filter` sent before it has been answered: one rule, nothing overtakes
   a change of filter, is simpler to hold than a list of the routes a filter
@@ -216,23 +213,16 @@ the two carriers of those rules. So one test suite holds both to them.
   the first line after each `receive` (`Transport::set_wake`), so that an app
   that draws only on change draws the frame that reads the line.
 - **The bundle a page holds** is the example `browser`, a contract with the
-  hosting page (`web/EMBEDDING.md`, version 1), its logic the library's
-  `page` module. The plugins read a source every frame, so a stop puts in
-  its place a `RemoteNet` closed from the start (`closed: the page stopped
-  the viewer`) rather than taking it away.
+  hosting page (`web/EMBEDDING.md`), its logic the library's `page` module.
+  The plugins read a source every frame, so a stop puts in its place a
+  `RemoteNet` closed from the start rather than taking it away.
 - **Drawing only on change** (`DrawOnChangePlugin`, `src/redraw.rs`): a
   frame is asked for while anything moves or waits, a quarter of a second
   at a time for the slow glows, and once a second for an idle net. A wait is
   counted whole on the virtual clock, so that a double-click is told from two
   clicks a second apart, and the frame after a wait gets a sixtieth of a
-  second, so that an animation it starts begins at its start. Measured on
-  the test page: an idle net drew one frame a second where it drew sixty,
-  5 to 7 ms of each second where it took 195, and a step on the server was
-  drawn as soon after as before.
-- **The stand-in**, the example `test_server`, answers the server's routes
-  with the Rust runner behind them for the page's tests, with hooks for a
-  busy net, a held stream and a slow state read.
-  `examples/test_server/stand_in/` says how it differs from the server.
+  second, so that an animation it starts begins at its start. On the test
+  page an idle net took 5 to 7 ms of each second where it had taken 195.
 - **Not yet.** A short outage of the worker is met only by the stream's
   reconnect: a `get_state` refused meanwhile closes the connection. The
   worker is looked up once, so a net moved to another worker is not
@@ -260,14 +250,13 @@ beside the outer one, over one connection, and shows each four ways.
   than read after each, so a busy net costs no extra requests. A listing
   gives the net's marking stamp with its count, so that a line it counts
   already is not counted again, and an older listing does not put the count
-  back, whatever order they come in. A token put
-  into a nested place, or replaced there, is read for its nets, which a
-  `produced`, `added` or `mutated` does not carry.
+  back, whatever order they come in. A token put into a nested place, or
+  replaced there, is read for its nets, which no line of it carries.
 - **Several views over one connection, the outer mirror kept live.** Each
-  inner view has its own mirror and version, so a gap in one resyncs it
-  alone, and going back up rebuilds from a mirror that is current with
+  inner view has its own mirror and marking stamp, so a gap in one resyncs
+  it alone, and going back up rebuilds from a mirror that is current with
   nothing fetched. The side panel and the windows need the outer net and an
-  inner one at once, and the protocol's versions are per net already.
+  inner one at once, and the protocol's stamps are per net already.
 - **Named by nested id, never path**, in every read: the id survives the
   token's moves, which change its path.
 - **The views form a tree**, a child holding its parent, since the parent's
@@ -308,9 +297,9 @@ beside the outer one, over one connection, and shows each four ways.
   kind, read whole from the inner net whenever its counter, its holders or
   the tree's threads in use move, because a firing that holds a token holds
   its nets out of reach, and a view on one would otherwise have nothing to
-  draw; the cost is one read per change, for open views only. The local run modes step it by the net's choice, so each
-  place fires its nets by its own stepping rule and the viewer has no order
-  of its own.
+  draw; the cost is one read per change, for open views only. The local run
+  modes step it by the net's choice, so each place fires its nets by its own
+  stepping rule and the viewer has no order of its own.
 - **The panels' widths** are set by dragging the line at the side panel's
   and the inspector's left edges, worked out in one place (`Edges` in
   `camera.rs`) that every view reads, so that all follow the line in the
@@ -405,12 +394,11 @@ would vanish.
 - **Speed** shows milliseconds per move, with a slider and `slower` and
   `faster` buttons, and `-` and `+` that do the same without opening it. The
   number says exactly what is set, the slider gets there in one gesture, and
-  the keys adjust while watching. Right is faster: the first track ran the
-  other way and read backwards. The track is logarithmic, since what a
-  viewer feels is the speed: halving the time is the same slide anywhere.
-  It snaps to 10 ms, so the fast end is in reach, while the buttons step a
-  countable 100 ms. The number is a box to type in, for a time known in
-  advance; while it is edited the bar's keys are off, since every key it
+  the keys adjust while watching. Right is faster. The track is logarithmic,
+  since what a viewer feels is the speed: halving the time is the same slide
+  anywhere. It snaps to 10 ms, so the fast end is in reach, while the buttons
+  step a countable 100 ms. The number is a box to type in, for a time known
+  in advance; while it is edited the bar's keys are off, since every key it
   does not take would otherwise be a command too.
 - **One factor.** Activate's moves scale with a step's, at 2 : 7.
 - **No settings file**: a library viewer writes no files of its own; an app
@@ -444,6 +432,9 @@ saying one thing (`arcs.rs`; the README's table).
 - A word this version does not know, an older runner's `"mutate"` and
   `"snapshot"` among them, is an unknown arc: a `?`, solid and grey, no
   tail, and no token travels it.
+- An arc whose tokens its transition's binding function chooses has a double
+  outline round its number or square, where the libraries write `chosen`.
+  Ghosts stand a little further from their transition, for its room.
 - A closed group's arrow is drawn as the arcs it stands for when they all
   declare the same, and plainly when not.
 - **Not yet.** An arc that cancels what is reserved has no mark; the
@@ -484,7 +475,7 @@ reaches only through the subnet's ports (protocol §12.7).
   subnet's, so no disc is drawn in its circle: a token put into a port goes
   out of sight there.
 - **One place, two views.** A change of a port is told once, by the net
-  whose transition made it, and the notification gives the new version of
+  whose transition made it, and the notification gives the new stamp of
   both nets, so the viewer applies it to both views and neither reads its
   state again.
 - **A remote subnet's activity** (`SubnetActivity`) is kept for the frame
@@ -499,14 +490,13 @@ reaches only through the subnet's ports (protocol §12.7).
 A group is a named set of places and transitions of one net, set in its
 definition, that only drawings read.
 
-- **Every group starts closed**, one box with its name and the count of the
-  tokens in its places, so that a large net first shows as a few named
-  boxes; `GroupsAtStart::Open` asks for all open.
-- **Closed or open is each view's own** (`ClosedGroups`, the canvas's and
-  each pane's) and the viewer's alone: not in the definition, not on the
-  wire, not saved. A view of another net, or of its net after a reset or a
-  reload, starts again as `GroupsAtStart` says; a whole state read again of
-  the same net keeps what was open.
+- **Every group starts closed**, so that a large net first shows as a few
+  named boxes, unless `GroupsAtStart` says otherwise.
+- **Closed or open is each view's own** (`ClosedGroups`) and the viewer's
+  alone: not in the definition, not on the wire, not saved. A view of another
+  net, or of its net after a reset or a reload, starts again as
+  `GroupsAtStart` says; a whole state read again of the same net keeps what
+  was open.
 - **A closed box's members have no entities.** Its arrows stand for its
   members' arcs; a token going in vanishes at its edge and one coming out
   starts there; a firing inside, or inside a subnet place hidden in it,
@@ -538,13 +528,10 @@ open a vehicle's net as it stood then (`histories.rs`, `history_view.rs`,
   descent made while the history is on: a view built from the shape the
   history kept and drawn from its log, the same whether the net lives where
   it was, lives elsewhere or is gone. A live view for a net that lives and a
-  kept one for a net that does not would be two paths through the canvas,
-  the inspector and the controls for one thing, and a live view at another
-  moment draws nothing live anyway. Nothing is asked of the net process
+  kept one for a net that does not would be two paths for one thing. Nothing is asked of the net process
   about it. A net the history kept nothing of, one that never did anything,
-  opens live where the net shown holds it; a moment before a net existed
-  shows its first state. Turning the history off shows the deepest net that
-  still lives, live where it is now.
+  opens live where the net shown holds it. Turning the history off shows the
+  deepest net that still lives, live where it is now.
 - **The panes follow the moment, one fold per net on screen**, never per
   pane, made again only when the moment, the mode or the log moves, so a
   paused history costs a lookup. The side panel and a window open from the
@@ -571,8 +558,7 @@ alone, though petritype now carries both nets.
 ### 3.16 Ports on every net, and the ports an arc reaches
 
 - **Ports on every net.** A place its own net marks a port is drawn dotted
-  wherever that net is drawn, the loaded net and a token's net as well as a
-  subnet.
+  wherever that net is drawn, not in a subnet alone.
 - **Reaches.** An input arc on a place of net-carrying tokens may name the
   places of those nets its transition function changes, with what it puts
   and removes there (`TakeArc::reaching`). The place that holds the nets has
@@ -580,8 +566,7 @@ alone, though petritype now carries both nets.
   place keeps its cells at home, so the arrows stay true; cells beside the
   ghosts would need the layout to place them. The viewer shows the names as
   declared; the library holds the function to them.
-- **Not yet.** A put's number, passing on and a removal's most, as no arc
-  has a mark for them yet.
+- **Not yet.** A put's number, passing on and a removal's most have no mark.
 
 ### 3.17 Encapsulated nets
 
@@ -589,10 +574,9 @@ Every net is encapsulated unless its definition declares it exposed: from
 outside it, tokens land only at its ports, and the program and the runner
 are kept out of every net inside it (protocol §5.1, §12.7).
 
-- **How it is drawn** (the owner's decision, 2026-11-28), in the line
-  vocabulary of the libraries' drawings: one meaning per pattern, nothing
-  that looks nested but a nested net, and a quiet default. A port is
-  dotted, another place of an exposed net dashed.
+- **How it is drawn** (the owner's decision, 2026-11-28): as the libraries'
+  drawings do, a port dotted, another place of an exposed net dashed (the
+  README's "Lines").
 - **Where it is said**: the inspector's overview of every net it describes,
   and a peek, so a token's net is told encapsulated or exposed before it is
   opened. A subnet place's rows leave it out, since the net around a subnet
@@ -606,10 +590,10 @@ are kept out of every net inside it (protocol §5.1, §12.7).
 ### 3.18 A transition's box, its look, and the net's caption
 
 - **The box's rows** are petritype-dot's, each for a thing the transition
-  declares away from the default (`render::transition_rows`); the tooltip
-  says what each means. The drawings write `×3`; the bundled font has no
-  `×`, so the viewer writes `x3`, as it replaces every glyph past ASCII, and
-  adds no font (the owner, 2026-12-07).
+  declares away from the default (`render::transition_rows`), a binding
+  function by its name or its rule among them; the tooltip says what each
+  means, and the inspector which arcs the binding function decides. The
+  drawings write `×3`, the viewer `x3`, its font being ASCII (§10).
 - **Every box of a net has one width**, sized for the widest row and the
   most rows, since the layout spaces every transition by one size. Left for
   the later stage where drawings are settled for both libraries (the owner,
@@ -668,15 +652,20 @@ protocol §5, §6.3 and §7.
 - **Controls**: Advance and Clock, only for a simulated clock, an
   interactive view and a connection that moves a clock (none over a relay).
 - **Activate** on a net in process sleeps where the library's run sleeps on
-  a clock that moves, and carries on there as the run does.
+  a clock that moves, and carries on there as the run does. For what only a
+  firing holds back it does not sleep, since no clock brings that about.
 - **What a net waits for** (decided 2026-12-20: one typed answer, read from
   its fields, never from its words). A remote net shows what its wire last
-  told, until a line that may change it.
+  told, until a line that may change it or until the clock reads the instant
+  told, since what is due can launch then. A wait whose instant had come as
+  it was told stands past it: a firing holds the net it is due in, or a run
+  given an instant left it due. With a firing of the net's own in flight,
+  only a wait on a net a firing holds is said, naming that firing.
 - **A status line composed from fields** (the owner, 2026-12-22). What a
   net waits for, and a net in process's refusal of why a transition cannot
-  launch, are composed from the answer's fields, the same for either
-  source, cut after `WAITING_CHARS` characters with where it is last; the
-  library's sentence is on the line's hover. A name from the net and a
+  launch, are composed from the answer's fields, and so is a key that
+  failed, the same for either source, a long line cut with where it is last;
+  the library's sentence is on the line's hover. A name from the net and a
   Petri net term are each drawn in a colour of their own, chosen in one
   place (`marked::colour`). A wait or refusal that comes as a finished
   sentence alone is shown as it is.
@@ -688,8 +677,9 @@ protocol §5, §6.3 and §7.
 - **Open.** The looks are proposals to judge live: `due 06:30` under a
   waiting box, the status line's clock words, an instant as a time of day,
   the colours of names and terms. A remote net's refusal comes as a
-  sentence with a code, no fields, so it is shown as it is, and reads
-  otherwise than the same refusal composed in process. A running count, `in flight: firing 7, 3.2 s`,
+  sentence with a code and no fields but a failed key's, so any other is
+  shown as it is, and reads otherwise than the same refusal composed in
+  process. A running count, `in flight: firing 7, 3.2 s`,
   keeps the viewer's own words, since the library's `3200ms` flickers as a
   count. A firing in process reserved and then launched tells no instant it
   was chosen at, so it says no `late by`. The panes draw no `due` line.
@@ -706,7 +696,7 @@ side is not followed; the drawing round settles it.
 
 ## 4. Applying the protocol
 
-### 4.1 Order and the version rule
+### 4.1 Order and the stamp rule
 
 A message that lacks a field the protocol always sends, or sends a field
 where the protocol refuses it, is refused naming the field, as both runners
@@ -715,12 +705,12 @@ skipped with a warning (`src/remote/wire.rs`). A net process writes every
 notification a request causes before the request's response, from one
 thread (protocol §3). So:
 
-- **The version rule.** A state notification is applied when its
+- **The stamp rule.** A state notification is applied when its
   `marking_stamp` is the mirror's plus one; a higher one is a gap; one at
   or below is stale, applies nothing and is not a gap (over a relay a state
   can overtake the notifications it reflects).
 - **While a `get_state` is out, the net's notifications are kept**, and
-  applied by the version rule once the state is in (decided 2026-11-25, for
+  applied by the stamp rule once the state is in (decided 2026-11-25, for
   every transport): over a relay the stream can bring an event the worker
   made after it read the state ahead of the read's answer, and dropping it
   left the mirror behind until the net next moved. Past 10 000 kept the
@@ -728,11 +718,12 @@ thread (protocol §3). So:
 - **Whether the net runs** is what the line with the highest
   `running_stamp` read so far says (protocol §4, `src/remote/running.rs`),
   over every transport and whatever order the lines come in: one word for the
-  whole tree. A gap forgets the stamp held, not the word.
+  whole tree. A gap forgets the stamp held, not the word, since a new net
+  process counts from 0.
 
 ### 4.2 Resync
 
-A `reloaded`, a version gap or a `stream_gap` sends a fresh `get_state`;
+A `reloaded`, a gap in the stamps or a `stream_gap` sends a fresh `get_state`;
 only the answer to the latest counts. The answer replaces the mirror
 wholesale and rebuilds the view, every token snapping into its slot.
 Diffing the old marking against the new to keep tokens animating across a
@@ -770,9 +761,7 @@ the firing's id, as the library's own log pairs them.
 - **Decided: in, then back** (the owner, 2026-12-08). A failed or cancelled
   firing's discs go on to the transition and the tokens put back leave once
   they are in; the flash, the inspector's last failure, Repeat Fire stopping
-  and a press's note wait for that moment. A landing already waits for its
-  inputs and every step is shown; the cost is a failure drawn up to one move
-  late.
+  and a press's note wait for that moment, up to one move late.
 
 ## 5. Driving the net process
 
@@ -783,7 +772,7 @@ what a net in process does itself (`run.rs`, `reset.rs`, `remote/drive.rs`).
 |---|---|---|
 | Fire | `Net::fire_with(None, ..)`, the net's choice | `fire`, answered at launch |
 | Step | `Net::step_with(..)`, a maximal step of the net's own transitions | `step`, answered at launch |
-| Repeat Fire | Fire, waiting for each animation | `fire`, then the next once drawn |
+| Repeat Fire | Fire, waiting for each animation and for what is in flight in any net inside | `fire`, then the next once drawn |
 | Activate | every frame the net's choice, and a maximal step beside a firing of its own | `start`, then `stop` on leaving |
 | Reset | rebuild from `NetFactory` | `reset` |
 
@@ -808,24 +797,32 @@ what a net in process does itself (`run.rs`, `reset.rs`, `remote/drive.rs`).
   `AsyncComputeTaskPool`, natively on threads of its own and in a browser on
   the page's one thread between frames. A launch it cannot run is refused
   in the library's words.
-- **A guard, filter or priority function that panics in process**: the
-  library lets the panic go on out of a fire, a step and a press, and the
-  Rust runner catches it. The viewer catches it there too and says it in
-  that runner's words, the way it shows the runner's answer, so that the
-  two sources read alike and the net stays usable.
+- **The net's own code failing in process.** The library lets a guard's,
+  filter's or priority function's panic go on out of a fire, a step and a
+  press, and the Rust runner catches it. The viewer catches it too, and a
+  key that fails as a landing changes a net its token carries, and says it as
+  it shows the runner's answer. Fire, Step, a run mode and the frame's
+  catch-up stop the mode, a press does not; a landing stands, and the net
+  stays usable.
+- **An error after the change is no refusal.** After `key_failed`,
+  `net_function_failed` or `internal` what was asked stands, or may (protocol
+  §3), so the viewer calls it a failure, follows a firing launched before it
+  to its landing, and keeps Activate on where a `start` left the net running.
 - **An abandoned function, shown** (the owner, 2026-12-07): until it
   returns the net launches nothing, so the viewer says so wherever a launch
-  would be asked for (`abandoned.rs`), as both libraries do.
+  would be asked for (`abandoned.rs`), as both libraries do. Activate stays
+  on, and waits for the return as the library's run does, where a failure
+  switches off every such transition.
 - **Short of quiescence.** A step may do nothing while a transition is
-  enabled and every binding takes a token a firing reads or holds; with
-  nothing of the net's own in flight the status line says what the net waits
-  for (§3.20), from either source.
+  enabled and every binding takes a token a firing reads or holds; the
+  status line says what the net waits for (§3.20).
 - **Remotely**, the stepper follows the firings each answer names, by id, and
   a firing ends at its landing or failure or when the mirror no longer has it
-  in flight, so a missed message cannot wedge it. Both runners fire one
-  transition at a time under `start`, so a remote Activate goes at the net
-  process's pace. Reset needs no factory and no flag: the process rebuilds
-  from its own factory.
+  in flight, so a missed message cannot wedge it. Repeat Fire waits for the
+  firings of the net shown alone, and so may stop while one in a net inside
+  would let it go on. Both runners fire one transition at a time under
+  `start`, so a remote Activate goes at the net process's pace. Reset needs
+  no factory and no flag: the process rebuilds from its own factory.
 - **Read-only** (`ViewMode::ReadOnly`) drives nothing, whatever sets the run
   mode: the bar's run controls are not spawned, the legend's rows and the
   inspector's Launch are dim and send nothing, and the keys check it too.
@@ -840,18 +837,13 @@ drawings' words where the drawings have words (a filter, a guard, a timing).
 The inspector changes the net in one way only, a transition's Launch;
 switching on and off, `inject` and `set_param` from the inspector stay
 future, a control the net declares being how a net is driven beyond the bar
-(§3.11). The token filter does not apply to the side panel's net. The
-viewer's own text is ASCII (§10): `|` stands for the `·` the bundled font
-lacks.
+(§3.11). The token filter does not apply to the side panel's net.
 
 ## 7. What stays
 
 `NetRes` and the path of a net in process serve a Rust net compiled into
-the app. `MirrorPlugin` stays headless: the remote source is tested under
-`MinimalPlugins` against `ScriptedTransport` and the in-process `Owner`, the
-process tests run only where a runner is built and pass saying so
-otherwise, and the HTTP transport is tested against a fake control plane on
-a local socket (`tests/control_plane`).
+the app. `MirrorPlugin` stays headless, so that either source is tested
+without a window (§3.1; the README's "The plugins").
 
 ## 8. What the remote state must carry, and does
 
@@ -859,17 +851,29 @@ Everything drawn for a net in process is drawn the same for a remote one,
 from the protocol's fields (protocol §5, §7, §12, §13). What the wire does
 not carry: whether a net is resettable and the executor, which the overview
 shows for a net in process only. What the viewer reads and does not draw
-yet is in §3.21 and the README's "Not here yet".
+yet is in §3.21, §9 and the README's "Not here yet".
 
-## 9. Order of work
+## 9. Open
 
-Built in slices from 2026-10-03, each with its tests and approved before it
-started: the reader over both sources, the remote mirror, driving, the child
-process, HTTP, nested nets, keys, inner views, the projection, moves along
-the arrows, the controls a net declares, subnet places, groups, the history
-of every net, and since then the stages shared with the libraries. Git
-history keeps each slice's notes; the decisions that stand are in the
-sections above and in §10.
+What is open across the sections; a section's own open points are in it.
+
+- **Driving requests are not numbered.** The viewer sends no `viewer` and
+  `request_number` (protocol §6.7), so over a relay two may be applied in
+  another order than they were asked for in; nor does it queue presses.
+- **A gap and a new net process.** An answer to a request sent before a gap
+  is still read for its stamps and for `running` (protocol §9.1), and a peek
+  keeps the highest stamp seen before it.
+- **Notifications not read**: `key_failed`, `thread_unavailable` and
+  `no_spawner`, which tell what no answer and no stop does.
+- **What a net inside waits for** is not said where that net is shown; the
+  status line says it of the loaded net, or the net in process.
+- **A failure has no mark** on a transition whose guard, a filter, priority
+  function or timing failed: the hover and the inspector say it. A failed
+  binding function (`binding_failed`) is not read.
+- **A token whose key failed** rests without keys, and looks like one that
+  has none.
+- **An arc of a single token that a binding function decides** has no number
+  or square to outline, so the inspector alone says it.
 
 ## 10. Decisions of this pass
 
@@ -896,18 +900,18 @@ Decisions not tied to one section above, each with its reason.
   filter | clear`, the legend's folds `v` and `>`, labels are cut with
   `...`, and the cog and the history player's symbols are drawn.
 - **The bar's text is 13 px and never wraps**: at 15 px a two-word button
-  broke into two lines and bulged out of the bar. The bar clips what does not fit;
-  Bevy hands a node's clip to every descendant, so the speed panel hanging
+  broke into two lines and bulged out of the bar. The bar clips what does not
+  fit; Bevy hands a node's clip to every descendant, so the speed panel hanging
   below it ignores the clip it inherits (`OverrideClip`), and a test lays the
-  bar out with Bevy UI's own layout to check.
+  bar out to check.
 - **A filled token keeps the theme's outline** (§3.7).
 - **Pane entities are the canvas's components, marked `InPane`**, so the
   meshes, tweens, flashes and visibility rules apply as they are; a query of
   the canvas's tokens is `Without<InPane>`. **Panes sit far apart, on layers
   of their own**, since gizmo groups cannot be made per pane.
-- **The layout is a crate of its own**, `petritype-layout` in petritype-rs,
-  so a renderer that is not Bevy lays out the same; the orphan rule keeps a
-  `From` to `Vec2` out of this crate, hence `ToBevy` and `LayoutRes`.
+- **The layout is a crate of its own**, `petritype-layout`, so that another
+  renderer lays out the same; the orphan rule keeps a `From` to `Vec2` out of
+  this crate, hence `ToBevy` and `LayoutRes`.
 - **The activity thumbnail** keeps one `petritype-activity` model per net on
   screen, fed the same core events from either source, and a picture per
   net in one row, each at one cell size so that a small net is a small
@@ -915,9 +919,7 @@ Decisions not tied to one section above, each with its reason.
   minimap does; bringing a pane forward was set aside, since Bevy cannot ask
   for a window's focus on every platform.
 - **The drawing follows the history**, so that the review is on the drawing
-  itself, with its names and arcs: discs for the tokens, the places an
-  entry touched lit as a live firing lights them, and by event a step
-  moving the discs along the arrows. The run controls, the speed, the filter
+  itself, with its names and arcs. The run controls, the speed, the filter
   and the record work on the live net underneath, and a frame and a caption
   say that the drawing is not live.
 - **The history player at the canvas's bottom-left**, shown whatever the
@@ -936,15 +938,8 @@ Decisions not tied to one section above, each with its reason.
 - **A token passed back to a port** goes after the token the other view has
   before it, as for a failure; slots kept for the other net's firings would
   need that net's transition on every change.
-- **No mutate arc, no copied read**: a function that works on a token where
-  it stands is a take and an output arc back, drawn as two arcs, the token
-  keeping its id and slot; a read lends its tokens where they lie.
-- **Not in these slices**: switching on and off from the inspector; `inject`;
-  position hints (the layout stays the viewer's, protocol §5.1); a richer
-  local token view (`NetView::local` is where it would go); a search over
-  labels, keys being the searchable surface.
-- **Open: the linker's warning.** On macOS, linking the crate's own test
-  binary and the examples, each of which links all of Bevy, warns
-  `__eh_frame section too large (max 16MB) to encode dwarf unwind offsets in
-  compact unwind table, performance of exception handling might be
-  affected`. What to do about it, if anything, is not decided.
+- **Not taken**: position hints, the layout being the viewer's (protocol
+  §5.1); a search over labels, keys being the searchable surface.
+- **Open: the linker's warning.** On macOS, linking a binary that holds all
+  of Bevy warns `__eh_frame section too large (max 16MB)`, which may slow
+  exception handling. What to do about it, if anything, is not decided.
