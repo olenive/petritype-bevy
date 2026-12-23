@@ -121,6 +121,11 @@ struct Read {
     replaced: Option<(FiringId, String)>,
     /// Whether the read is of a net in process.
     local: bool,
+    /// Whether a run ends for one of the functions, its transition not one a
+    /// failure switches off, or not known to be: for a net in process as the
+    /// library says ([`Net::function_ending_runs`]), for a remote one as each
+    /// transition declares.
+    ends_runs: bool,
     /// For a remote net: the inner nets read, by path. A function kept from
     /// one not read is forgotten, its view closed, rather than returned.
     inner_read: Option<Vec<String>>,
@@ -159,6 +164,9 @@ impl Read {
 pub(crate) struct Abandoned {
     /// The one the net names first, first.
     running: Vec<Running>,
+    /// Whether a run of the net ends for one of them rather than wait for
+    /// its return ([`Read::ends_runs`]).
+    ends_runs: bool,
     /// What the status line says of the functions that returned last,
     /// while it lasts.
     returned: Option<(String, Timer)>,
@@ -184,6 +192,14 @@ impl Abandoned {
     /// has not returned, as far as the viewer knows.
     pub(crate) fn refusing(&self) -> bool {
         !self.running.is_empty()
+    }
+
+    /// Whether the net refuses to run on its own while a function it
+    /// abandoned has not returned: one whose transition a failure does not
+    /// switch off. For the others alone a run waits, and so Activate may be
+    /// turned on.
+    pub(crate) fn refusing_a_run(&self) -> bool {
+        self.refusing() && self.ends_runs
     }
 
     /// What the status line says while a function the engine abandoned has
@@ -334,6 +350,7 @@ impl Abandoned {
             running.insert(0, first);
         }
         self.running = running;
+        self.ends_runs = read.ends_runs;
         if let Some(text) = returned_text(&returned, now, self.running.is_empty()) {
             self.returned = Some((text, Timer::new(OUTER_NOTE_DURATION, TimerMode::Once)));
         }
@@ -594,6 +611,7 @@ fn read_local(net: &Net) -> Read {
     let Some(refusal) = net.function_still_running() else {
         return read;
     };
+    read.ends_runs = net.function_ending_runs().is_some();
     walk(net, &mut Vec::new(), &mut read.listed);
     if refusal.around {
         read.replaced = Some((refusal.firing, refusal.name));
@@ -742,6 +760,9 @@ fn read_remote(outer: &NetView) -> Option<Read> {
 fn list(net: &NetView, within: Within, read: &mut Read) {
     for each in net.abandoned() {
         let summary = net.transition(each.transition);
+        read.ends_runs |= summary
+            .as_ref()
+            .is_none_or(|summary| !summary.switched_off_when_failed);
         read.listed.push(Listed {
             within: within.clone(),
             firing: each.firing,
@@ -1028,6 +1049,48 @@ mod tests {
                  function has not returned"
             )
         );
+    }
+
+    /// A remote net refuses a run for a function whose transition a failure
+    /// does not switch off, and for a net inside the same; where every one is
+    /// switched off, a run waits for them, as the runner's does.
+    #[test]
+    fn a_remote_net_refuses_a_run_for_a_function_no_failure_switches_off() {
+        use crate::remote::testing::{answer, cabin, city, live_on};
+        use serde_json::json;
+        let told = |switched_off: bool, transition: &str| {
+            json!([{"firing": 1, "transition": transition, "kind": "timed_out",
+                    "launched_at": "2026-12-08T09:54:00.000Z"}])
+            .as_array()
+            .map(|list| (json!(switched_off), json!(list)))
+            .expect("a list")
+        };
+        for (outer, inner) in [(true, true), (true, false), (false, true)] {
+            let mut state = city(1);
+            let (switched_off, list) = told(outer, "Board Depot");
+            state["topology"]["transitions"][0]["switched_off_when_failed"] = switched_off;
+            state["abandoned"] = list;
+            let (mut remote, handle) = live_on(state);
+            remote
+                .open_inner(petritype::PlaceId::new(0), petritype::TokenId::new(1))
+                .expect("the cabin opens");
+            let mut inside = cabin(1);
+            let (switched_off, list) = told(inner, "Sit");
+            inside["topology"]["transitions"][0]["switched_off_when_failed"] = switched_off;
+            inside["abandoned"] = list;
+            answer(&handle, inside);
+            remote.pump();
+            let mut abandoned = Abandoned::default();
+            assert!(!abandoned.refusing_a_run(), "none yet");
+            let read = read_remote(&NetView::of_remote(&remote)).expect("live");
+            abandoned.update(at(0), read);
+            assert!(abandoned.refusing());
+            assert_eq!(
+                abandoned.refusing_a_run(),
+                !(outer && inner),
+                "{outer} {inner}"
+            );
+        }
     }
 
     /// A reset in process lists the old net's own functions under the new
@@ -1389,6 +1452,7 @@ mod tests {
                     let prev_note = abandoned.returned.as_ref().map(|(text, _)| text.clone());
 
                     let read = Read {
+                        ends_runs: false,
                         listed: step.listed.clone(),
                         replaced: step.replaced.clone(),
                         local: step.local,

@@ -22,7 +22,9 @@ use petritype::{
 use crate::gate::Gate;
 use crate::mirror::NetRes;
 use crate::pane::OuterNotes;
-use crate::run::{ClockSleep, Executor, HeldFailures, Launches, RunMode, activate, catch_up};
+use crate::run::{
+    ClockSleep, Executor, HeldFailures, Launches, Pace, RunMode, Stepper, activate, catch_up,
+};
 
 /// How long a test waits for a function to return before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -512,4 +514,248 @@ fn activate_sleeps_beside_a_reservation_for_a_timed_transition_as_a_run_does() {
             ("Answered".to_string(), 1),
         ]
     );
+}
+
+/// A pot in `Rack`: `Dry` takes it, its function at `gate`, telling `began`
+/// as it begins, with five seconds of real time, and is switched off when it
+/// fails where `switching_off` says; `Return`, of lower priority, takes back
+/// into `Store` a pot `Dry` left in the rack.
+fn drying(clock: Clock, gate: &Gate, began: mpsc::Sender<()>, switching_off: bool) -> Net {
+    let gate = gate.clone();
+    let mut b = NetBuilder::new();
+    b.clock(clock);
+    let rack = b.place::<u32>("Rack");
+    let shelf = b.place::<u32>("Shelf");
+    let store = b.place::<u32>("Store");
+    b.seed(rack, [1]);
+    b.transition(
+        "Dry",
+        (TakeArc::new(rack).named("pot"),),
+        (shelf.named("dried").passing_on("pot"),),
+        move |pot: Lent<u32>| {
+            let _ = began.send(());
+            gate.wait();
+            (pot.pass_on(),)
+        },
+    )
+    .real_time_limit(secs(5))
+    .switched_off_when_failed(switching_off);
+    b.transition(
+        "Return",
+        (TakeArc::new(rack).named("pot"),),
+        (store.named("returned").passing_on("pot"),),
+        |pot: Lent<u32>| (pot.pass_on(),),
+    )
+    .inline()
+    .priority(-1.0);
+    b.build().expect("the net builds")
+}
+
+/// A function the engine abandoned keeps the net from launching until it
+/// returns. Where a failure switches its transition off, a run waits for the
+/// return and goes on, and so does Activate, saying nothing, also turned on
+/// anew meanwhile: `Return` fires once `Dry`'s function has returned. Where
+/// none does, the failure stops Activate, and turned on anew it is refused,
+/// in the words that name the function.
+#[test]
+fn activate_waits_for_an_abandoned_function_where_a_run_does() {
+    for switching_off in [true, false] {
+        let gate = Gate::default();
+        let hand = ManualTime::new(nine());
+        let (began, begun) = mpsc::channel();
+        let moving = Clock::simulated(nine()).rate(1.0).source(hand.clone());
+        let mut net = drying(moving, &gate, began, switching_off);
+        let (returned, heard) = mpsc::channel();
+        net.wake_on_return(move || {
+            let _ = returned.send(());
+        });
+        let mut driven = Driven::new(net, Executor::Threads);
+        assert_eq!(driven.frame(), (RunMode::Activate, false), "Dry in flight");
+        begun.recv_timeout(PATIENCE).expect("Dry's function runs");
+        hand.move_on(secs(6));
+        driven.frame();
+        let refused = driven.net().function_still_running();
+        assert!(refused.is_some(), "Dry's function is abandoned");
+        assert_eq!(
+            driven.net().function_ending_runs().is_none(),
+            switching_off,
+            "what the library's run would do"
+        );
+        // On still, and as well where a person turns it on now.
+        for _ in 0..2 {
+            let note = |driven: &Driven| {
+                let notes = driven.0.resource::<OuterNotes>();
+                notes.launch_note().map(str::to_string)
+            };
+            if switching_off {
+                for _ in 0..3 {
+                    assert_eq!(driven.frame(), (RunMode::Activate, false), "it waits");
+                }
+                assert_eq!(note(&driven), None, "nothing is refused");
+            } else {
+                assert_eq!(*driven.0.resource::<RunMode>(), RunMode::Idle);
+                driven.0.insert_resource(RunMode::Activate);
+                assert_eq!(driven.frame().0, RunMode::Idle, "refused");
+                let said = note(&driven).expect("said");
+                assert!(
+                    said.contains("until the function of firing 1 of Dry"),
+                    "{said}"
+                );
+                continue;
+            }
+            driven.0.insert_resource(RunMode::Activate);
+        }
+        let store = driven.net().place_named("Store").expect("Store");
+        assert_eq!(driven.net().count(store), 0, "nothing launched meanwhile");
+        gate.open();
+        heard
+            .recv_timeout(PATIENCE)
+            .expect("Dry's function returns");
+        if switching_off {
+            assert_eq!(driven.settle(), (RunMode::Idle, false), "at rest");
+            assert_eq!(driven.net().count(store), 1, "Return fired");
+        }
+    }
+}
+
+/// What has come due in a net a firing holds, here one reserved, is nothing
+/// to sleep for, since only that firing's end lets it happen: Activate goes
+/// idle, as the library's run of the same net ends, and the status line says
+/// what the net waits for.
+#[test]
+fn activate_does_not_sleep_for_what_a_firing_holds_back() {
+    let hand = ManualTime::new(nine());
+    let mut till = NetBuilder::new();
+    let orders = till.place::<u32>("Orders");
+    till.seed(orders, [1]);
+    till.transition(
+        "Charge",
+        (TakeArc::new(orders).named("order"),),
+        (),
+        |_: Lent<u32>| {},
+    )
+    .inline()
+    .timing(Timing::after(secs(10)));
+    let mut b = NetBuilder::new();
+    b.clock(Clock::simulated(nine()).rate(1.0).source(hand.clone()));
+    let bay = b.place_nested::<Net>("Bay");
+    b.stepping(bay, Stepping::OuterFirst);
+    b.seed(bay, [till.build().expect("a till")]);
+    b.transition(
+        "Move",
+        (TakeArc::new(bay).named("till"),),
+        (),
+        |_: Lent<Net>| {},
+    )
+    .inline()
+    .waits_for_launch();
+    let mut driven = Driven::new(b.build().expect("a yard"), Executor::Blocking);
+    assert_eq!(driven.settle(), (RunMode::Idle, false), "Move reserved");
+    hand.move_on(secs(20));
+    let held = driven.net().waiting();
+    let Some(petritype::Waiting::Launch(launch)) = &held else {
+        panic!("Move waits for its launch: {held:?}");
+    };
+    let clock = launch.clock.as_ref().expect("Charge beside it");
+    assert!(clock.holder.is_some(), "held by Move: {clock:?}");
+    driven.0.insert_resource(RunMode::Activate);
+    assert_eq!(
+        driven.settle(),
+        (RunMode::Idle, false),
+        "nothing to sleep for"
+    );
+    let mut net = driven.0.remove_resource::<NetRes>().expect("the net").0;
+    let summary = drivers::run(&mut net, Mode::Concurrent, Limits::default());
+    assert!(
+        summary.is_ok_and(|summary| summary.waiting == held),
+        "the run ends there too"
+    );
+}
+
+/// Repeat Fire waits for a firing in flight in a net inside, which it did not
+/// launch, and fires what its landing enables; a Fire asked for waits for the
+/// net's own alone.
+#[test]
+fn repeat_fire_waits_for_what_is_in_flight_in_a_net_inside() {
+    use bevy::app::App;
+    use bevy::prelude::MinimalPlugins;
+    let gate = Gate::default();
+    let held = gate.clone();
+    let mut kiln = NetBuilder::new();
+    let raw = kiln.place::<u32>("Raw");
+    let fired = kiln.place::<u32>("Fired");
+    kiln.port(fired);
+    kiln.seed(raw, [1]);
+    kiln.transition(
+        "Bake",
+        (TakeArc::new(raw).named("pot"),),
+        (fired.named("baked").passing_on("pot"),),
+        move |pot: Lent<u32>| {
+            held.wait();
+            (pot.pass_on(),)
+        },
+    );
+    let mut b = NetBuilder::new();
+    let kiln = b.subnet_place("Kiln", kiln.build().expect("a kiln"));
+    b.stepping(kiln, Stepping::Passive);
+    let baked = b.port_of::<u32>(kiln, "Fired");
+    let sold = b.place::<u32>("Sold");
+    let bells = b.place::<u32>("Bells");
+    b.seed(bells, [1, 2]);
+    b.transition(
+        "Sell",
+        (TakeArc::new(baked).named("pot"),),
+        (sold.named("sold").passing_on("pot"),),
+        |pot: Lent<u32>| (pot.pass_on(),),
+    )
+    .inline();
+    b.transition(
+        "Ring",
+        (TakeArc::new(bells).named("bell"),),
+        (),
+        |_: Lent<u32>| {},
+    )
+    .inline();
+    let mut net = b.build().expect("a pottery");
+    let (returned, heard) = mpsc::channel();
+    net.wake_on_return(move || {
+        let _ = returned.send(());
+    });
+    net.subnet_scope(kiln.id(), |kiln| {
+        let bake = kiln.transition_named("Bake").expect("Bake");
+        kiln.fire(bake).expect("Bake launches").expect("named");
+    })
+    .expect("the kiln");
+    let mut app = App::new();
+    app.add_plugins(MinimalPlugins)
+        .add_plugins(crate::mirror::MirrorPlugin)
+        .insert_resource(NetRes(net))
+        .insert_resource(Pace {
+            step_tween: Duration::ZERO,
+            activate_tween: Duration::ZERO,
+        });
+    app.update();
+    let count = |app: &App, place| app.world().resource::<NetRes>().0.count(place);
+    app.world_mut().resource_mut::<Stepper>().request_fire();
+    for _ in 0..6 {
+        app.update();
+    }
+    assert_eq!(count(&app, bells.id()), 1, "a Fire goes, Bake in flight");
+
+    *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
+    for _ in 0..6 {
+        app.update();
+    }
+    assert_eq!(count(&app, bells.id()), 1, "Repeat Fire waits for Bake");
+    assert_eq!(*app.world().resource::<RunMode>(), RunMode::RepeatFire);
+    gate.open();
+    heard
+        .recv_timeout(PATIENCE)
+        .expect("Bake's function returns");
+    for _ in 0..40 {
+        app.update();
+    }
+    assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle, "at rest");
+    assert_eq!(count(&app, bells.id()), 0, "Ring fired");
+    assert_eq!(count(&app, sold.id()), 1, "and what Bake's landing enabled");
 }

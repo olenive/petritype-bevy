@@ -26,7 +26,8 @@ Follows petritype-rs and petritype past 0.5.0 and 0.7.0: protocol version 4, asy
 - **Async transition functions run** on the executor the program gave the net, or on Bevy's async compute task pool for a net with none; a launch no executor takes, or a wait that would block, is refused and said.
 - **A net in process says its refusals, failed firings and waits in the words a runner sends**, each net named as the wire names it (`net "Ship" (nested_id 9)`), itself `the net in process`. A function abandoned around the net asked, beside it or in a net it replaced is said to be `(outside this net and the nets inside it)`.
 - **An abandoned function that went wrong as it ended is shown as a fault**, first on the status line for a moment, and the status line, tooltip and inspector say which function failed.
-- **Activate waits and wakes where the library's run does**: on a clock that moves it sleeps for what is due, and it goes idle only with nothing in flight in any net of the tree.
+- **Activate waits and wakes where the library's run does**: on a clock that moves it sleeps for what is due, but not for what a firing holds back; it goes idle only with nothing in flight in any net of the tree; and beside an abandoned function whose transition a failure switches off it stays on and waits for the return, its button lit there for a remote net too.
+- **Repeat Fire on a net in process waits for what is in flight in any net inside it**, and fires what its landing enables, where it went idle.
 - **A token travels the arc its event names**, in process, over a connection and in the history, and several back-arcs between one place and one transition are drawn apart.
 - **A remote token's value is read again** whenever a line tells a change it does not hold.
 - The inspector shows a transition's placement function, and in a page a net's row offers Descend and Panel in place of Window.

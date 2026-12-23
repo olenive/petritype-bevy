@@ -188,7 +188,8 @@ ringed in their places (`2 tokens (1 held)`). A transition function the net
 abandoned (out of time, or its firing cancelled) and that has not returned
 outlines its transition in the failure colour with `not returned` under it;
 until it returns the net launches nothing, and the controls that would
-launch are dim and say why.
+launch are dim and say why, but for Activate where a failure switches off
+every such transition: it waits for the return, as the library's run does.
 
 Under its name a transition's box has a row for each thing it declares away
 from the default, as petritype-dot's drawing has (`x3`, `batch 5..10`,

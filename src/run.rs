@@ -25,7 +25,8 @@
 //!   limit counts from the launch until the transition function returns, so
 //!   the animation does not use it.
 //! - **Repeat Fire** ([`RunMode::RepeatFire`]) is for watching: Fire, again
-//!   and again, each once the last is drawn.
+//!   and again, each once the last is drawn and nothing is in flight in the
+//!   net or any net inside it.
 //! - **Activate** ([`RunMode::Activate`]) is for running. Every frame it
 //!   fires the net's choice as a step does, and when that is a firing of
 //!   the net's own, launches a maximal step of the net's own transitions
@@ -785,7 +786,7 @@ pub(crate) fn catch_up(
 /// Whether Activate, on a net in process, sleeps where the library's run
 /// sleeps: nothing can launch, nothing is in flight in the net or any net
 /// inside it, and on a clock that moves something a run wakes for is due
-/// later ([`waits_for_moving_clock`]), a firing reserved beside it or not.
+/// later ([`sleeps_for_the_clock`]), a firing reserved beside it or not.
 /// Meanwhile no frame is asked for it
 /// ([`DrawOnChangePlugin`](crate::DrawOnChangePlugin) wakes at the clock's
 /// next due instant, that one or sooner).
@@ -804,7 +805,10 @@ pub(crate) struct ClockSleep(pub(crate) bool);
 /// net-time deadline of a firing between tries, a passive place's net
 /// included for those. There it carries on as the run does: the frame's
 /// [`catch_up`] launches the tries due and fails what is out of time, and
-/// Activate fires what that enables.
+/// Activate fires what that enables. And beside a function the engine
+/// abandoned, which keeps the net from launching, it stays on and waits for
+/// the return, as the run does, where the transition of every such function
+/// is one a failure switches off ([`Net::function_ending_runs`]).
 ///
 /// A firing inside is launched and landed in the one call, and is that
 /// frame's. The maximal step's members are those firable when it starts,
@@ -824,6 +828,12 @@ pub(crate) fn activate(
     mut sleep: ResMut<ClockSleep>,
 ) {
     if *mode != RunMode::Activate {
+        sleep.0 = false;
+        return;
+    }
+    // The catch-up of the frame it returns in tells the return, and the net
+    // launches again.
+    if net.0.function_still_running().is_some() && net.0.function_ending_runs().is_none() {
         sleep.0 = false;
         return;
     }
@@ -849,7 +859,7 @@ pub(crate) fn activate(
         // status line says so.
         Ok(None) => {
             let in_flight = net.0.in_flight_summary().in_flight > 0;
-            sleep.0 = !in_flight && waits_for_moving_clock(&net.0);
+            sleep.0 = !in_flight && sleeps_for_the_clock(&net.0);
             if !in_flight && !sleep.0 {
                 *mode = RunMode::Idle;
             }
@@ -887,7 +897,8 @@ pub(crate) fn activate(
 }
 
 /// Fire, Step and Repeat Fire: one phase of the [`Stepper`] per frame at
-/// most. A launch refused, or a guard, a filter or a priority function
+/// most. Fire and Step wait for the net's own firings in flight, Repeat Fire
+/// for those of every net inside as well. A launch refused, or a guard, a filter or a priority function
 /// that panics ([`caught`]), is said on the status line and stops Repeat
 /// Fire.
 #[allow(clippy::too_many_arguments)]
@@ -908,8 +919,15 @@ pub(crate) fn step(
                 return;
             };
             // One Fire or Step at a time: wait out the animation, and
-            // anything Activate left in the air.
-            if !animating.is_empty() || !net.0.in_flight().is_empty() {
+            // anything Activate left in the air. Repeat Fire waits for what
+            // is in flight in a net inside too, whose landing may let the
+            // net fire again, where it would else find nothing and stop.
+            let in_flight = if *mode == RunMode::RepeatFire {
+                net.0.in_flight_summary().in_flight > 0
+            } else {
+                !net.0.in_flight().is_empty()
+            };
+            if !animating.is_empty() || in_flight {
                 return;
             }
             if !stepper.rest.is_zero() {
@@ -1116,18 +1134,17 @@ pub(crate) fn move_clock(
     }
 }
 
-/// Whether the net waits for a clock that moves: on the real clock or a
-/// simulated one at a rate above 0, a run of it at rest would sleep for
-/// what is due later ([`Net::waiting`] says the clock, or a launch with the
-/// clock beside it, [`local_waiting`](crate::reader::local_waiting)). Not
-/// at rest, since what it waits for comes by itself.
-pub(crate) fn waits_for_moving_clock(net: &Net) -> bool {
+/// Whether a run of the net at rest would sleep for its clock: on the real
+/// clock or a simulated one at a rate above 0, with something a run wakes
+/// for due later ([`Net::due_later`], which the library's run and the
+/// runner's go by), a firing reserved beside it or not. What has come due in
+/// a net a firing holds is no such thing, since the clock brings nothing
+/// about there: the run ends, saying it waits for it. A guard that panics as
+/// the net is asked says so where the net next chooses.
+pub(crate) fn sleeps_for_the_clock(net: &Net) -> bool {
+    let due_later = std::panic::AssertUnwindSafe(|| net.due_later());
     net.clock_rate() != Some(0.0)
-        && match crate::reader::local_waiting(net) {
-            Some(petritype::Waiting::Clock(_)) => true,
-            Some(petritype::Waiting::Launch(launch)) => launch.clock.is_some(),
-            _ => false,
-        }
+        && std::panic::catch_unwind(due_later).is_ok_and(|due| due.is_some())
 }
 
 /// A launch of the net's choice that the net refused, which it would

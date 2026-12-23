@@ -1244,8 +1244,12 @@ impl BarActions<'_> {
         // While a function the engine abandoned has not returned, the net
         // launches nothing: Fire, Step, Repeat Fire and Activate are dim and
         // start nothing a refusal would answer, though a mode on is still
-        // turned off.
+        // turned off. Activate starts where a run waits for the return.
         let refusing = self.abandoned.as_deref().is_some_and(Abandoned::refusing);
+        let refusing_a_run = self
+            .abandoned
+            .as_deref()
+            .is_some_and(Abandoned::refusing_a_run);
         match button {
             // Only while idle, and a press during a Fire or a Step is
             // dropped rather than queued (`request_fire` and `request_step`
@@ -1258,7 +1262,7 @@ impl BarActions<'_> {
             }
             ControlButton::Fire | ControlButton::Step => {}
             ControlButton::RepeatFire if refusing && *self.mode != RunMode::RepeatFire => {}
-            ControlButton::Activate if refusing && *self.mode != RunMode::Activate => {}
+            ControlButton::Activate if refusing_a_run && *self.mode != RunMode::Activate => {}
             ControlButton::RepeatFire => toggle(&mut self.mode, RunMode::RepeatFire),
             ControlButton::Activate => toggle(&mut self.mode, RunMode::Activate),
             // When Reset is off the reset system ignores the request.
@@ -1665,11 +1669,11 @@ fn style_buttons(
         let dim = match button {
             ControlButton::Reset => reset_off,
             // The net launches nothing while a function it abandoned has not
-            // returned.
-            ControlButton::Fire
-            | ControlButton::Step
-            | ControlButton::RepeatFire
-            | ControlButton::Activate => abandoned.refusing(),
+            // returned, and a run waits for some.
+            ControlButton::Fire | ControlButton::Step | ControlButton::RepeatFire => {
+                abandoned.refusing()
+            }
+            ControlButton::Activate => abandoned.refusing_a_run(),
             ControlButton::PanelUp => panel.at_root(),
             ControlButton::Descend | ControlButton::Window => !nest_on,
             _ => history_blocker(*button, &history).is_some(),
@@ -2368,7 +2372,8 @@ pub(crate) const RESET_KEEPS_REFUSING: &str = "a reset does not lift this";
 /// on it for [`KEY_TIP_DELAY`], the tooltip names the key, and for a dim Reset,
 /// or a dim button of the history player ([`history_blocker`]), says why it is
 /// dim on the next lines. Until a function the engine abandoned returns, Fire,
-/// Step, Repeat Fire and Activate are dim and say so as the status line does,
+/// Step and Repeat Fire, and Activate where a run would not wait for the
+/// return, are dim and say so as the status line does,
 /// and Reset says it too, and that a reset does not lift it. Moving off the
 /// button hides it at once: [`hover`] hides what no system shows.
 #[allow(clippy::too_many_arguments)]
@@ -2404,10 +2409,8 @@ fn key_tip(
         ControlButton::Reset => reset_blocker(factory.is_some(), &net.view())
             .map(str::to_string)
             .or_else(|| refused.map(|line| format!("{line}\n{RESET_KEEPS_REFUSING}"))),
-        ControlButton::Fire
-        | ControlButton::Step
-        | ControlButton::RepeatFire
-        | ControlButton::Activate => refused,
+        ControlButton::Fire | ControlButton::Step | ControlButton::RepeatFire => refused,
+        ControlButton::Activate => refused.filter(|_| abandoned.refusing_a_run()),
         ControlButton::PanelUp => panel
             .as_deref()
             .is_none_or(SidePanel::at_root)
@@ -6459,6 +6462,57 @@ mod tests {
         dry.real_time_limit(limit);
         set(&mut dry);
         b.build().expect("the net builds")
+    }
+
+    /// Beside an abandoned function whose transition a failure switched off,
+    /// which a run waits for, Activate is lit, says nothing of a refusal and
+    /// turns on and stays on until the function has returned, when it finds
+    /// nothing to fire; Fire, Step and Repeat Fire stay dim and start
+    /// nothing. The status line says the function has not returned all the
+    /// while.
+    #[test]
+    fn activate_is_lit_beside_an_abandoned_function_a_run_waits_for() {
+        use crate::run::Executor;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gate = Arc::new(AtomicBool::new(false));
+        let net = held_drying_with(millis(20), &gate, |dry| {
+            dry.switched_off_when_failed(true);
+        });
+        let mut app = bar_app_on_net(net, ViewMode::Interactive);
+        app.insert_resource(Executor::Threads);
+        let mut window = Window::default();
+        window.set_cursor_position(Some(Vec2::new(100.0, 20.0)));
+        app.world_mut().spawn((window, PrimaryWindow));
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        update_until(&mut app, "the time-out", |app| counts_of(app).failed == 1);
+        app.update();
+        let dim = Theme::default().palette().button_idle.with_alpha(DIM);
+        for button in [
+            ControlButton::Fire,
+            ControlButton::Step,
+            ControlButton::RepeatFire,
+        ] {
+            assert_eq!(colour_of(&mut app, button), dim, "{button:?}");
+            click(&mut app, button);
+            assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle);
+        }
+        assert_ne!(colour_of(&mut app, ControlButton::Activate), dim, "lit");
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(millis(100)));
+        rest_on(&mut app, Some(ControlButton::Activate), 5);
+        assert_eq!(tip(&mut app), None, "nothing to say of it");
+        rest_on(&mut app, None, 1);
+        click(&mut app, ControlButton::Activate);
+        for _ in 0..5 {
+            app.update();
+            assert_eq!(*app.world().resource::<RunMode>(), RunMode::Activate);
+            assert!(first_said(&mut app).starts_with("launches refused: Dry ran out of time"));
+        }
+        gate.store(true, Ordering::SeqCst);
+        update_until(&mut app, "the function's return", |app| {
+            *app.world().resource::<RunMode>() == RunMode::Idle
+        });
+        assert!(abandoned_of(&app).is_empty(), "returned");
     }
 
     /// What the status line says first, up to its first gap.
