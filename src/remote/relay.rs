@@ -895,11 +895,19 @@ impl Request {
         }
         let parsed: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         let line = match (parsed["reason"].as_str(), parsed["detail"].as_str()) {
-            // A protocol error, or one of the control plane's own refusals,
-            // which use the same shape.
-            (Some(reason), Some(detail)) => error_line(id, reason, detail),
-            (Some(reason), None) => error_line(id, reason, &status_line(status, body)),
-            _ => status_error_line(id, status, &status_line(status, body)),
+            // A protocol error, with its `data` where it has one (protocol
+            // §9), or one of the control plane's own refusals, which use the
+            // same shape.
+            (Some(reason), detail) => {
+                let status_said = status_line(status, body);
+                let message = detail.unwrap_or(&status_said);
+                let mut error = json!({ "code": reason, "message": message });
+                if let Some(data) = parsed.get("data").filter(|data| !data.is_null()) {
+                    error["data"] = data.clone();
+                }
+                json!({ "id": id, "error": error }).to_string()
+            }
+            (None, _) => status_error_line(id, status, &status_line(status, body)),
         };
         Ok(Incoming::Line(line))
     }
@@ -2368,6 +2376,24 @@ mod tests {
         assert_eq!(
             error_of("get_state", 504, &json!({"detail": "Gateway Timeout"}))["code"],
             "http_504"
+        );
+    }
+
+    /// An error's `data` comes through the relay as the net wrote it
+    /// (protocol §9), and an answer without one has none.
+    #[test]
+    fn an_errors_data_is_kept() {
+        let data = json!({"key": "crates", "place": "Bays", "token": "3"});
+        let mut body = json!({"detail": "no crates to count", "reason": "key_failed",
+                              "data": data});
+        assert_eq!(
+            error_of("step", 409, &body),
+            json!({"code": "key_failed", "message": "no crates to count", "data": data})
+        );
+        body["data"] = Value::Null;
+        assert_eq!(
+            error_of("step", 409, &body),
+            json!({"code": "key_failed", "message": "no crates to count"})
         );
     }
 

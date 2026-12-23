@@ -1976,6 +1976,18 @@ mod tests {
         );
         app.update();
         assert_eq!(note(&app).as_deref(), Some("+ Car: a name, please"));
+        // A press that was done and failed a key: the key, by its fields.
+        press(&mut app, LegendWidget::Press(0));
+        let (id, _, _) = handle.sent_requests().pop().expect("a press");
+        handle.take_sent();
+        let data = json!({"key": "colour", "place": "Light", "token": "1"});
+        let error = json!({"code": "key_failed", "message": "no colour", "data": data});
+        handle.push(json!({"id": id, "error": error}).to_string());
+        app.update();
+        assert_eq!(
+            note(&app).as_deref(),
+            Some("Change: key colour of token 1 at Light failed")
+        );
         // Gone after three seconds.
         for _ in 0..31 {
             app.update();

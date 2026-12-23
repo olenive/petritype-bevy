@@ -48,6 +48,7 @@ use petritype::{
 
 use crate::mirror::NetRes;
 use crate::pane::OuterNotes;
+use crate::remote::wire::{ErrorBody, may_stand};
 use crate::view::{Departing, InPane, PlaceFlash, PlaceState, PlaceView, TakenBy, Tween};
 
 /// What the app is doing with the net.
@@ -1133,12 +1134,16 @@ pub(crate) fn waits_for_moving_clock(net: &Net) -> bool {
 /// refuse again next frame, so the mode stops, as a runner's running net
 /// stops. Every refusal of `net` is said on the status line in the
 /// library's words as a runner sends them ([`refusal`](crate::said::refusal)),
-/// and logged after `what`: one that refuses every launch
-/// ([`refuses_every_launch`]) as news, any other, a choice the net cannot
-/// make (`NetError::SelectionFailed`) among them, as a warning.
+/// and logged: one that refuses every launch ([`refuses_every_launch`]) as
+/// news; any other as a warning, after `what`, or, where what the call did
+/// stands or may ([`may_stand`]), a key's failure or a choice the net cannot
+/// make (`NetError::SelectionFailed`) among them, as `failed`.
 fn refused(mode: &mut RunMode, notes: &mut OuterNotes, net: &Net, error: &NetError, what: &str) {
     if refuses_every_launch(error) {
         info!("{error}");
+    } else if may_stand(crate::reader::net_code(error)) {
+        // What the call launched or landed stands.
+        warn!("failed: {error}");
     } else {
         warn!("{what}: {error}");
     }
@@ -1194,7 +1199,7 @@ pub(crate) fn without_panic<T>(
 /// runner's `net_function_failed` is ([`refused`](crate::remote::drive::refused)),
 /// and the mode stops, as a runner's running net stops.
 fn panicked(mode: &mut RunMode, notes: &mut OuterNotes, said: &str) {
-    crate::remote::drive::refused(notes, "net_function_failed", said);
+    crate::remote::drive::refused(notes, &ErrorBody::of("net_function_failed", said));
     *mode = RunMode::Idle;
 }
 

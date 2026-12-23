@@ -36,11 +36,17 @@ const SAID: &str = "a tank below empty";
 /// which the control `ring` fires; and where there is a `form`, `Sign`
 /// takes it, waiting for its launch.
 fn yard(gate: &Gate, form: bool) -> Net {
+    yard_stepping(gate, form, Stepping::Passive, false)
+}
+
+/// [`yard`], its tank's `Drain` fired by `stepping`, and run within its
+/// launch where it is `inline`.
+fn yard_stepping(gate: &Gate, form: bool, stepping: Stepping, inline: bool) -> Net {
     let gate = gate.clone();
     let mut inner = NetBuilder::new();
     let level = inner.place::<i64>("Level");
     inner.seed(level, [1]);
-    inner.transition(
+    let mut drain = inner.transition(
         "Drain",
         (TakeArc::new(level).named("level"),),
         (level.named("left"),),
@@ -49,11 +55,14 @@ fn yard(gate: &Gate, form: bool) -> Net {
             (*level - 10,)
         },
     );
+    if inline {
+        drain.inline();
+    }
     let tank = inner.build().expect("a tank");
     let mut b = NetBuilder::new();
     b.resettable();
     let tanks = b.place_nested::<Net>("Tanks");
-    b.stepping(tanks, Stepping::Passive);
+    b.stepping(tanks, stepping);
     b.key(tanks, "level", move |tank: &Net| {
         let total: i64 = tank
             .tokens(level.id())
@@ -158,6 +167,19 @@ fn note(world: &World) -> Option<String> {
     notes.launch_note().map(str::to_string)
 }
 
+/// The line the status line composes of the tank's key that failed.
+const LINE: &str = "key level of token 0 at Tanks failed";
+
+/// What the status line says of the last refusal, and on its hover.
+fn said(world: &World) -> (String, String) {
+    let notes = world.resource::<OuterNotes>();
+    let said = notes.launch_said().expect("something is said");
+    (
+        said.line.text(),
+        said.sentence.clone().expect("the library's words"),
+    )
+}
+
 /// The catch-up of a frame lands the drain: the level stands below empty,
 /// the key's failure is said and Activate stops, as the library's run
 /// stops; the next frames have nothing to say, and the net fires.
@@ -169,8 +191,9 @@ fn a_catch_up_whose_landing_fails_a_key_says_so_and_stops_the_mode() {
         .expect("the catch-up does not stop the viewer");
     assert_eq!(level(net(&world)), -9, "the landing stands");
     assert_eq!(*world.resource::<RunMode>(), RunMode::Idle);
-    let said = note(&world).expect("the failure is said");
-    assert!(said.contains(SAID) && said.contains("Tanks"), "{said}");
+    let (line, words) = said(&world);
+    assert_eq!(line, LINE);
+    assert!(words.contains(SAID) && words.contains("Tanks"), "{words}");
 
     world.insert_resource(OuterNotes::default());
     world.run_system_once(catch_up).expect("the next frame");
@@ -188,8 +211,9 @@ fn a_launch_that_lands_a_failing_key_says_so_and_stands() {
     world.run_system_once(activate).expect("Activate runs");
     assert_eq!((level(net(&world)), bells(net(&world))), (-9, 0));
     assert_eq!(*world.resource::<RunMode>(), RunMode::Idle);
-    let said = note(&world).expect("the failure is said");
-    assert!(said.contains(SAID), "{said}");
+    let (line, words) = said(&world);
+    assert_eq!(line, LINE);
+    assert!(words.contains(SAID), "{words}");
 }
 
 /// A press that lands it is answered `key_failed`, its firing standing,
@@ -202,6 +226,8 @@ fn a_press_or_an_inspectors_launch_that_lands_a_failing_key_is_answered_key_fail
         .expect("the press runs")
         .expect("answered at once");
     assert_eq!(answer.status, PressStatus::Error("key_failed".to_string()));
+    let line = answer.line.as_ref().map(crate::marked::Marked::text);
+    assert_eq!(line.as_deref(), Some(LINE));
     assert!(
         answer.reason.is_some_and(|reason| reason.contains(SAID)),
         "in the library's words"
@@ -213,8 +239,60 @@ fn a_press_or_an_inspectors_launch_that_lands_a_failing_key_is_answered_key_fail
     let mut world = self::world(waiting, RunMode::Idle);
     let refused = launch(&mut world, sign).expect("the key's failure");
     assert_eq!(refused.code, "key_failed");
+    let line = refused.line.as_ref().map(crate::marked::Marked::text);
+    assert_eq!(line.as_deref(), Some(LINE));
     assert!(refused.message.contains(SAID), "{}", refused.message);
     assert_eq!(net(&world).firings_reserved().len(), 0, "launched");
+}
+
+/// The same key's failure is said in the same line whether the net is in
+/// process or served by the Rust runner, whose answer names the key: as the
+/// answer to a Fire that lands `Drain`, and to the inspector's launch of
+/// `Sign`, which lands it first; a running net stops on it, and the log
+/// names the key.
+#[test]
+fn a_key_that_fails_is_said_alike_in_process_and_from_the_runner() {
+    use crate::remote::testing::live_carrying;
+    use crate::remote::{Outcome, RemoteNet};
+    use serde_json::json;
+    let quick = || yard_stepping(&Gate::opened(), false, Stepping::InnerFirst, true);
+    let mut world = world(quick(), RunMode::Idle);
+    let fired = crate::run::without_panic(|| world.resource_mut::<NetRes>().0.fire(None));
+    let Ok(Err(error)) = fired else {
+        panic!("the key fails: {fired:?}");
+    };
+    let here = crate::marked::refusal_said(net(&world), net(&world), &error);
+    assert_eq!(here.line.text(), LINE);
+
+    let live = || {
+        let build = move |_: &petritype_runner::Params| Ok(quick());
+        live_carrying(vec![petritype_runner::NetEntry::new("yard", build)], "yard")
+    };
+    let outcomes = |remote: &mut RemoteNet, method: &str| {
+        remote.request(method, json!({})).expect("sent");
+        for _ in 0..3 {
+            remote.pump();
+        }
+        remote.take_outcomes(|_| true)
+    };
+    let mut remote = live();
+    let answered = outcomes(&mut remote, "fire");
+    let [Outcome::LaunchError(error)] = answered.as_slice() else {
+        panic!("{answered:?}");
+    };
+    assert_eq!(error.code, "key_failed");
+    let line = crate::marked::error_line(error).expect("its fields read");
+    assert_eq!(line, here.line, "the same line, marked alike");
+    assert!(error.message.contains(SAID), "{error}");
+
+    let stopped = outcomes(&mut live(), "start");
+    let [Outcome::ExecutionStopped { reason }] = stopped.as_slice() else {
+        panic!("{stopped:?}");
+    };
+    assert!(
+        reason.starts_with(&format!("key_failed: {LINE}: ")) && reason.contains(SAID),
+        "{reason}"
+    );
 }
 
 fn launch(world: &mut World, transition: TransitionId) -> Option<crate::reader::LaunchRefused> {

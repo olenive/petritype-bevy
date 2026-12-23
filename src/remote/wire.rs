@@ -50,19 +50,126 @@ pub(crate) enum Line {
     Notification(Notification),
 }
 
-/// `{"message", "code"}` of an error response.
+/// `{"message", "code", "data"?}` of an error response.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub(crate) struct ErrorBody {
     /// Free text for a human.
     pub(crate) message: String,
     /// One of the protocol's closed set of codes.
     pub(crate) code: String,
+    /// What the code carries beside its message, as it came: a failed
+    /// key's names ([`key`](ErrorBody::key)); absent for most codes.
+    #[serde(default)]
+    pub(crate) data: Option<Value>,
     /// Set by a relay, never by a net, on a refusal whose body carried no
     /// `reason`, which it could name only by its HTTP status
     /// (`http_<status>`): the word of the server or of something in front
     /// of it, not of the net (DESIGN §3.4).
     #[serde(default)]
     pub(crate) by_status: bool,
+    /// Set by the connection, never by a net, on the answer to a request
+    /// that waited for its firings: one refused a thread or an executor for
+    /// a later try has launched already (protocol §6.3).
+    #[serde(skip)]
+    pub(crate) waited: bool,
+}
+
+/// The code of an error whose request's change was made, or whose firings
+/// ended, where a key of a token could not be worked out again (protocol
+/// §13.1).
+pub(crate) const KEY_FAILED: &str = "key_failed";
+
+/// Whether an error of `code` leaves the change its request made, or what
+/// it launched, standing, or may: the net's own code failed after it
+/// (`key_failed`, `net_function_failed`), or something else did
+/// (`internal`), and what was done is told by its own lines (protocol §3).
+/// Any other code is a refusal, which changed nothing.
+pub(crate) fn may_stand(code: &str) -> bool {
+    matches!(code, KEY_FAILED | "net_function_failed" | "internal")
+}
+
+impl ErrorBody {
+    /// An error the viewer words itself, or a net in process's by the
+    /// protocol's code for it.
+    pub(crate) fn of(code: &str, message: impl Into<String>) -> Self {
+        ErrorBody {
+            message: message.into(),
+            code: code.to_string(),
+            ..ErrorBody::default()
+        }
+    }
+
+    /// Whether what the request asked for may have been done, all or in
+    /// part ([`may_stand`]): then it is no refusal, and is not called one.
+    pub(crate) fn may_stand(&self) -> bool {
+        may_stand(&self.code)
+            || self.waited && matches!(self.code.as_str(), "thread_unavailable" | "no_spawner")
+    }
+
+    /// What became of the request, for the log: `refused`, or `failed`
+    /// where what it asked for may have been done.
+    pub(crate) fn became(&self) -> &'static str {
+        if self.may_stand() {
+            "failed"
+        } else {
+            "refused"
+        }
+    }
+
+    /// The key that failed, for `key_failed`.
+    pub(crate) fn key(&self) -> Option<KeyFailure> {
+        (self.code == KEY_FAILED).then_some(())?;
+        serde_json::from_value(self.data.clone()?).ok()
+    }
+
+    /// What an error of its code lacks that the protocol always sends with
+    /// it, or `None`: `key_failed` its `data` (§13.1).
+    fn lacks(&self) -> Option<String> {
+        if self.code != KEY_FAILED {
+            return None;
+        }
+        key_data_lacks(self.data.as_ref(), "`code: \"key_failed\"`")
+    }
+}
+
+/// The key of a token that could not be worked out again as a net the token
+/// carries changed (protocol §13.1): `{key, place, token, path?,
+/// nested_id?}`, the same in an error's `data` and in a stop's.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct KeyFailure {
+    /// The key.
+    pub(crate) key: String,
+    /// The place the token rests in.
+    pub(crate) place: String,
+    /// The token's id.
+    pub(crate) token: String,
+    /// The way down to the place's net; absent for the loaded net.
+    #[serde(default, deserialize_with = "some_path")]
+    pub(crate) path: Option<Vec<PathStep>>,
+    /// That net's nested id; absent for the loaded net.
+    #[serde(default)]
+    pub(crate) nested_id: Option<String>,
+}
+
+/// Reads a stop's `data` as the key it names; any other `data` as none,
+/// since one that must name a key and does not has refused the line before
+/// ([`notification_lacks`]).
+fn key_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<KeyFailure>, D::Error> {
+    let data = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(data).ok())
+}
+
+/// What `data`, sent with `given`, lacks of a key's failure
+/// ([`KeyFailure`]), or `None`.
+fn key_data_lacks(data: Option<&Value>, given: &str) -> Option<String> {
+    let Some(data) = data.filter(|data| !data.is_null()) else {
+        return Some(format!(
+            "missing field `data`, which the protocol always sends with {given}"
+        ));
+    };
+    KeyFailure::deserialize(data)
+        .err()
+        .map(|error| format!("the `data` sent with {given} could not be read: {error}"))
 }
 
 impl fmt::Display for ErrorBody {
@@ -91,17 +198,18 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
     };
     if let Some(Value::String(id)) = object.remove("id") {
         // A response always carries `result` or `error`, and an error its
-        // `message` and `code` (protocol §3): one that does not is refused
-        // as an error, naming what it lacks.
-        let unreadable = |why: String| ErrorBody {
-            message: why,
-            code: "internal".into(),
-            by_status: false,
-        };
+        // `message` and `code` (protocol §3), and `key_failed` its `data`
+        // (§13.1): one that does not is refused as an error, naming what it
+        // lacks and saying what it said.
+        let unreadable = |why: String| ErrorBody::of("internal", why);
         let outcome = match (object.remove("error"), object.remove("result")) {
-            (Some(error), _) => Err(serde_json::from_value(error).unwrap_or_else(|error| {
-                unreadable(format!("the error could not be read: {error}"))
-            })),
+            (Some(error), _) => Err(match serde_json::from_value::<ErrorBody>(error) {
+                Ok(error) => match error.lacks() {
+                    Some(why) => unreadable(format!("the error could not be read: {why}: {error}")),
+                    None => error,
+                },
+                Err(error) => unreadable(format!("the error could not be read: {error}")),
+            }),
             (None, Some(result)) => Ok(result),
             (None, None) => Err(unreadable(
                 "the response could not be read: missing field `result`".into(),
@@ -156,17 +264,20 @@ fn read_notification(method: &str, params: Value) -> Result<Option<Notification>
 
 /// The field a notification `method` lacks that the protocol always sends
 /// where the notification says it is, or `None`: what a stop whose reason
-/// is `waiting` waits for (§6.3, §7.2), which both runners send with it.
+/// is `waiting` waits for (§6.3, §7.2), and the `data` that names the key of
+/// one whose reason is `key_failed` (§13.1), which both runners send.
 fn notification_lacks(method: &str, params: &Value) -> Option<String> {
-    (method == "execution_stopped"
-        && params.get("reason").and_then(Value::as_str) == Some(WAITING_REASON)
-        && params.get("waiting").is_none_or(Value::is_null))
-    .then(|| {
-        format!(
+    if method != "execution_stopped" {
+        return None;
+    }
+    match params.get("reason").and_then(Value::as_str) {
+        Some(WAITING_REASON) if params.get("waiting").is_none_or(Value::is_null) => Some(format!(
             "missing field `waiting`, which the protocol always sends with `reason: \
              {WAITING_REASON:?}`"
-        )
-    })
+        )),
+        Some(KEY_FAILED) => key_data_lacks(params.get("data"), "`reason: \"key_failed\"`"),
+        _ => None,
+    }
 }
 
 /// The reason of an `execution_stopped` whose run stopped at rest with
@@ -3547,12 +3658,18 @@ pub(crate) enum Notification {
         /// The failure's text.
         #[serde(default)]
         message: Option<String>,
-        /// For `"waiting"` on the clock, the earliest instant anything is
+        /// For `"key_failed"`, the key, always sent then
+        /// ([`notification_lacks`]).
+        #[serde(default, deserialize_with = "key_data")]
+        data: Option<KeyFailure>,
+        /// Beside a wait for the clock, the earliest instant anything is
         /// due in the loaded net's tree.
         #[serde(default)]
         next_due: Option<String>,
         /// For `"waiting"`, what it waits for, always sent then
-        /// ([`notification_lacks`]).
+        /// ([`notification_lacks`]); for `"until_reached"`, what was due by
+        /// then and had not launched, where a turn more, or a landing, could
+        /// let it launch.
         #[serde(default, deserialize_with = "checked_boxed")]
         waiting: Option<Box<Waiting>>,
         /// The version now.
@@ -7053,6 +7170,83 @@ mod tests {
         };
         assert_eq!(id, "2");
         assert_eq!(error.to_string(), "unknown_net: no such net");
+    }
+
+    /// A key that failed is named by the same object in an answer's error
+    /// and in a stop (protocol §13.1): read by its fields, in a net inside
+    /// too; and one that lacks it, or one of its names, is refused naming
+    /// what is missing, the answer keeping what it said.
+    #[test]
+    fn a_failed_key_is_read_from_an_answer_and_a_stop_and_one_unnamed_is_refused() {
+        let whole = json!({"key": "crates", "place": "Bays", "token": "3",
+                           "path": [{"place": "Yards", "token": "1", "net": ""}],
+                           "nested_id": "7"});
+        let expected = KeyFailure {
+            key: "crates".into(),
+            place: "Bays".into(),
+            token: "3".into(),
+            path: Some(vec![PathStep::token("Yards", "1", "")]),
+            nested_id: Some("7".into()),
+        };
+        let answered = |data: Option<&Value>| {
+            let mut error = json!({"code": "key_failed", "message": "no crates to count"});
+            if let Some(data) = data {
+                error["data"] = data.clone();
+            }
+            match parse_line(&json!({"id": "2", "error": error}).to_string()) {
+                Some(Line::Response {
+                    outcome: Err(error),
+                    ..
+                }) => error,
+                other => panic!("not an error: {other:?}"),
+            }
+        };
+        let stopped = |data: Option<&Value>| {
+            let mut params = json!({"reason": "key_failed", "error_type": "KeyRefused",
+                                    "message": "no crates to count", "marking_stamp": 5,
+                                    "running": false, "running_stamp": 2});
+            if let Some(data) = data {
+                params["data"] = data.clone();
+            }
+            read_notification("execution_stopped", params)
+        };
+        let error = answered(Some(&whole));
+        assert_eq!(error.key().as_ref(), Some(&expected));
+        assert_eq!(error.data.as_ref(), Some(&whole), "kept as it came");
+        assert!(matches!(
+            stopped(Some(&whole)),
+            Ok(Some(Notification::ExecutionStopped { data: Some(data), .. })) if data == expected
+        ));
+        let mut here = whole.clone();
+        for field in ["path", "nested_id"] {
+            here.as_object_mut().expect("an object").remove(field);
+        }
+        assert!(answered(Some(&here)).key().is_some(), "the loaded net's");
+
+        let mut lacking: Vec<(Option<Value>, &str)> =
+            vec![(None, "`data`"), (Some(Value::Null), "`data`")];
+        for field in ["key", "place", "token"] {
+            let mut bare = whole.clone();
+            bare.as_object_mut().expect("an object").remove(field);
+            lacking.push((Some(bare), field));
+        }
+        for (data, named) in lacking {
+            let error = answered(data.as_ref());
+            assert_eq!(error.code, "internal", "{named}");
+            for said in [named, "key_failed: no crates to count"] {
+                assert!(error.message.contains(said), "{said}: {error}");
+            }
+            let refused = stopped(data.as_ref()).expect_err("refused");
+            assert!(refused.contains(named), "{refused}");
+        }
+        // Any other error's `data` is kept, and any other stop needs none.
+        let line = json!({"id": "2", "error": {"code": "overtaken", "message": "late",
+                                               "data": {"last_applied": 6}}});
+        assert!(matches!(
+            parse_line(&line.to_string()),
+            Some(Line::Response { outcome: Err(error), .. })
+                if error.data == Some(json!({"last_applied": 6})) && error.key().is_none()
+        ));
     }
 
     #[test]

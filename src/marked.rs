@@ -631,8 +631,10 @@ fn holder_said(holder: &HolderTold, here: &[PathStep]) -> Marked {
 
 /// Why `asked`, a net of the tree `outer` heads, refused a launch, a fire
 /// or a step, composed from the refusal's fields: for the refusals that say
-/// why a transition cannot launch now. `None` for any other, which is shown
-/// in the library's words, and where a way down leads to no net.
+/// why a transition cannot launch now, and for a key that failed as what the
+/// call did changed a net its token carries, which is no refusal. `None` for
+/// any other, which is shown in the library's words, and where a way down
+/// leads to no net.
 pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option<Marked> {
     let way = |path: &[petritype::PathStep]| crate::said::wire_path(asked, path);
     Some(match error {
@@ -825,6 +827,14 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
             .plain(" could not ")
             .term("launch")
             .plain(": no executor took its async transition function"),
+        // Of a token at rest: what the call did stands. One refused as it
+        // would land is the library's to word.
+        NetError::KeyRefused(refused) => key_failed(
+            refused.key,
+            &refused.token?.get().to_string(),
+            &refused.name,
+            where_said(&way(&refused.path)?),
+        ),
         _ => return None,
     })
 }
@@ -849,6 +859,38 @@ pub(crate) fn refusal_said(outer: &Net, asked: &Net, error: &NetError) -> Said {
         refusal_line(outer, asked, error),
         crate::said::refusal(outer, asked, error),
     )
+}
+
+/// What the status line says of an answer that is an error, from its
+/// fields where the code gives them, the runner's words on the hover: a key
+/// that failed ([`key_failed`]); the words as they are for any other.
+pub(crate) fn error_line(error: &wire::ErrorBody) -> Option<Marked> {
+    error.key().map(|failed| key_line(&failed))
+}
+
+/// The key a runner says failed ([`key_failed`]), its net by the way down to
+/// it, or by its nested id where the way does not read.
+pub(crate) fn key_line(failed: &wire::KeyFailure) -> Marked {
+    let net = match (&failed.path, &failed.nested_id) {
+        (Some(path), _) => where_said(path),
+        (None, Some(nested_id)) => {
+            Marked::default().plain(format!(" (in the net with nested_id {nested_id})"))
+        }
+        (None, None) => Marked::default(),
+    };
+    key_failed(&failed.key, &failed.token, &failed.place, net)
+}
+
+/// A key of a token that could not be worked out again as a net the token
+/// carries changed: `key crates of token 3 at Bays failed`, and `net`, where
+/// that is. The change stands, and the token rests without keys.
+fn key_failed(key: &str, token: &str, place: &str, net: Marked) -> Marked {
+    Marked::of_plain("key ")
+        .name(key)
+        .plain(format!(" of token {token} at "))
+        .name(place)
+        .plain(" failed")
+        .then(net)
 }
 
 /// Why a transition is not enabled, after its name and `is not enabled: `,

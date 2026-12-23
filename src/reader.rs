@@ -560,12 +560,14 @@ pub enum PressStatus {
     Pressed,
     /// The control chose to do nothing, and the answer says why.
     Nothing,
-    /// The press was refused, with the protocol's error code:
-    /// `unknown_control`, `invalid_params`, `internal`, or for a control
+    /// The press was answered with an error, by the protocol's code:
+    /// `unknown_control`, `invalid_params`, or for a control
     /// that fires, launches or cancels, the code of the reason its
     /// transition could not (`not_enabled`, `outranked`, `not_reserved`,
     /// `waiting_for_thread` and the others of protocol §3), the same for a
-    /// net in process.
+    /// net in process: refused, nothing done. Under `key_failed` what the
+    /// press did stands, and under `net_function_failed` and `internal` it
+    /// may; the net's own lines tell it.
     Error(String),
 }
 
@@ -582,10 +584,11 @@ pub struct PressAnswer {
     /// in process answered `pressed`, why the net refused to wait for its
     /// firing under [`Executor::Blocking`], if it did.
     pub reason: Option<String>,
-    /// For a press a net in process refused for why its transition cannot
-    /// launch now, the line the status line shows in place of `reason`,
-    /// composed from the refusal's fields
-    /// ([`refusal_line`](crate::marked::refusal_line)).
+    /// The line the status line shows in place of `reason`, composed from
+    /// the error's fields: a net in process's refusal of why the control's
+    /// transition cannot launch now
+    /// ([`refusal_line`](crate::marked::refusal_line)), or from either source
+    /// a key that failed ([`error_line`](crate::marked::error_line)).
     pub(crate) line: Option<Marked>,
 }
 
@@ -658,9 +661,11 @@ impl PressAnswer {
     }
 }
 
-/// A launch of a reservation the inspector asked for, refused
-/// ([`NetEvents::launch`]): by the net, as protocol §6.3 refuses `launch`,
-/// or by the viewer, which could not send it.
+/// A launch of a reservation the inspector asked for, answered with an
+/// error ([`NetEvents::launch`]): refused by the net, as protocol §6.3
+/// refuses `launch`, or by the viewer, which could not send it; or launched,
+/// with something that failed after it
+/// ([`may_stand`](crate::remote::wire::may_stand)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaunchRefused {
     /// The protocol's code: `not_reserved`, one a `fire` is refused with,
@@ -668,9 +673,11 @@ pub(crate) struct LaunchRefused {
     pub(crate) code: String,
     /// Why, in the net's words.
     pub(crate) message: String,
-    /// For a net in process's refusal of why the transition cannot launch
-    /// now, the line the status line shows in place of `message`, composed
-    /// from its fields ([`refusal_line`](crate::marked::refusal_line)).
+    /// The line the status line shows in place of `message`, composed from
+    /// the error's fields: a net in process's refusal of why the transition
+    /// cannot launch now ([`refusal_line`](crate::marked::refusal_line)), or
+    /// from either source a key that failed
+    /// ([`error_line`](crate::marked::error_line)).
     pub(crate) line: Option<Marked>,
 }
 
@@ -3311,7 +3318,10 @@ fn press_local(
         Ok(refused) => {
             let error = NetError::KeyRefused(refused);
             let said = crate::said::refusal(net, net, &error);
-            Box::new(PressAnswer::refused(control, net_code(&error), said))
+            Box::new(PressAnswer {
+                line: crate::marked::refusal_line(net, net, &error),
+                ..PressAnswer::refused(control, net_code(&error), said)
+            })
         }
         Err(payload) if launches => {
             let act = crate::said::press_act(control);
@@ -3719,11 +3729,12 @@ impl NetEvents<'_> {
                     control,
                     status,
                     reason,
+                    line,
                 } => Some(PressAnswer {
                     control,
                     status,
                     reason,
-                    line: None,
+                    line,
                 }),
                 _ => None,
             })
@@ -3861,13 +3872,13 @@ impl NetEvents<'_> {
             return Vec::new();
         };
         remote
-            .take_outcomes(|outcome| matches!(outcome, Outcome::ReservedLaunchRefused { .. }))
+            .take_outcomes(|outcome| matches!(outcome, Outcome::ReservedLaunchError { .. }))
             .into_iter()
             .filter_map(|outcome| match outcome {
-                Outcome::ReservedLaunchRefused { code, message, .. } => Some(LaunchRefused {
-                    code,
-                    message,
-                    line: None,
+                Outcome::ReservedLaunchError { error, .. } => Some(LaunchRefused {
+                    line: crate::marked::error_line(&error),
+                    code: error.code,
+                    message: error.message,
                 }),
                 _ => None,
             })

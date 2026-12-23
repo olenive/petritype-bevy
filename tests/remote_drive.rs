@@ -1153,6 +1153,120 @@ fn an_error_answering_fire_goes_idle() {
     assert!(take_requests(&handle).is_empty());
 }
 
+/// What a key that failed is named by, beside `code: "key_failed"`.
+fn failed_key() -> Value {
+    json!({"key": "zone", "place": "Receiving", "token": "3"})
+}
+
+/// Answers `id` with an error of `code`, a key's failure with its `data`.
+fn respond_failed(handle: &ScriptedHandle, id: &str, code: &str) {
+    let mut error = json!({"code": code, "message": "it went wrong after the launch"});
+    if code == "key_failed" {
+        error["data"] = failed_key();
+    }
+    handle.push(json!({"id": id, "error": error}).to_string());
+}
+
+/// An answer that is an error may come after what was asked was done
+/// (protocol §3): a key that failed, the net's own code after a launch, or
+/// anything else after the change. The stepper follows the firing the lines
+/// told to its landing, though the answer names none, and Repeat Fire stops;
+/// after a refusal, which launched nothing, a firing told meanwhile is
+/// another viewer's, and is not followed.
+#[test]
+fn a_firing_launched_before_an_error_is_followed_to_its_landing() {
+    for code in [
+        "key_failed",
+        "net_function_failed",
+        "internal",
+        "not_enabled",
+    ] {
+        let follows = code != "not_enabled";
+        let (mut app, handle) = live_python();
+        pace(&mut app, Duration::from_secs(1), Duration::from_millis(100));
+        set_mode(&mut app, RunMode::RepeatFire);
+        update(&mut app);
+        let (id, _) = one_request(&handle, "fire");
+        notify(&handle, "launched", sort_launched(1, 1, 1));
+        respond_failed(&handle, &id, code);
+        update(&mut app);
+        assert_eq!(mode(&app), RunMode::Idle, "{code}");
+        update(&mut app);
+        update(&mut app);
+        let expected = if follows {
+            FirePhase::Absorbing(SORT)
+        } else {
+            FirePhase::Ready
+        };
+        assert_eq!(fire_phase(&app), expected, "{code}");
+        notify(&handle, "landed", sort_landed(2, 1, 8, 1));
+        let mut seen = Vec::new();
+        run_until(&mut app, 60, &mut seen, |app| {
+            fire_phase(app) == FirePhase::Ready
+        });
+        assert_eq!(
+            seen.contains(&FirePhase::Settling(SORT)),
+            follows,
+            "{code}: {seen:?}"
+        );
+        assert_eq!(mode(&app), RunMode::Idle, "{code}");
+        assert!(take_requests(&handle).is_empty(), "{code}: nothing more");
+    }
+}
+
+/// An error after which nothing was told launched leaves the controls free.
+#[test]
+fn an_error_with_no_launch_told_leaves_the_stepper_ready() {
+    let (mut app, handle) = live_python();
+    request_step(&mut app);
+    update(&mut app);
+    let (id, _) = one_request(&handle, "step");
+    respond_failed(&handle, &id, "net_function_failed");
+    let mut seen = Vec::new();
+    run_until(&mut app, 4, &mut seen, |app| {
+        fire_phase(app) == FirePhase::Ready
+    });
+    request_fire(&mut app);
+    update(&mut app);
+    one_request(&handle, "fire");
+}
+
+/// A `start` answered with an error after it was made leaves the net
+/// running: Activate stays on until the stop, which a run may put after
+/// answers and lines of its own, each saying `running: true`.
+#[test]
+fn a_start_that_failed_and_left_the_net_running_keeps_activate_until_the_stop() {
+    let (mut app, handle) = live_python();
+    set_mode(&mut app, RunMode::Activate);
+    update(&mut app);
+    let (id, _) = one_request(&handle, "start");
+    let mut launched = sort_launched(1, 1, 1);
+    launched["running"] = json!(true);
+    launched["running_stamp"] = json!(1);
+    notify(&handle, "launched", launched);
+    respond_failed(&handle, &id, "internal");
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(mode(&app), RunMode::Activate, "the net runs");
+    let mut landed = sort_landed(2, 1, 8, 1);
+    landed["running"] = json!(true);
+    landed["running_stamp"] = json!(1);
+    notify(&handle, "landed", landed);
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(mode(&app), RunMode::Activate, "before the stop");
+    notify(
+        &handle,
+        "execution_stopped",
+        json!({"reason": "key_failed", "error_type": "KeyRefused", "message": "no zone",
+               "data": failed_key(), "marking_stamp": 2, "running": false, "running_stamp": 2}),
+    );
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(mode(&app), RunMode::Idle);
+    assert!(take_requests(&handle).is_empty(), "nothing to stop");
+}
+
 #[test]
 fn a_step_before_the_connection_is_live_sends_nothing() {
     let (mut app, handle) = scripted(Some("parcel-distribution"));
@@ -2013,6 +2127,103 @@ fn a_heartbeat_that_disagrees_with_the_mirror_reads_the_state_again() {
     update(&mut app);
     let (_, params) = one_request(&handle, "get_state");
     assert_eq!(params.get("nested_id"), None, "the loaded net's");
+}
+
+/// A change the net refused is noted `refused`; one answered with an error
+/// after which it stands, or may, is noted `failed` (protocol §3).
+#[test]
+fn a_change_refused_and_one_that_failed_after_it_are_noted_apart() {
+    let (mut app, handle) = live_python();
+    take_requests(&handle);
+    let mut note = |method: &str, params: Value, code: &str| {
+        remote_mut(&mut app).request(method, params).expect("sent");
+        let (id, _) = one_request(&handle, method);
+        respond_failed(&handle, &id, code);
+        update(&mut app);
+        remote(&app).log().last().map(str::to_string)
+    };
+    let words = "it went wrong after the launch";
+    for (code, became) in [
+        ("key_failed", "failed"),
+        ("net_function_failed", "failed"),
+        ("internal", "failed"),
+        ("held_by_firing", "refused"),
+        ("thread_unavailable", "refused"),
+    ] {
+        assert_eq!(
+            note("inject", json!({"place": "Receiving", "token": 4}), code),
+            Some(format!("`inject` {became}: {code}: {words}")),
+        );
+    }
+    // A request that waited for its firings may be answered so after they
+    // launched, a later try refused a thread or an executor (protocol §6.3).
+    for code in ["thread_unavailable", "no_spawner"] {
+        assert_eq!(
+            note("launch", json!({"transition": "Sort", "wait": true}), code),
+            Some(format!("`launch` failed: {code}: {words}")),
+        );
+    }
+}
+
+/// A reset's lines before its `reloaded` may be more than a `failed`
+/// (protocol §6.3): the switch of a transition whose firing it ended, an
+/// `enabled` and a key's failure, all of a net at rest; and a due try may be
+/// told after a run has stopped. Neither upsets what is drawn.
+#[test]
+fn what_comes_before_a_reload_and_after_a_stop_is_read_as_any_line() {
+    let (mut app, handle) = live_python();
+    let at = |mut params: Value, stamp: u64, running: bool, running_stamp: u64| {
+        params["marking_stamp"] = json!(stamp);
+        params["running"] = json!(running);
+        params["running_stamp"] = json!(running_stamp);
+        params
+    };
+    let mut launched = sort_launched(1, 1, 1);
+    launched["running"] = json!(true);
+    launched["running_stamp"] = json!(1);
+    notify(&handle, "launched", launched);
+    let tried = json!({"firing": 1, "transition": "Sort", "try_number": 1,
+                       "kind": "transition_function", "error": "no zone",
+                       "next_try_at": "2026-12-08T10:00:01.000Z"});
+    notify(&handle, "try_failed", at(tried, 2, true, 1));
+    let stop = json!({"reason": "until_reached"});
+    notify(&handle, "execution_stopped", at(stop, 2, false, 2));
+    let again = json!({"firing": 1, "transition": "Sort", "try_number": 2,
+                       "launched_at": "2026-12-08T10:00:01.000Z"});
+    notify(&handle, "try_launched", at(again, 3, false, 2));
+    update(&mut app);
+    assert!(!remote(&app).running());
+    assert!(
+        read(&mut app, |view| view.is_in_flight(SORT)),
+        "a due try launches once the run has stopped"
+    );
+
+    let ended = json!({"firing": 1, "transition": "Sort", "kind": "timed_out", "error": "too slow",
+                       "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}]});
+    notify(&handle, "failed", at(ended, 4, false, 2));
+    let switched = json!({"transition": "Sort", "switched_on": false});
+    notify(&handle, "switched", at(switched, 5, false, 2));
+    let idle = json!({"enabling_degree": 0, "waiting_for_free_token": false, "firable": false,
+                      "waiting_for_thread": false});
+    let enabled = json!({"transitions": {"Sort": idle}});
+    notify(&handle, "enabled", at(enabled, 5, false, 2));
+    let key = json!({"data": failed_key(), "error_type": "KeyRefused", "message": "no zone"});
+    notify(&handle, "key_failed", at(key, 5, false, 2));
+    update(&mut app);
+    assert_eq!(phase(&app), Phase::Live, "no gap");
+    assert!(!read(&mut app, |view| view.is_switched_on(SORT)));
+    take_requests(&handle);
+    let reloaded = json!({"generation": 2, "reason": "reset"});
+    notify(&handle, "reloaded", at(reloaded, 5, false, 2));
+    update(&mut app);
+    let (id, _) = one_request(&handle, "get_state");
+    let mut state = python_state(2);
+    state["marking_stamp"] = json!(5);
+    state["running_stamp"] = json!(2);
+    respond(&handle, &id, state);
+    update(&mut app);
+    assert_eq!(phase(&app), Phase::Live);
+    assert!(read(&mut app, |view| view.is_switched_on(SORT)));
 }
 
 /// A change refused because a firing holds the net it was addressed into

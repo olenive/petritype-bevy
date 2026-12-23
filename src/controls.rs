@@ -6082,6 +6082,58 @@ mod tests {
         }
     }
 
+    /// A key that failed as an answer's change was made is said from the
+    /// answer's fields, each name in the names' colour, where its net is
+    /// after it, and the runner's words on the hover; an answer whose code
+    /// has no fields is said in the runner's words.
+    #[test]
+    fn a_failed_key_is_said_from_the_answers_fields_with_its_words_on_the_hover() {
+        use crate::remote::testing::{cabin_path, live_city};
+        use serde_json::json;
+        let words = "KeyRefused: the key \"aboard\" of token 3 in place \"Door\" cannot be read";
+        for (inside, line) in [
+            (json!({}), "key aboard of token 3 at Door failed"),
+            (
+                json!({"path": cabin_path(), "nested_id": "7"}),
+                "key aboard of token 3 at Door failed (in Depot/#1/cabin)",
+            ),
+            (
+                json!({"nested_id": "7"}),
+                "key aboard of token 3 at Door failed (in the net with nested_id 7)",
+            ),
+        ] {
+            let (remote, handle) = live_city(3);
+            let mut app = bar_app_on(remote, ViewMode::Interactive);
+            handle.take_sent();
+            app.world_mut().resource_mut::<Stepper>().request_fire();
+            app.update();
+            let (id, _) = sent(&handle, "fire").expect("sent");
+            let mut data = json!({"key": "aboard", "place": "Door", "token": "3"});
+            for (name, value) in inside.as_object().expect("an object") {
+                data[name] = value.clone();
+            }
+            let error = json!({"code": "key_failed", "message": words, "data": data});
+            handle.push(json!({"id": id, "error": error}).to_string());
+            app.update();
+            app.update();
+            assert_eq!(first_said(&mut app), line);
+            let mut sentences = app.world_mut().query::<&StatusSentences>();
+            let sentences = &sentences.single(app.world()).expect("the line").0;
+            assert_eq!(sentences.as_slice(), [words]);
+            let palette = Theme::default().palette();
+            let name = marked::colour(Mark::Name, &palette);
+            let mut spans = app.world_mut().query::<(&TextSpan, &TextColor)>();
+            for named in ["aboard", "Door"] {
+                assert!(
+                    spans
+                        .iter(app.world())
+                        .any(|(span, colour)| span.0 == named && colour.0 == name),
+                    "{named}"
+                );
+            }
+        }
+    }
+
     /// [`drying`], its transition function running until `gate` opens
     /// rather than for a set time, so that a test says when it returns, on
     /// a simulated clock that stands still, so that the time it says since

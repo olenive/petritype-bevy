@@ -698,11 +698,24 @@ fn patience(method: &str) -> Duration {
 fn status_of(code: &str) -> u16 {
     match code {
         "invalid_params" | "invalid_token" => 422,
-        "not_loaded" | "not_serializable" | "encapsulated_net" => 409,
+        "not_loaded" | "not_serializable" | "encapsulated_net" | "key_failed" => 409,
         "unsupported" => 501,
         code if code.starts_with("unknown_") => 404,
         _ => 500,
     }
+}
+
+/// The runner's `error` as the route's answer (protocol §9): its status by
+/// its code, its message as `detail`, its code as `reason`, and its `data`
+/// where it has one.
+fn error_reply(error: &Value) -> Reply {
+    let code = error["code"].as_str().unwrap_or("internal");
+    let detail = error["message"].as_str().unwrap_or_default();
+    let mut body = json!({"detail": detail, "reason": code});
+    if let Some(data) = error.get("data") {
+        body["data"] = data.clone();
+    }
+    Reply::json(status_of(code), &body)
 }
 
 /// A net the account does not hold, answered as petritype-server answered
@@ -776,11 +789,7 @@ fn route(api: &Arc<Api>, request: &Recorded, path: &str) -> Reply {
     let reply = match answered {
         Ok(line) => match (line.get("result"), line.get("error")) {
             (Some(result), _) => Reply::json(200, result),
-            (None, Some(error)) => {
-                let code = error["code"].as_str().unwrap_or("internal");
-                let detail = error["message"].as_str().unwrap_or_default();
-                Reply::json(status_of(code), &json!({"detail": detail, "reason": code}))
-            }
+            (None, Some(error)) => error_reply(error),
             (None, None) => Reply::json(
                 500,
                 &json!({"detail": "the runner's answer had no result", "reason": "internal"}),
@@ -956,5 +965,33 @@ fn follow(api: &Api, connection: &TcpStream, request: &Recorded, after: u64, gon
         if chunk(connection, &text).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key that failed is answered with what names it, as the protocol has
+    /// a relay pass an error's `data` on; an error without one has none.
+    #[test]
+    fn an_errors_data_is_passed_on() {
+        let data = json!({"key": "crates", "place": "Bays", "token": "3"});
+        let read = |error: Value| {
+            let reply = error_reply(&error);
+            let body: Value = serde_json::from_slice(&reply.body).expect("JSON");
+            (reply.status, body)
+        };
+        assert_eq!(
+            read(json!({"code": "key_failed", "message": "no crates", "data": data})),
+            (
+                409,
+                json!({"detail": "no crates", "reason": "key_failed", "data": data})
+            )
+        );
+        assert_eq!(
+            read(json!({"code": "internal", "message": "no"})),
+            (500, json!({"detail": "no", "reason": "internal"}))
+        );
     }
 }

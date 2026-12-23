@@ -54,6 +54,7 @@ use crate::reader::{
     ArcSummary, Epoch, FilterSummary, NetEvents, NetReader, NetView, PlaceSummary, ReachSummary,
     ThreadLimit,
 };
+use crate::remote::wire::may_stand;
 use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue, path_text};
 use crate::render::{group_outline, place_outline};
 use crate::run::{Executor, RunMode, ViewMode};
@@ -1087,10 +1088,12 @@ fn press_launch_buttons(
         }
     }
     for refusal in refused {
-        info!(
-            "a launch was refused: {}: {}",
-            refusal.code, refusal.message
-        );
+        let became = if may_stand(&refusal.code) {
+            "failed"
+        } else {
+            "was refused"
+        };
+        info!("a launch {became}: {}: {}", refusal.code, refusal.message);
         notes.note_press(crate::marked::Said::composed(refusal.line, refusal.message));
     }
 }
@@ -6683,6 +6686,21 @@ mod tests {
                 .map(|refused| (refused.code.as_str(), refused.message.as_str()))
                 .collect::<Vec<_>>(),
             [("not_reserved", words)]
+        );
+        // One launched, with a key that failed after it: the key, from the
+        // answer's fields.
+        let (first, _, _) = handle.sent_requests().remove(0);
+        let data = serde_json::json!({"key": "aboard", "place": "Depot", "token": "1"});
+        let error = serde_json::json!({"code": "key_failed", "message": "no one", "data": data});
+        handle.push(serde_json::json!({"id": first, "error": error}).to_string());
+        world.resource_mut::<RemoteNet>().pump();
+        let failed = world
+            .run_system_once(|mut net: NetEvents| net.launch_refusals())
+            .expect("the system runs");
+        let line = failed[0].line.as_ref().map(crate::marked::Marked::text);
+        assert_eq!(
+            line.as_deref(),
+            Some("key aboard of token 1 at Depot failed")
         );
         handle.take_sent();
         world.insert_resource(ViewMode::ReadOnly);

@@ -1848,16 +1848,15 @@ mod tests {
                 let mut refusals = Vec::new();
                 settle(&mut remote, "the launch's answer", &mut |remote| {
                     refusals.extend(remote.take_outcomes(|outcome| {
-                        matches!(outcome, Outcome::ReservedLaunchRefused { .. })
+                        matches!(outcome, Outcome::ReservedLaunchError { .. })
                     }));
                     !refusals.is_empty()
                 });
-                let [Outcome::ReservedLaunchRefused { code, message, .. }] = refusals.as_slice()
-                else {
+                let [Outcome::ReservedLaunchError { error, .. }] = refusals.as_slice() else {
                     panic!("{runtime}: not one launch refused: {refusals:?}");
                 };
                 assert_eq!(
-                    (code.as_str(), message.as_str()),
+                    (error.code.as_str(), error.message.as_str()),
                     (
                         "not_reserved",
                         format!(

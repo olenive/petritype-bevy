@@ -70,6 +70,7 @@ use bevy::prelude::*;
 use petritype::{FiringId, KeyValue, Keys, PlaceId, Query, TokenId, TransitionId};
 use serde_json::{Value, json};
 
+use crate::marked::Marked;
 use crate::reader::PressStatus;
 use crate::waiting::NetWaits;
 use busy::Owed;
@@ -457,16 +458,17 @@ pub(crate) enum Outcome {
         reserved: Vec<wire::AnsweredFiring>,
         version: u64,
     },
-    /// `fire` or `step` refused, with the error's code and message, or
-    /// answered with what could not be read (`internal`).
-    LaunchRefused { code: String, message: String },
+    /// `fire` or `step` answered with an error: refused, or, where the
+    /// error says so ([`wire::ErrorBody::may_stand`]), with what it launched
+    /// perhaps standing; or answered with what could not be read
+    /// (`internal`).
+    LaunchError(wire::ErrorBody),
     /// `launch` of the oldest reservation of the transition named, asked
-    /// by [`RemoteNet::launch`], refused, with the error's code and
-    /// message, or answered with what could not be read (`internal`).
-    ReservedLaunchRefused {
+    /// by [`RemoteNet::launch`], answered with an error, or with what could
+    /// not be read (`internal`), as `LaunchError`.
+    ReservedLaunchError {
         transition: String,
-        code: String,
-        message: String,
+        error: wire::ErrorBody,
     },
     /// `fire` or `step` answered that the net is busy (`timeout` or
     /// `net_busy`): no failure, and nothing to wait for. Answered
@@ -474,21 +476,24 @@ pub(crate) enum Outcome {
     /// time; answered `net_busy`, it was not sent.
     LaunchBusy(String),
     /// `start` answered with an error, or with `net_busy`: the net is not
-    /// running for it.
+    /// running for it, unless the error came after it
+    /// ([`wire::ErrorBody::may_stand`]) and the net's lines say it runs.
     StartError(wire::ErrorBody),
-    /// `advance` or `set_clock_rate` refused, with the error's code and
-    /// message (protocol §6.3).
-    ClockRefused { code: String, message: String },
+    /// `advance` or `set_clock_rate` answered with an error (protocol
+    /// §6.3).
+    ClockError(wire::ErrorBody),
     /// `reset` answered with an error.
     ResetError(String),
     /// The net process stopped running on its own.
     ExecutionStopped { reason: String },
     /// `press` answered (protocol §6.6): `pressed`, `nothing` with its
-    /// reason, or an error, its code the status and its message the reason.
+    /// reason, or an error, its code the status and its message the reason,
+    /// with the line composed from its fields, if any.
     Press {
         control: String,
         status: PressStatus,
         reason: Option<String>,
+        line: Option<Marked>,
     },
 }
 
@@ -779,6 +784,10 @@ pub struct RemoteNet {
     params: Value,
     next_id: u64,
     pending: HashMap<String, Pending>,
+    /// The requests in the air that wait for their firings, `wait: true`,
+    /// by id: what an error to one may have come after
+    /// ([`wire::ErrorBody::may_stand`]).
+    waiting_for_ends: HashSet<String>,
     /// The loaded net, followed whatever the canvas shows.
     outer: Followed,
     /// The inner views open, by id (DESIGN §3.5).
@@ -899,6 +908,7 @@ impl RemoteNet {
             params,
             next_id: 1,
             pending: HashMap::new(),
+            waiting_for_ends: HashSet::new(),
             outer: Followed::default(),
             inner: BTreeMap::new(),
             gone: BTreeMap::new(),
@@ -1869,7 +1879,9 @@ impl RemoteNet {
     /// sent it; any
     /// other answer is logged at debug level, and an error at warning
     /// level; a refusal of a request that would change the net, with the
-    /// runner's code and words, is kept in the [`log`](RemoteNet::log) too.
+    /// runner's code and words, is kept in the [`log`](RemoteNet::log) too,
+    /// as `refused`, or as `failed` for an error after which the change
+    /// stands or may (`key_failed`, `net_function_failed`, `internal`).
     ///
     /// While the canvas shows an inner net ([`descend`](RemoteNet::descend)),
     /// a `get_state`, `get_place_tokens` or `get_token` that names no net is
@@ -1957,7 +1969,7 @@ impl RemoteNet {
     /// net of that inner view, named by its nested id as `inject` takes it
     /// (§12.3). It is answered as a named `fire`, what it launched coming
     /// as its notifications; a refusal comes back as
-    /// [`Outcome::ReservedLaunchRefused`], and is kept in the
+    /// [`Outcome::ReservedLaunchError`], and is kept in the
     /// [`log`](RemoteNet::log) as any refused change is.
     ///
     /// # Errors
@@ -2141,6 +2153,9 @@ impl RemoteNet {
         }
         let id = self.next_id.to_string();
         self.next_id += 1;
+        if params.get("wait") == Some(&Value::Bool(true)) {
+            self.waiting_for_ends.insert(id.clone());
+        }
         let line = json!({ "id": id, "method": method, "params": params }).to_string();
         if let Err(error) = self.transport.send(&line) {
             self.close(format!("could not send `{method}`: {error}"));
@@ -2337,7 +2352,11 @@ impl RemoteNet {
     }
 
     /// Reads a response by what its request was for.
-    fn on_response(&mut self, id: String, outcome: Result<Value, wire::ErrorBody>) {
+    fn on_response(&mut self, id: String, mut outcome: Result<Value, wire::ErrorBody>) {
+        let waited = self.waiting_for_ends.remove(&id);
+        if let Err(error) = &mut outcome {
+            error.waited = waited;
+        }
         // A request's notifications come before its answer (protocol §3):
         // an inner change no outer firing claimed by now was made from
         // outside one.
@@ -2415,10 +2434,9 @@ impl RemoteNet {
                     }
                     // Nothing can be learnt from it, and a stepper waiting
                     // on it must not wait for ever.
-                    Err(message) => self.outcomes.push(Outcome::LaunchRefused {
-                        code: "internal".to_string(),
-                        message,
-                    }),
+                    Err(message) => self.outcomes.push(Outcome::LaunchError(wire::ErrorBody::of(
+                        "internal", message,
+                    ))),
                 }
             }
             // Not sent again, and not waited for.
@@ -2426,31 +2444,25 @@ impl RemoteNet {
                 self.outcomes.push(Outcome::LaunchBusy(error.to_string()));
             }
             (Pending::Launch(method), Err(error)) => {
-                debug!("`{method}` refused: {error}");
-                self.outcomes.push(Outcome::LaunchRefused {
-                    code: error.code,
-                    message: error.message,
-                });
+                debug!("`{method}` {}: {error}", error.became());
+                self.outcomes.push(Outcome::LaunchError(error));
             }
             // Answered as a named `fire`; what it launched comes as its
             // notifications.
             (Pending::ReservedLaunch(_, transition), Ok(result)) => {
                 if let Err(message) = wire::decode::<wire::FireResult>("launch", result) {
-                    self.outcomes.push(Outcome::ReservedLaunchRefused {
+                    self.outcomes.push(Outcome::ReservedLaunchError {
                         transition,
-                        code: "internal".to_string(),
-                        message,
+                        error: wire::ErrorBody::of("internal", message),
                     });
                 }
             }
             (Pending::ReservedLaunch(_, transition), Err(error)) => {
-                debug!("`launch` of {transition:?} refused: {error}");
-                self.log_line(format!("`launch` refused: {error}"));
-                self.outcomes.push(Outcome::ReservedLaunchRefused {
-                    transition,
-                    code: error.code,
-                    message: error.message,
-                });
+                let became = error.became();
+                debug!("`launch` of {transition:?} {became}: {error}");
+                self.log_line(format!("`launch` {became}: {error}"));
+                self.outcomes
+                    .push(Outcome::ReservedLaunchError { transition, error });
             }
             // What they did is in `running`, heard above.
             (Pending::Start, Ok(result)) | (Pending::Stop, Ok(result)) => {
@@ -2469,11 +2481,8 @@ impl RemoteNet {
             }
             (Pending::Clock(method), Ok(result)) => debug!("`{method}` answered: {result}"),
             (Pending::Clock(method), Err(error)) => {
-                debug!("`{method}` refused: {error}");
-                self.outcomes.push(Outcome::ClockRefused {
-                    code: error.code,
-                    message: error.message,
-                });
+                debug!("`{method}` {}: {error}", error.became());
+                self.outcomes.push(Outcome::ClockError(error));
             }
             (Pending::Stop, Err(error)) if busy => info!("`stop` was answered busy: {error}"),
             (Pending::Stop, Err(error)) => warn!("`stop` failed: {error}"),
@@ -2498,12 +2507,14 @@ impl RemoteNet {
                     control,
                     status,
                     reason,
+                    line: None,
                 });
             }
             (Pending::Press(control), Err(error)) => {
-                debug!("`press` of {control:?} refused: {error}");
+                debug!("`press` of {control:?} {}: {error}", error.became());
                 self.outcomes.push(Outcome::Press {
                     control,
+                    line: crate::marked::error_line(&error),
                     status: PressStatus::Error(error.code),
                     reason: Some(error.message),
                 });
@@ -2512,10 +2523,11 @@ impl RemoteNet {
             (Pending::Other(method), Err(error)) => {
                 warn!("`{method}` failed: {error}");
                 // A change the net refused, an `inject` into a net a firing
-                // holds (`held_by_firing`) among them: the runner's words,
-                // where a program reads the connection's notes.
+                // holds (`held_by_firing`) among them, or one that failed
+                // and may stand: the runner's words, where a program reads
+                // the connection's notes.
                 if changes_net(&method) {
-                    self.log_line(format!("`{method}` refused: {error}"));
+                    self.log_line(format!("`{method}` {}: {error}", error.became()));
                 }
             }
         }
@@ -2991,6 +3003,7 @@ impl RemoteNet {
             Notification::ExecutionStopped {
                 reason,
                 message,
+                data,
                 next_due,
                 waiting,
                 ..
@@ -3000,10 +3013,14 @@ impl RemoteNet {
                     .map(|waiting| *waiting);
                 self.revision += 1;
                 self.tell_next_due(next_due.as_deref());
-                let reason = match message {
-                    Some(message) => format!("{reason}: {message}"),
-                    None => reason,
-                };
+                // Which key failed, of one that stopped on a key, by its
+                // fields; then the runner's words.
+                let key = data.map(|key| crate::marked::key_line(&key).text());
+                let reason = [Some(reason), key, message]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(": ");
                 debug!("the net process stopped running: {reason}");
                 self.outcomes.push(Outcome::ExecutionStopped { reason });
             }
