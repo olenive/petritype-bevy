@@ -10,7 +10,7 @@
 //! [`NetView::local`], and is shown only when that answers; what only a
 //! remote net can say goes through [`NetView::remote`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use bevy::ecs::system::SystemParam;
@@ -813,6 +813,10 @@ pub struct TransitionSummary {
     pub group: Option<String>,
     /// Its guard, as declared; `None` for a transition without one.
     pub guard: Option<GuardSummary>,
+    /// Its binding function, which says what a firing takes from each input
+    /// arc it decides ([`ArcSummary::Input`]'s `chosen`); `None` for a
+    /// transition without one.
+    pub binding_function: Option<BindingSummary>,
     /// The name of its placement function, which says along which output
     /// arc each token its transition function returns goes, and in what
     /// order they land; `None` for a transition without one.
@@ -844,8 +848,8 @@ pub struct TransitionSummary {
     /// Whether it is enabled with an enabling degree of 0, waiting for a
     /// free token: every token it fits is in use.
     pub waiting_for_free_token: bool,
-    /// What it declares its guard, a filter or its priority reads that the
-    /// net does not hold, a clock for one; `None` for a transition that
+    /// What it declares its guard, a filter, its priority or its binding
+    /// function reads that the net does not hold, a clock for one; `None` for a transition that
     /// declares nothing.
     pub reads_external_state: Option<petritype::ExternalState>,
     /// Its timing, the library's own, which writes the words its box
@@ -1122,6 +1126,67 @@ impl GuardSummary {
     }
 }
 
+/// A transition's binding function, as every source can describe it
+/// (protocol §13.5): a standard one with its members as declared, and a
+/// designer's by its name, which is all a remote net says of it. What the
+/// drawing and the inspector write one from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum BindingSummary {
+    /// `as_much_as_fits`: the most that fits along one arc that takes all.
+    AsMuchAsFits {
+        /// The arc it decides.
+        arc: String,
+        /// Its least, where one is given.
+        least: Option<petritype::BindingBound>,
+        /// Its most, where one is given.
+        most: Option<petritype::BindingBound>,
+    },
+    /// `declaration_order`: as much as fits along each arc it decides, in
+    /// the order its transition declares them.
+    DeclarationOrder {
+        /// The arcs it names; none for every arc that takes all.
+        arcs: Vec<String>,
+    },
+    /// `even_shares`: each arc it decides its least, then one token more in
+    /// turn while one fits.
+    EvenShares {
+        /// The arcs it names; none for every arc that takes all.
+        arcs: Vec<String>,
+    },
+    /// A designer's binding function, by its name.
+    Function {
+        /// Its name.
+        name: String,
+    },
+}
+
+impl BindingSummary {
+    /// The core's binding function. A kind this version does not know is
+    /// kept by its name, as a designer's would be.
+    pub fn of(binding: &petritype::BindingFunction) -> Self {
+        use petritype::BindingFunctionInfo;
+        match binding.info() {
+            BindingFunctionInfo::AsMuchAsFits { arc, least, most } => {
+                BindingSummary::AsMuchAsFits {
+                    arc: arc.to_owned(),
+                    least: least.cloned(),
+                    most: most.cloned(),
+                }
+            }
+            BindingFunctionInfo::DeclarationOrder { arcs } => BindingSummary::DeclarationOrder {
+                arcs: arcs.to_vec(),
+            },
+            BindingFunctionInfo::EvenShares { arcs } => BindingSummary::EvenShares {
+                arcs: arcs.to_vec(),
+            },
+            _ => BindingSummary::Function {
+                name: binding.name().to_owned(),
+            },
+        }
+    }
+}
+
 /// A transition's priority as declared, as every source can describe it
 /// (protocol §5.1): the core's [`PriorityInfo`], with a designer's
 /// function kept by its name, which is all a remote net says of it. What
@@ -1255,6 +1320,9 @@ pub enum ArcSummary {
         /// tokens it takes, which it takes then rather than waiting for
         /// them: declared only on an arc that takes from a place of nets.
         cancels_reserved: bool,
+        /// Whether its transition's binding function chooses the tokens it
+        /// takes: only on an arc that takes.
+        chosen: bool,
     },
     /// transition → place.
     Output {
@@ -1274,8 +1342,41 @@ pub enum ArcSummary {
 }
 
 impl ArcSummary {
+    /// Every arc of a net in process, transition by transition in
+    /// declaration order, each one's inputs and then its outputs, with
+    /// those its transition's binding function decides told so.
+    pub fn of_net(net: &Net) -> Vec<Self> {
+        let decided: HashSet<(TransitionId, &str)> = net
+            .transitions()
+            .flat_map(|(transition, info)| {
+                info.input_names
+                    .iter()
+                    .zip(info.chosen_by_binding_function)
+                    .filter(|(_, chosen)| **chosen)
+                    .map(move |(name, _)| (transition, name.as_str()))
+            })
+            .collect();
+        net.arcs()
+            .filter_map(ArcSummary::of)
+            .map(|mut arc| {
+                if let ArcSummary::Input {
+                    name,
+                    transition,
+                    chosen,
+                    ..
+                } = &mut arc
+                {
+                    *chosen = decided.contains(&(*transition, name.as_str()));
+                }
+                arc
+            })
+            .collect()
+    }
+
     /// The core's arc, or `None` for a direction this version does not
-    /// know.
+    /// know. The core's arc does not say whether its transition's binding
+    /// function decides it, so none is told so
+    /// ([`of_net`](ArcSummary::of_net) tells).
     pub fn of(arc: ArcInfo) -> Option<Self> {
         match arc {
             ArcInfo::Input {
@@ -1296,6 +1397,7 @@ impl ArcSummary {
                 filter: filter.as_ref().map(FilterSummary::of),
                 reaches: reaches.iter().map(ReachSummary::of).collect(),
                 cancels_reserved,
+                chosen: false,
             }),
             ArcInfo::Output {
                 name,
@@ -1323,11 +1425,13 @@ impl ArcSummary {
                 does,
                 count,
                 filter,
+                chosen,
                 ..
             } => Some(InputArc {
                 does: *does,
                 count: *count,
                 filtered: filter.is_some(),
+                chosen: *chosen,
             }),
             ArcSummary::Output { .. } => None,
         }
@@ -2000,7 +2104,7 @@ impl<'a> NetView<'a> {
     /// remote net, in the order the state listed them.
     pub fn arcs(&self) -> Vec<ArcSummary> {
         match self.source {
-            Source::Local(net) => net.arcs().filter_map(ArcSummary::of).collect(),
+            Source::Local(net) => ArcSummary::of_net(net),
             Source::Mirror { net, .. } => net.mirror.arcs.clone(),
         }
     }
@@ -3455,13 +3559,18 @@ fn transition_summary(
             .inputs
             .iter()
             .zip(info.filters)
-            .map(|(&(place, kind), filter)| (place, InputArc::of(kind, filter.is_some())))
+            .zip(info.chosen_by_binding_function)
+            .map(|((&(place, kind), filter), &chosen)| {
+                let arc = InputArc::of(kind, filter.is_some());
+                (place, InputArc { chosen, ..arc })
+            })
             .collect(),
         outputs: info.outputs.to_vec(),
         params: Some(info.params.iter().map(|p| p.to_string()).collect()),
         detail: Vec::new(),
         group: info.group.map(str::to_string),
         guard: info.guard.map(GuardSummary::of),
+        binding_function: info.binding_function.map(BindingSummary::of),
         placement_function: info.placement_function.map(str::to_string),
         runs: Some(info.runs),
         waits_for_launch: info.waits_for_launch,

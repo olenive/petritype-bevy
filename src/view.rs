@@ -834,9 +834,10 @@ impl InputDoes {
 }
 
 /// What an input arc declares, as the viewer draws it: what it does with
-/// its tokens, how many and whether it has a filter. The same for a net in
-/// process and a remote one, whose wire says it in `does`, `list_of` or
-/// `count`, `at_least` and `filter` (protocol §5.1). The filter itself is
+/// its tokens, how many, whether it has a filter and whether a binding
+/// function chooses them. The same for a net in process and a remote one,
+/// whose wire says it in `does`, `list_of` or `count`, `at_least`, `filter`
+/// and `chosen_by` (protocol §5.1). The filter itself is
 /// the arc's, in [`ArcSummary`](crate::ArcSummary), and so is its reach,
 /// which is drawn at the place that holds the nets ([`ReachArrow`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -850,15 +851,19 @@ pub struct InputArc {
     pub count: Count,
     /// Whether it has a filter.
     pub filtered: bool,
+    /// Whether its transition's binding function chooses its tokens.
+    pub chosen: bool,
 }
 
 impl InputArc {
-    /// An arc that does `does` with `count` tokens, with no filter.
+    /// An arc that does `does` with `count` tokens, with no filter, its
+    /// tokens chosen by no binding function.
     pub const fn new(does: InputDoes, count: Count) -> Self {
         InputArc {
             does,
             count,
             filtered: false,
+            chosen: false,
         }
     }
 
@@ -868,6 +873,7 @@ impl InputArc {
             does: InputDoes::of(kind.does),
             count: kind.count,
             filtered,
+            chosen: false,
         }
     }
 
@@ -875,6 +881,14 @@ impl InputArc {
     pub const fn with_filter(self) -> Self {
         InputArc {
             filtered: true,
+            ..self
+        }
+    }
+
+    /// The same arc, its tokens chosen by its transition's binding function.
+    pub const fn with_chosen(self) -> Self {
+        InputArc {
+            chosen: true,
             ..self
         }
     }

@@ -3307,7 +3307,7 @@ fn reads_the_couriers_guards(runner: &Runner) {
     });
     assert_eq!(there, declared, "the same guards over the wire");
 
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     assert!(
         here.iter()
             .all(|arc| arc.input().is_none_or(|input| !input.filtered)),
@@ -3339,7 +3339,7 @@ fn reads_the_kitchens_arcs(runner: &Runner) {
         return;
     }
     let net = nets::kitchen::kitchen(&Params::new()).expect("the net builds");
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     let declared: Vec<(String, InputArc)> = here
         .iter()
         .filter_map(|arc| Some((arc.name().to_string(), arc.input()?)))
@@ -3490,7 +3490,7 @@ fn tells_the_kilns_list_of_1_from_one_token(runner: &Runner) {
     ]
     .map(|(name, arc)| (name.to_string(), arc));
     let net = nets::kiln::kiln(&Params::new()).expect("the net builds");
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     assert_eq!(inputs(&here), expected, "the net in process");
     let there = inputs(&read(&mut app, |view| view.arcs()));
     assert_eq!(there.len(), expected.len(), "{there:?}");
@@ -3570,21 +3570,59 @@ fn assert_limits_as_in_process(app: &mut App, net: &Net, named: &str, capacity: 
 /// query the process answers and in a projection; and stepped to `Held`,
 /// its keys, told by the firing, still leave it off.
 fn reads_the_depots_filters_and_keys(runner: &Runner) {
-    use petritype::{Filter, KeyKind, KeyValue, Parameter, Query};
-    use petritype_bevy::{ArcSummary, FilterSummary, KeySummary};
+    use petritype::{Count, Filter, KeyKind, KeyValue, Parameter, Query};
+    use petritype_bevy::{
+        ArcSummary, ArcView, BindingSummary, FilterSummary, InputArc, InputDoes, KeySummary,
+    };
 
     let mut app = spawn_net(runner, "depot", json!({}));
     if !live_or_skip(&mut app, "depot") {
         return;
     }
     let net = nets::depot::depot(&Params::new()).expect("the net builds");
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     let there: Vec<ArcSummary> = read(&mut app, |view| view.arcs());
     assert_eq!(there.len(), here.len(), "{there:?}");
     for arc in &here {
         assert!(there.contains(arc), "{arc:?} is not among {there:?}");
     }
     assert_limits_as_in_process(&mut app, &net, "Crane", Some(5));
+    // The binding functions, a designer's by its name and a standard one,
+    // and the arcs they decide, told and drawn so.
+    let bindings: Vec<(String, BindingSummary)> = read(&mut app, |view| view.transitions())
+        .into_iter()
+        .filter_map(|transition| Some((transition.name, transition.binding_function?)))
+        .collect();
+    let named = |name: &str| BindingSummary::Function { name: name.into() };
+    let shares = BindingSummary::EvenShares { arcs: Vec::new() };
+    assert_eq!(
+        bindings,
+        [
+            ("pick".to_string(), named("heaviest_pair")),
+            ("consolidate".to_string(), shares)
+        ]
+    );
+    let decided: Vec<InputArc> = there
+        .iter()
+        .filter_map(ArcSummary::input)
+        .filter(|input| input.chosen)
+        .collect();
+    let every = InputArc::new(InputDoes::Take, Count::All { at_least: 0 }).with_chosen();
+    let pair = InputArc::new(InputDoes::Take, Count::Number(2)).with_chosen();
+    assert_eq!(decided, [pair, every, every]);
+    wait_for(&mut app, "the arcs decided drawn", move |app| {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&ArcView, Without<InPane>>();
+        let drawn = |wanted: InputArc| {
+            let kind = ArcViewKind::Input(wanted);
+            query
+                .iter(app.world())
+                .filter(|arc| arc.kind == kind)
+                .count()
+        };
+        [pair, every].map(drawn) == [1, 2]
+    });
     // The filters as the conformance net declares them, read from the wire.
     let filter_of = |transition: &str, arc: &str| -> Option<FilterSummary> {
         let transition = net
@@ -3836,7 +3874,7 @@ fn reads_the_roll_calls_read_arcs(runner: &Runner) {
 
     // The read arcs of the net in process, as the conformance net
     // declares them, and every arc read from the process as they are.
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     let readers: Vec<(InputArc, Option<&FilterSummary>)> = here
         .iter()
         .filter_map(|arc| match arc {
@@ -4236,7 +4274,7 @@ fn reads_the_trays_reaches_and_dots_the_units_ports(runner: &Runner) {
 
     // The arcs on `Field` of the net in process, as the conformance net
     // declares them, and every arc read from the process as they are.
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     let reaching = InputArc::new(InputDoes::Take, Count::One);
     let on_field: Vec<(InputArc, Vec<ReachSummary>)> = here
         .iter()

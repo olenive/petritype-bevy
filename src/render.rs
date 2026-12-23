@@ -49,7 +49,7 @@ use crate::camera::CameraPlugin;
 use crate::controls;
 use crate::convert::ToBevy;
 use crate::dividers::DividerPlugin;
-use crate::filter::{HiddenTokens, count_label, count_text, guard_line, with_held};
+use crate::filter::{HiddenTokens, binding_label, count_label, count_text, guard_line, with_held};
 use crate::filter_bar::FilterBarPlugin;
 use crate::groups::{group_count, history_group_count};
 use crate::history_view::{self, HiddenForHistory, HistoryDisc, InFlightDisc, Motion};
@@ -61,8 +61,8 @@ use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{OuterFlash, Pane};
 use crate::pane_render::{PANE_ARC_LAYER, PaneCamera, PaneHover, PaneRenderPlugin};
 use crate::reader::{
-    Epoch, GuardSummary, HeldInPlace, HeldTally, NetReader, NetView, PrioritySummary,
-    TransitionSummary,
+    BindingSummary, Epoch, GuardSummary, HeldInPlace, HeldTally, NetReader, NetView,
+    PrioritySummary, TransitionSummary,
 };
 use crate::route::{self, Shape};
 use crate::selection::{BADGE_OUTLINE, Selection, badge_disc};
@@ -1302,7 +1302,9 @@ pub(crate) struct BoxRow {
 /// how many of its calls share a thread other than 1,
 /// `10 per thread`; its priority, `priority 5` for a number other than
 /// 0, which draws nothing, or `priority urgency` for a function named
-/// `urgency`; its guard (`[parcel.zone = van.zone]`, [`guard_line`]);
+/// `urgency`; its binding function, `binding heaviest_two` for a designer's,
+/// `binding declaration order`, `binding even shares` or `binding parcels as
+/// much as fits, at least 1, up to <load>` ([`binding_label`]); its guard (`[parcel.zone = van.zone]`, [`guard_line`]);
 /// `reads external state` for one that declares it, with `: the clock`
 /// where it says what and `, rechecked every 1s` where it says how often;
 /// its timing as the library's timing writes itself, `after 5min`, `every
@@ -1324,6 +1326,7 @@ pub(crate) fn transition_rows(
     batch: Option<Batch>,
     per_thread: Option<u32>,
     priority: Option<&PrioritySummary>,
+    binding: Option<&BindingSummary>,
     guard: Option<&GuardSummary>,
     external: Option<&petritype::ExternalState>,
     timing: Option<&petritype::Timing>,
@@ -1385,6 +1388,16 @@ pub(crate) fn transition_rows(
             name: "transition priority",
         });
     }
+    if let Some(binding) = binding {
+        rows.push(BoxRow {
+            text: format!("binding {}", binding_label(binding)),
+            what: "binding function, which says what a firing takes from each arc with a double \
+                   outline at its place"
+                .to_string(),
+            font: ROW_FONT,
+            name: "transition binding function",
+        });
+    }
     if let Some(guard) = guard {
         rows.push(BoxRow {
             text: guard_line(guard),
@@ -1406,8 +1419,8 @@ pub(crate) fn transition_rows(
         }
         rows.push(BoxRow {
             text,
-            what: "its guard, a filter or its priority reads what the net does not hold, so the \
-                   net asks again rather than keeping the answer"
+            what: "its guard, a filter, its priority or its binding function reads what the net \
+                   does not hold, so the net asks again rather than keeping the answer"
                 .to_string(),
             font: ROW_FONT,
             name: "transition reads external state",
@@ -1546,6 +1559,7 @@ pub(crate) fn rows_of(summary: &TransitionSummary) -> Vec<BoxRow> {
         summary.batch,
         summary.per_thread,
         summary.priority.as_ref(),
+        summary.binding_function.as_ref(),
         summary.guard.as_ref(),
         summary.reads_external_state.as_ref(),
         summary.timing.as_ref(),
@@ -1585,6 +1599,7 @@ pub(crate) fn transition_visuals(
         || {
             transition_rows(
                 "",
+                None,
                 None,
                 None,
                 None,
@@ -4332,7 +4347,7 @@ mod tests {
     /// line's colour, where the arc's shape puts it.
     #[test]
     fn numbers_are_in_the_full_colour_and_hollow_marks_are_bands_where_the_shape_puts_them() {
-        use crate::arcs::{ArcMark, HollowMark, least_width, repaint_arc_marks};
+        use crate::arcs::{ArcMark, ArcShape, HollowMark, Tail, least_width, repaint_arc_marks};
         use bevy::mesh::VertexAttributeValues;
 
         /// What a mark is drawn as: an arrowhead, a hollow mark's band, a
@@ -4360,8 +4375,13 @@ mod tests {
         type Spawned = (String, Option<String>, Option<Handle<Mesh>>, Color);
         use Drawn::{Arrow, Band, Filled, Written};
         use Ink::{Full, OfLine, Page};
-        let (head, tail) = ("arc head", "arc tail");
+        let (head, tail, chosen) = ("arc head", "arc tail", "arc chosen");
         let all = |at_least| Count::All { at_least };
+        let (hollow, filled) = (
+            Tail::Square { filled: false },
+            Tail::Square { filled: true },
+        );
+        let two = Tail::Number(2);
         let rows: Vec<(InputArc, Expected)> = vec![
             (
                 InputArc::new(InputDoes::Take, Count::Number(3)),
@@ -4405,6 +4425,40 @@ mod tests {
                 vec![
                     (head, Arrow, OfLine),
                     (tail, Band(HollowMark::Square), OfLine),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Take, all(0)).with_chosen(),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Band(HollowMark::Square), OfLine),
+                    (chosen, Band(HollowMark::Chosen(hollow)), OfLine),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Take, all(1)).with_chosen(),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Filled(arcs::TAIL_BOX), OfLine),
+                    (chosen, Band(HollowMark::Chosen(filled)), OfLine),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Take, all(3)).with_chosen(),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Filled(least_width(3)), Full),
+                    (tail, Written("3"), Page),
+                    (chosen, Band(HollowMark::Chosen(Tail::Least(3))), Full),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Take, Count::Number(2)).with_chosen(),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Written("2"), Full),
+                    (chosen, Band(HollowMark::ChosenNumber(two)), Full),
+                    (chosen, Band(HollowMark::Chosen(two)), Full),
                 ],
             ),
         ];
@@ -4540,7 +4594,15 @@ mod tests {
 
                 // Each hollow mark is its band, where the shape puts it.
                 for (name, mesh, at) in placed {
-                    for mark in [HollowMark::Circle, HollowMark::Square] {
+                    for mark in [
+                        HollowMark::Circle,
+                        HollowMark::Square,
+                        HollowMark::Chosen(hollow),
+                        HollowMark::Chosen(filled),
+                        HollowMark::Chosen(Tail::Least(3)),
+                        HollowMark::ChosenNumber(two),
+                        HollowMark::Chosen(two),
+                    ] {
                         if mesh != mesh_of(Band(mark)) {
                             continue;
                         }
@@ -4571,10 +4633,17 @@ mod tests {
                                         < 1e-4
                                 );
                             }
-                            HollowMark::Square => {
+                            HollowMark::Square if !input.chosen => {
                                 assert_eq!(name, tail);
                                 let centre =
                                     Vec2::new(0.0, 100.0 - arcs::TAIL_GAP - arcs::TAIL_BOX / 2.0);
+                                assert!(world_of(Vec2::ZERO).distance(centre) < 1e-4);
+                            }
+                            // All of a chosen arc's marks round one centre.
+                            _ => {
+                                assert_eq!(name == tail, mark == HollowMark::Square);
+                                let shape = ArcShape::of(arc.kind, &points).expect("drawn");
+                                let (_, centre) = shape.tail.expect("a tail");
                                 assert!(world_of(Vec2::ZERO).distance(centre) < 1e-4);
                             }
                         }
@@ -5214,6 +5283,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some(guard),
                 None,
                 None,
@@ -5270,6 +5340,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some(&fits),
                 None,
                 None,
@@ -5295,6 +5366,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Tries::ONE,
                     false
                 )),
@@ -5305,6 +5377,7 @@ mod tests {
         let whats: Vec<String> = transition_rows(
             "Check",
             Some(3),
+            None,
             None,
             None,
             None,
@@ -5344,6 +5417,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Tries::ONE,
                     false
                 )]
@@ -5356,6 +5430,7 @@ mod tests {
                 [transition_rows(
                     "T",
                     Some(3),
+                    None,
                     None,
                     None,
                     None,
@@ -5376,6 +5451,7 @@ mod tests {
                 [transition_rows(
                     "A long name",
                     Some(1),
+                    None,
                     None,
                     None,
                     None,
@@ -5416,6 +5492,7 @@ mod tests {
                 None,
                 None,
                 Some(&five),
+                None,
                 Some(&fits),
                 None,
                 None,
@@ -5441,6 +5518,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Tries::ONE,
                 false
             )),
@@ -5456,6 +5534,7 @@ mod tests {
                 None,
                 None,
                 Some(&PrioritySummary::Number(-1.5)),
+                None,
                 None,
                 None,
                 None,
@@ -5480,6 +5559,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Tries::ONE,
                     false
                 )),
@@ -5493,6 +5573,7 @@ mod tests {
             None,
             None,
             Some(&five),
+            None,
             Some(&fits),
             None,
             None,
@@ -5530,6 +5611,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Tries::ONE,
                     false
                 )]
@@ -5551,6 +5633,7 @@ mod tests {
         let texts = |tries: Tries<'_>, waits_for_launch: bool| -> Vec<String> {
             transition_rows(
                 "Charge",
+                None,
                 None,
                 None,
                 None,
@@ -5658,6 +5741,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Tries::ONE,
                 false
             )),
@@ -5674,6 +5758,7 @@ mod tests {
                 None,
                 None,
                 Some(2),
+                None,
                 None,
                 None,
                 None,
@@ -5699,6 +5784,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Tries::ONE,
                     false
                 )),
@@ -5711,6 +5797,7 @@ mod tests {
             None,
             None,
             Some(10),
+            None,
             None,
             None,
             None,
@@ -5747,6 +5834,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Tries::ONE,
                     false
                 )]
@@ -5769,6 +5857,7 @@ mod tests {
                 Some(3),
                 batch,
                 Some(10),
+                None,
                 None,
                 None,
                 None,
@@ -8310,6 +8399,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Tries::ONE,
             true,
         );
@@ -8333,6 +8423,7 @@ mod tests {
             texts(&transition_rows(
                 "Approve",
                 Some(2),
+                None,
                 None,
                 None,
                 None,

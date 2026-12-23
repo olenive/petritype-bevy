@@ -3801,6 +3801,16 @@ pub(crate) mod testing {
         nets::kiln_registry()
     }
 
+    /// The Rust runner's conformance net `depot` and nothing else.
+    pub(crate) fn depot_registry() -> Vec<petritype_runner::NetEntry> {
+        nets::depot_registry()
+    }
+
+    /// `depot` built in process.
+    pub(crate) fn depot_net() -> petritype::Net {
+        nets::depot::depot(&petritype_runner::Params::new()).expect("depot builds")
+    }
+
     /// `kiln` built in process, on a simulated clock standing still at
     /// [`EIGHT`], with a pot of each id of `pots` put into `Greenware` and a
     /// lump of each id of `lumps` into `Clay`, as an `inject` of

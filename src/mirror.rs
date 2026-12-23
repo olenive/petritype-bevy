@@ -2719,12 +2719,13 @@ mod tests {
 
         fn arc_view_kind_strategy() -> BoxedStrategy<ArcViewKind> {
             prop_oneof![
-                4 => (input_does_strategy(), count_strategy(), any::<bool>())
-                    .prop_map(|(does, count, filtered)| {
+                4 => (input_does_strategy(), count_strategy(), any::<bool>(), any::<bool>())
+                    .prop_map(|(does, count, filtered, chosen)| {
                         ArcViewKind::Input(InputArc {
                             does,
                             count,
                             filtered,
+                            chosen,
                         })
                     }),
                 2 => Just(ArcViewKind::Output),
@@ -2998,6 +2999,7 @@ mod tests {
                                 filter: None,
                                 reaches: Vec::new(),
                                 cancels_reserved: false,
+                                chosen: false,
                             });
                         }
                     }

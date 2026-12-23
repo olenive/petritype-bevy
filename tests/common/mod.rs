@@ -1123,6 +1123,7 @@ pub fn the_shop_script(
             filter: None,
             reaches: Vec::new(),
             cancels_reserved: false,
+            chosen: false,
         },
     );
 
@@ -1280,6 +1281,7 @@ pub fn the_traffic_light_script(
                 filter: None,
                 reaches: Vec::new(),
                 cancels_reserved: false,
+                chosen: false,
             },
         );
     }

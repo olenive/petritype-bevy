@@ -2523,7 +2523,7 @@ mod tests {
 
     /// Each arc's place in `net`, as `spawn_view` indexes them.
     fn arc_places_of(net: &petritype::Net) -> HashMap<(TransitionId, GhostSide), Vec<PlaceId>> {
-        let arcs: Vec<crate::ArcSummary> = net.arcs().filter_map(crate::ArcSummary::of).collect();
+        let arcs: Vec<crate::ArcSummary> = crate::ArcSummary::of_net(net);
         crate::mirror::arc_places(&arcs)
     }
 

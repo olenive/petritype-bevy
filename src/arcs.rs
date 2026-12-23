@@ -19,9 +19,14 @@
 //!   small square, hollow when the place may be empty and filled when one
 //!   token is needed, and a least above 1 written inside it in the page's
 //!   colour, the square grown into a rounded box as wide as the number. A
-//!   bare number is exact and a number in a box a least. A number, and a
-//!   box that holds one, is in the full colour ([`full_colour`]), also on a
-//!   fainter line, so that it can be read.
+//!   bare number is exact and a number in a filled box a least. A number,
+//!   and a box that holds one, is in the full colour ([`full_colour`]), also
+//!   on a fainter line, so that it can be read. An arc whose tokens its
+//!   transition's binding function chooses has a double outline round that:
+//!   a second outline round its square or least's box, two round its bare
+//!   number ([`chosen_marks`]). The libraries' Graphviz drawing writes
+//!   `chosen` there. Such an arc of one token has no mark at its tail to
+//!   outline.
 //!
 //! An arc that reaches into the nets its tokens carry is drawn as any arc.
 //! Each entry of its reach is drawn with the same parts, between its
@@ -76,6 +81,12 @@ pub(crate) const LEAST_FONT: f32 = 10.0;
 pub(crate) const LEAST_PADDING: f32 = 5.0;
 /// The radius of the corners of a tail's square or box.
 pub(crate) const TAIL_CORNER: f32 = 2.0;
+/// The height of the outline round an exact number a binding function
+/// chooses that many tokens for, the inner of its two.
+pub(crate) const CHOSEN_BOX: f32 = 13.0;
+/// The gap between the two outlines of an arc whose tokens a binding
+/// function chooses, or between a filled mark and the outline round it.
+pub(crate) const CHOSEN_GAP: f32 = 1.5;
 /// How wide a digit is, as a share of its font size: the default font,
 /// Fira Mono, sets every character 0.6 em wide.
 pub(crate) const DIGIT_WIDTH: f32 = 0.6;
@@ -211,7 +222,7 @@ impl Line {
 
 /// What an input arc's tail says, at its place: how many ([`Tail::of`]).
 /// One token, and an inhibitor arc's count of 1, have no tail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Tail {
     /// A bare number, exact: the list a take or read arc declares, a 1
     /// included, or an inhibitor arc's count other than 1.
@@ -253,6 +264,49 @@ impl Tail {
         }
     }
 
+    /// Whether the tail of an arc of `kind` has a double outline: its
+    /// transition's binding function chooses the arc's tokens.
+    fn chosen(kind: ArcViewKind) -> bool {
+        matches!(kind, ArcViewKind::Input(input) if input.chosen)
+    }
+
+    /// The size of the mark the outer of a chosen arc's two outlines goes
+    /// round: its square, its least's box, or the inner outline round its
+    /// exact number.
+    fn boxed(self) -> Vec2 {
+        match self {
+            Tail::Number(count) => {
+                let width = digits(count) as f32 * DIGIT_WIDTH * LEAST_FONT + LEAST_PADDING;
+                Vec2::new(width.max(CHOSEN_BOX), CHOSEN_BOX)
+            }
+            Tail::Square { .. } => Vec2::splat(TAIL_BOX),
+            Tail::Least(count) => Vec2::new(least_width(count), TAIL_BOX),
+        }
+    }
+
+    /// The size of the outer of a chosen arc's two outlines.
+    fn outlined(self) -> Vec2 {
+        self.boxed() + Vec2::splat(2.0 * (CHOSEN_GAP + HOLLOW_STROKE))
+    }
+
+    /// Half the size of all that is drawn at the tail, the double outline
+    /// of a chosen arc included.
+    fn drawn_half_size(self, chosen: bool) -> Vec2 {
+        if chosen {
+            self.outlined() / 2.0
+        } else {
+            self.half_size()
+        }
+    }
+
+    /// The gap between the tail and the line: a bare number's.
+    fn gap_after(self, chosen: bool) -> f32 {
+        match self {
+            Tail::Number(_) if !chosen => TAIL_GAP,
+            _ => 0.0,
+        }
+    }
+
     /// Half its size: a bare number's by its digits, a square's, and a
     /// least's box, as tall as a square and as wide as its number needs.
     pub(crate) fn half_size(self) -> Vec2 {
@@ -288,7 +342,9 @@ pub(crate) fn least_width(count: u32) -> f32 {
 /// arrowhead or an inhibitor arc's circle), or the widest head of all (a
 /// `?`, which never has a tail) if that is more; the [`OUTLINE_CLEARANCE`]
 /// the arrow keeps off each of its two nodes; and one period of the longest
-/// line, the dash and dot of a read with a filter.
+/// line, the dash and dot of a read with a filter, or, with the double
+/// outline of an arc a binding function decides, which takes, the dash of
+/// one.
 ///
 /// A tail takes more of an arc that runs across the screen than of one
 /// that runs down it, a number being wider than it is tall. The ghosts sit
@@ -299,36 +355,41 @@ pub(crate) fn least_width(count: u32) -> f32 {
 pub(crate) fn ghost_gap() -> f32 {
     // The room a tail takes along a line running `along`, from the place
     // to where the line starts, as `ArcShape::of` leaves it.
-    let tail_room = |tail: Tail, along: Vec2| {
-        let half = tail.half_size();
-        let gap_after = match tail {
-            Tail::Number(_) => TAIL_GAP,
-            Tail::Square { .. } | Tail::Least(_) => 0.0,
-        };
-        TAIL_GAP + 2.0 * (half.x * along.x.abs() + half.y * along.y.abs()) + gap_after
+    let tail_room = |tail: Tail, chosen: bool, along: Vec2| {
+        let half = tail.drawn_half_size(chosen);
+        let across = half.x * along.x.abs() + half.y * along.y.abs();
+        TAIL_GAP + 2.0 * across + tail.gap_after(chosen)
     };
     let two_digits = 99;
     // Across the screen and down it, the main axes of the two directions.
-    let widest_tail = [Vec2::X, Vec2::Y]
-        .into_iter()
-        .flat_map(|along| {
-            [
-                Tail::Number(two_digits),
-                Tail::Square { filled: false },
-                Tail::Least(two_digits),
-            ]
-            .map(|tail| tail_room(tail, along))
-        })
-        .fold(0.0, f32::max);
+    let widest_tail = |chosen: bool| {
+        [Vec2::X, Vec2::Y]
+            .into_iter()
+            .flat_map(|along| {
+                [
+                    Tail::Number(two_digits),
+                    Tail::Square { filled: false },
+                    Tail::Least(two_digits),
+                ]
+                .map(|tail| tail_room(tail, chosen, along))
+            })
+            .fold(0.0, f32::max)
+    };
     // Only an arc that takes, reads or inhibits has a tail.
     let head_with_tail = ARROW_LENGTH.max(2.0 * INHIBITOR_RADIUS);
     let widest_head = head_with_tail.max(UNKNOWN_ROOM);
-    let longest_period = [Line::Solid, Line::Dashed, Line::Dotted, Line::DashDotted]
-        .into_iter()
-        .filter_map(Line::pattern)
-        .map(|pattern| pattern.iter().flatten().sum::<f32>())
-        .fold(0.0, f32::max);
-    (widest_tail + head_with_tail).max(widest_head) + 2.0 * OUTLINE_CLEARANCE + longest_period
+    let longest_period = |lines: &[Line]| {
+        lines
+            .iter()
+            .filter_map(|line| line.pattern())
+            .map(|pattern| pattern.iter().flatten().sum::<f32>())
+            .fold(0.0, f32::max)
+    };
+    let every = [Line::Solid, Line::Dashed, Line::Dotted, Line::DashDotted];
+    let taking = [Line::Solid, Line::Dashed];
+    let plain = (widest_tail(false) + head_with_tail).max(widest_head) + longest_period(&every);
+    let chosen = widest_tail(true) + ARROW_LENGTH + longest_period(&taking);
+    plain.max(chosen) + 2.0 * OUTLINE_CLEARANCE
 }
 
 /// Where each part of an arc is drawn, from the points of its arrow
@@ -343,6 +404,9 @@ pub(crate) struct ArcShape {
     pub(crate) head: HeadShape,
     /// The tail and where its centre is, for an arc that has one.
     pub(crate) tail: Option<(Tail, Vec2)>,
+    /// Whether the tail has a double outline, its transition's binding
+    /// function choosing the arc's tokens.
+    pub(crate) chosen: bool,
 }
 
 /// Where an arc's head is drawn.
@@ -393,18 +457,15 @@ impl ArcShape {
                 (HeadShape::Unknown(centre), UNKNOWN_ROOM)
             }
         };
+        let chosen = Tail::chosen(kind) && Tail::of(kind).is_some();
         let (tail, tail_room) = match Tail::of(kind) {
             Some(tail) => {
-                let half = tail.half_size();
+                let half = tail.drawn_half_size(chosen);
                 let along = (point_at(points, TAIL_PROBE.min(total)) - start).normalize_or_zero();
                 let extent = half.x * along.x.abs() + half.y * along.y.abs();
-                let gap_after = match tail {
-                    Tail::Number(_) => TAIL_GAP,
-                    Tail::Square { .. } | Tail::Least(_) => 0.0,
-                };
                 (
                     Some((tail, point_at(points, TAIL_GAP + extent))),
-                    TAIL_GAP + 2.0 * extent + gap_after,
+                    TAIL_GAP + 2.0 * extent + tail.gap_after(chosen),
                 )
             }
             None => (None, 0.0),
@@ -414,6 +475,7 @@ impl ArcShape {
             stretches: [line].into_iter().filter(|s| s.len() >= 2).collect(),
             head,
             tail,
+            chosen,
         })
     }
 }
@@ -499,6 +561,12 @@ pub(crate) enum HollowMark {
     /// A tail's square for every token with none needed, [`TAIL_BOX`] a
     /// side, its corners rounded to [`TAIL_CORNER`].
     Square,
+    /// The inner outline round the exact number of an arc whose tokens a
+    /// binding function chooses ([`Tail::boxed`]).
+    ChosenNumber(Tail),
+    /// The outer outline round the tail of such an arc
+    /// ([`Tail::outlined`]).
+    Chosen(Tail),
 }
 
 impl HollowMark {
@@ -523,14 +591,38 @@ impl HollowMark {
                     round(INHIBITOR_RADIUS - HOLLOW_STROKE),
                 )
             }
-            HollowMark::Square => (
-                rounded_outline(Vec2::splat(TAIL_BOX), TAIL_CORNER),
-                rounded_outline(
-                    Vec2::splat(TAIL_BOX - 2.0 * HOLLOW_STROKE),
-                    (TAIL_CORNER - HOLLOW_STROKE).max(0.0),
-                ),
-            ),
+            HollowMark::Square => box_band(Vec2::splat(TAIL_BOX), TAIL_CORNER),
+            HollowMark::ChosenNumber(tail) => box_band(tail.boxed(), TAIL_CORNER),
+            // Its corners go round those of the mark inside it.
+            HollowMark::Chosen(tail) => {
+                box_band(tail.outlined(), TAIL_CORNER + CHOSEN_GAP + HOLLOW_STROKE)
+            }
         }
+    }
+}
+
+/// The outlines of a hollow box of `size`, its corners rounded to `corner`.
+fn box_band(size: Vec2, corner: f32) -> (Vec<Vec2>, Vec<Vec2>) {
+    (
+        rounded_outline(size, corner),
+        rounded_outline(
+            size - Vec2::splat(2.0 * HOLLOW_STROKE),
+            (corner - HOLLOW_STROKE).max(0.0),
+        ),
+    )
+}
+
+/// The outlines of the double outline round `tail`, beside the mark the tail
+/// itself is drawn as, which is the inner of the two for a square or a
+/// least's box; each with the colour it is painted in, its tail's.
+fn chosen_marks(tail: Tail) -> Vec<(HollowMark, ArcMark)> {
+    match tail {
+        Tail::Number(_) => vec![
+            (HollowMark::ChosenNumber(tail), ArcMark::Full),
+            (HollowMark::Chosen(tail), ArcMark::Full),
+        ],
+        Tail::Square { .. } => vec![(HollowMark::Chosen(tail), ArcMark::Line)],
+        Tail::Least(_) => vec![(HollowMark::Chosen(tail), ArcMark::Full)],
     }
 }
 
@@ -586,7 +678,8 @@ fn mark_colour(palette: &Palette, arc: &ArcView, mark: ArcMark) -> Color {
 /// through `points` ([`ArcShape::of`]), as children of it, which is at its
 /// drawing's origin, so that they go with it when the view is built again:
 /// a filled arrowhead, a hollow circle, a filled or hollow square or a
-/// least's box, and the text, a bare number, a least or a `?`. Each is an
+/// least's box, the double outline of an arc a binding function decides, and
+/// the text, a bare number, a least or a `?`. Each is an
 /// [`ArcMark`]. The same for an arrow of a reach ([`ReachArrow`](crate::ReachArrow)),
 /// whose `arc` is its [`arrow`](crate::ReachArrow::arrow).
 #[allow(clippy::too_many_arguments)]
@@ -634,6 +727,12 @@ pub(crate) fn mark_visuals(
         }
         Some((Tail::Number(_), _)) | None => {}
     }
+    if let Some((tail, centre)) = shape.tail.filter(|_| shape.chosen) {
+        for (outline, mark) in chosen_marks(tail) {
+            let mesh = assets.hollow_mesh(outline, meshes);
+            fills.push((mesh, centre, Vec2::X, mark, "arc chosen"));
+        }
+    }
     for (mesh, at, along, mark, name) in fills {
         let material = assets.mark_material(mark_colour(palette, arc, mark), materials);
         commands.spawn((
@@ -652,7 +751,13 @@ pub(crate) fn mark_visuals(
     }
     match shape.tail {
         Some((Tail::Number(count), centre)) => {
-            texts.push((count.to_string(), TAIL_NUMBER_FONT, centre, ArcMark::Full));
+            // In its outlines as a least is in its box.
+            let font = if shape.chosen {
+                LEAST_FONT
+            } else {
+                TAIL_NUMBER_FONT
+            };
+            texts.push((count.to_string(), font, centre, ArcMark::Full));
         }
         Some((Tail::Least(count), centre)) => {
             texts.push((count.to_string(), LEAST_FONT, centre, ArcMark::Ground));
@@ -1172,6 +1277,10 @@ mod tests {
                 .into_iter()
                 .flat_map(move |count| [input(does, count), input(does, count).with_filter()])
             })
+            .chain(
+                [Count::Number(99), all(0), all(1), all(99)]
+                    .map(|count| input(Take, count).with_chosen()),
+            )
             .map(ArcViewKind::Input)
             .chain([ArcViewKind::Output, ArcViewKind::Merged])
             .collect();
@@ -1183,6 +1292,11 @@ mod tests {
                 let shape = ArcShape::of(kind, &points).expect("drawn");
                 let (from, to) = ends(&shape);
                 let (tail, head) = (from.distance(points[0]), to.distance(points[1]));
+                // An arc a binding function decides takes: dashed at most.
+                let longest = match shape.chosen {
+                    true => period(Line::Dashed),
+                    false => longest,
+                };
                 let need = tail + head + 2.0 * OUTLINE_CLEARANCE + longest;
                 assert!(gap >= need - 1e-3, "{kind:?} {points:?}: {gap} < {need}");
                 widest = widest.max(need);
@@ -1540,7 +1654,15 @@ mod tests {
     /// where the mark is only a few pixels across.
     #[test]
     fn a_hollow_mark_is_a_band_inside_its_edge_that_leaves_its_inside_open() {
-        for mark in [HollowMark::Circle, HollowMark::Square] {
+        let chosen = Tail::Number(12);
+        for mark in [
+            HollowMark::Circle,
+            HollowMark::Square,
+            HollowMark::ChosenNumber(chosen),
+            HollowMark::Chosen(chosen),
+            HollowMark::Chosen(Tail::Square { filled: true }),
+            HollowMark::Chosen(Tail::Least(3)),
+        ] {
             let (outer, inner) = mark.outlines();
             assert_eq!(outer.len(), inner.len(), "{mark:?}");
             assert!(area(&outer) > 0.0 && area(&inner) > 0.0, "{mark:?}");
@@ -1557,6 +1679,9 @@ mod tests {
                 HollowMark::Square => {
                     assert_eq!(outer, rounded_outline(Vec2::splat(TAIL_BOX), TAIL_CORNER));
                 }
+                // As large as what they go round needs
+                // (`binding_tests`).
+                HollowMark::ChosenNumber(_) | HollowMark::Chosen(_) => {}
             }
             // The inside's edge, the band's width in from it.
             for point in &inner {

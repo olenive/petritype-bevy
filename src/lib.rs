@@ -195,6 +195,10 @@
 //!   a [`FilterSummary`] and a transition's guard a [`GuardSummary`], which
 //!   the inspector writes as a reader would, and the drawing writes the
 //!   guard under its transition's name.
+//! - A transition's binding function is a [`BindingSummary`], a row of its
+//!   box and of the inspector; each arc it decides ([`InputArc`]'s `chosen`)
+//!   has a double outline round the number or square at its place, one of a
+//!   single token having neither.
 //!   A hidden token keeps its entity, marked [`FilteredOut`], and
 //!   [`HiddenTokens`] counts them, so that counts read `matching / count`
 //!   and a banner says how many are hidden. The [`FilterBar`] lists the keys
@@ -430,6 +434,8 @@ mod activity_window;
 mod arcs;
 #[cfg(test)]
 mod batch_tests;
+#[cfg(test)]
+mod binding_tests;
 mod camera;
 mod clock;
 mod clock_rate;
@@ -526,10 +532,10 @@ pub use petritype_layout::{
     TOKENS_DRAWN,
 };
 pub use reader::{
-    AbandonedFiring, ArcSummary, ControlInfo, Epoch, FilterSummary, FiringLimits, GuardSummary,
-    HeldBackSummary, HoldingSummary, InnerNet, KeySummary, LeftBehindSummary, LimitPlace,
-    LimitSummary, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer, PressStatus,
-    PrioritySummary, ReachSummary, RoomReservedSummary, ThreadLimit, TieBreakSummary,
+    AbandonedFiring, ArcSummary, BindingSummary, ControlInfo, Epoch, FilterSummary, FiringLimits,
+    GuardSummary, HeldBackSummary, HoldingSummary, InnerNet, KeySummary, LeftBehindSummary,
+    LimitPlace, LimitSummary, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
+    PressStatus, PrioritySummary, ReachSummary, RoomReservedSummary, ThreadLimit, TieBreakSummary,
     TransitionSummary,
 };
 pub use redraw::{DrawOnChange, DrawOnChangePlugin, EASED_FRAME, Redraw, SLOW_FRAME};

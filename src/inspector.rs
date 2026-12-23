@@ -43,7 +43,7 @@ use crate::camera::{CanvasEdges, INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::clock::LaunchTime;
 use crate::controls::{BAR_HEIGHT, state_line_of, truncate};
 use crate::convert::ToBevy;
-use crate::filter::{TokenFilter, filter_label, guard_label, key_text, query_text};
+use crate::filter::{TokenFilter, binding_text, filter_label, guard_label, key_text, query_text};
 use crate::groups::{group_count, group_members};
 use crate::histories::{Histories, NetHistory};
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked, Shield};
@@ -1335,9 +1335,10 @@ fn token_number(token: TokenId) -> String {
 /// `at least 2`; the places of its tokens' nets that its transition
 /// function reaches, each with what the function removes there where its
 /// entry states it ([`reach_text`]),
-/// `reaches Orders In, Shots Out (removes 1 or more)`; and, for an arc
+/// `reaches Orders In, Shots Out (removes 1 or more)`; for an arc
 /// that cancels what is reserved in those nets, the libraries' words for
-/// it, `cancels reserved`. An arc that
+/// it, `cancels reserved`; and, for one whose tokens its transition's
+/// binding function chooses, `chosen by its binding function`. An arc that
 /// takes or reads one token without a list is `one`, one that declares a
 /// list of a number `a list of` it, a 1 included, and an inhibitor's count
 /// of 1 `one`.
@@ -1346,7 +1347,7 @@ fn input_arc_text(
     count: Count,
     filter: Option<&FilterSummary>,
     reaches: &[ReachSummary],
-    cancels_reserved: bool,
+    (cancels_reserved, chosen): (bool, bool),
 ) -> String {
     let verb = match does {
         InputDoes::Take => "takes",
@@ -1374,6 +1375,9 @@ fn input_arc_text(
     }
     if cancels_reserved {
         text.push_str(", cancels reserved");
+    }
+    if chosen {
+        text.push_str(", chosen by its binding function");
     }
     text
 }
@@ -1670,6 +1674,7 @@ fn panel_rows(
                         filter,
                         reaches,
                         cancels_reserved,
+                        chosen,
                     } if p == place => {
                         takers.push(format!(
                             "{name} to {}: {}",
@@ -1679,7 +1684,7 @@ fn panel_rows(
                                 count,
                                 filter.as_ref(),
                                 &reaches,
-                                cancels_reserved
+                                (cancels_reserved, chosen)
                             )
                         ));
                     }
@@ -1716,11 +1721,13 @@ fn panel_rows(
                 format!("Transition: {}", info.name),
             ));
             // Its guard in the drawing's words, without the brackets the
-            // drawing sets it in under the name, then its placement
-            // function by its name, as the drawings have it after the
-            // guard.
+            // drawing sets it in under the name; its binding function, with
+            // the arcs it names; and its placement function by its name.
             if let Some(guard) = &info.guard {
                 rows.push(body(format!("guard: {}", guard_label(guard))));
+            }
+            if let Some(binding) = &info.binding_function {
+                rows.push(body(format!("binding: {}", binding_text(binding))));
             }
             if let Some(placement) = &info.placement_function {
                 rows.push(body(format!("placement: {placement}")));
@@ -1815,6 +1822,7 @@ fn panel_rows(
                         filter,
                         reaches,
                         cancels_reserved,
+                        chosen,
                     } if t == transition => {
                         inputs.push(format!(
                             "{name} from {}: {}",
@@ -1824,7 +1832,7 @@ fn panel_rows(
                                 count,
                                 filter.as_ref(),
                                 &reaches,
-                                cancels_reserved
+                                (cancels_reserved, chosen)
                             )
                         ));
                     }
@@ -2479,6 +2487,26 @@ mod shop_net;
 #[allow(dead_code, unreachable_pub)]
 #[rustfmt::skip]
 mod traffic_light_net;
+
+/// What the panel says of `transition` of `net`, for the crate's tests.
+#[cfg(test)]
+pub(crate) fn rows_for_test(net: &NetView, transition: TransitionId) -> Vec<String> {
+    panel_rows(
+        net,
+        Selection::Transition(transition),
+        &FiringStats::default(),
+        (None, None),
+        RunMode::Idle,
+        Executor::Threads,
+        &TokenFilter::default(),
+        None,
+        None,
+        0,
+    )
+    .into_iter()
+    .map(|row| row.text)
+    .collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -6191,8 +6219,9 @@ mod tests {
 
     /// What the hover and the inspector say a row of reading external state
     /// means.
-    const READS_OUTSIDE: &str = "its guard, a filter or its priority reads what the net does not \
-                                 hold, so the net asks again rather than keeping the answer";
+    const READS_OUTSIDE: &str = "its guard, a filter, its priority or its binding function \
+                                 reads what the net does not hold, so the net asks again rather \
+                                 than keeping the answer";
 
     /// A transition's firings in flight are said each by its id with its
     /// time so far, counted from its launch as the state gives it, for a

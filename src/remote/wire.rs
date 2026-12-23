@@ -35,6 +35,7 @@ use serde::de::{self, Deserializer};
 use serde_json::Value;
 
 use super::PathStep;
+use crate::reader::BindingSummary;
 
 /// One line from the net process, read.
 #[derive(Debug, Clone, PartialEq)]
@@ -769,6 +770,11 @@ pub(crate) struct Transition {
     /// does not fit its function refuses the topology, as a filter does.
     #[serde(default)]
     pub(crate) guard: Option<Guard>,
+    /// Its binding function (§5.1, §13.5), absent for a transition with
+    /// none; one that does not fit its function refuses the topology, as a
+    /// guard does.
+    #[serde(default)]
+    pub(crate) binding_function: Option<BindingFunction>,
     /// The name of its placement function (§5.1), absent for a transition
     /// with none; one that is not its name alone refuses the topology, as
     /// it does in the runners ([`placement_function`]).
@@ -1161,6 +1167,11 @@ pub(crate) struct TopologyArc {
     /// other arc and as anything else ([`arc_lacks`]).
     #[serde(default)]
     pub(crate) cancels_reserved: Option<bool>,
+    /// On an input arc that takes, `"binding_function"` where its
+    /// transition's binding function chooses its tokens (§13.5); absent
+    /// otherwise, and refused on any other arc and as any other word.
+    #[serde(default)]
+    pub(crate) chosen_by: Option<String>,
 }
 
 /// An entry of an input arc's `reaches` (§5.1): the place, by its name in
@@ -1390,12 +1401,16 @@ fn arcs_in_full<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Topolo
     }
 }
 
+/// What `chosen_by` says of an arc, the one word the protocol writes there.
+const CHOSEN_BY: &str = "binding_function";
+
 /// The field the arc `arc` lacks that the protocol always sends there, or
 /// the field it carries where the protocol refuses it, or `None` (§5.1): an
 /// input arc's `does`; an arc that takes or reads carries no `count`, and
 /// its `at_least` where its `list_of` is `"all"`; an inhibitor arc its
 /// `count`; neither it nor an output arc a `list_of`; and only an arc that
-/// takes carries `cancels_reserved`, and only as `true`. An arc whose
+/// takes carries `cancels_reserved`, only as `true`, and `chosen_by`, only
+/// as `"binding_function"`. An arc whose
 /// `does` this version does not know is read as it stands.
 fn arc_lacks(arc: &Value) -> Option<String> {
     let text = |field: &str| arc.get(field).and_then(Value::as_str).unwrap_or_default();
@@ -1418,6 +1433,16 @@ fn arc_lacks(arc: &Value) -> Option<String> {
     let cancels = arc
         .get("cancels_reserved")
         .filter(|cancels| !cancels.is_null());
+    let chosen_by = arc.get("chosen_by").filter(|chooser| !chooser.is_null());
+    if let Some(chooser) = chosen_by.filter(|chooser| *chooser != CHOSEN_BY)
+        && let direction @ ("in" | "out") = text("direction")
+    {
+        let kind = if direction == "in" { "input" } else { "output" };
+        return refused(
+            kind,
+            &format!("`chosen_by: {chooser}`, where the protocol writes only {CHOSEN_BY:?}"),
+        );
+    }
     match text("direction") {
         "in" | "out" if cancels.is_some_and(|cancels| cancels != &Value::Bool(true)) => {
             let kind = if text("direction") == "in" {
@@ -1439,6 +1464,12 @@ fn arc_lacks(arc: &Value) -> Option<String> {
                 "`cancels_reserved`, which only an arc that takes declares",
             );
         }
+        "out" if chosen_by.is_some() => {
+            return refused(
+                "output",
+                "`chosen_by`: a binding function decides only arcs that take",
+            );
+        }
         _ => return None,
     }
     if !has("does") {
@@ -1450,6 +1481,13 @@ fn arc_lacks(arc: &Value) -> Option<String> {
             &format!(
                 "`cancels_reserved` and {}: only an arc that takes cancels what is reserved in \
                  the nets of the tokens it takes",
+                if does == "read" { "reads" } else { "inhibits" }
+            ),
+        ),
+        does @ ("read" | "inhibit") if chosen_by.is_some() => refused(
+            "input",
+            &format!(
+                "`chosen_by` and {}: a binding function decides only arcs that take",
                 if does == "read" { "reads" } else { "inhibits" }
             ),
         ),
@@ -1905,6 +1943,131 @@ impl<'de> Deserialize<'de> for Guard {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         Guard::read(&value).map_err(de::Error::custom)
+    }
+}
+
+/// A transition's binding function as the protocol writes it (§5.1, §13.5),
+/// in a filter's shape: `{"function": "as_much_as_fits", "arc": "parcels",
+/// "least": 1, "most": {"parameter": "load"}}`, the least and the most only
+/// where given; `{"function": "declaration_order", "arcs": ["a", "b"]}` and
+/// `even_shares` alike, `[]` naming none, so every arc of all; and a
+/// designer's by its name alone, `{"function": "heaviest_two"}`.
+///
+/// Read as the runners read one, strictly (see [`BindingFunction::read`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BindingFunction(pub(crate) BindingSummary);
+
+impl BindingFunction {
+    /// Reads a binding function as the runners read one: an object whose
+    /// `function` is a string of one character or more, a member given as
+    /// `null` being absent (§2). `as_much_as_fits` has `arc`, a name, and
+    /// perhaps `least`, a whole number of 0 or more, and `most`, one of 1 or
+    /// more, each a net parameter by its name instead; `declaration_order`
+    /// and `even_shares` have `arcs` alone, a list of names, perhaps empty;
+    /// any other function is a designer's, with nothing beside its name.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the shape.
+    pub(crate) fn read(value: &Value) -> Result<Self, String> {
+        let Value::Object(object) = value else {
+            return Err("a binding function is an object".into());
+        };
+        let member = |name: &str| object.get(name).filter(|member| !member.is_null());
+        let function = match member("function") {
+            None => return Err("a binding function has a \"function\"".into()),
+            Some(Value::String(function)) if !function.is_empty() => function.as_str(),
+            Some(_) => {
+                return Err(
+                    "a binding function's \"function\" is a string of one character or more".into(),
+                );
+            }
+        };
+        let (required, optional): (&[&str], &[&str]) = match function {
+            "as_much_as_fits" => (&["arc"], &["least", "most"]),
+            "declaration_order" | "even_shares" => (&["arcs"], &[]),
+            _ => (&[], &[]),
+        };
+        if let Some((unknown, _)) = object.iter().find(|(name, member)| {
+            !member.is_null()
+                && *name != "function"
+                && !required.contains(&name.as_str())
+                && !optional.contains(&name.as_str())
+        }) {
+            return Err(format!("binding function {function:?} has no {unknown:?}"));
+        }
+        let name = |value: &Value| match value {
+            Value::String(name) if !name.is_empty() => Some(name.clone()),
+            _ => None,
+        };
+        let arcs = || {
+            member("arcs")
+                .and_then(Value::as_array)
+                .and_then(|arcs| arcs.iter().map(name).collect::<Option<Vec<String>>>())
+                .ok_or_else(|| {
+                    format!(
+                        "binding function {function:?} needs \"arcs\", a list of names, each of \
+                         one character or more"
+                    )
+                })
+        };
+        let bound = |which: &str, lowest: u32| {
+            member(which)
+                .map(|given| binding_bound(given, which, lowest))
+                .transpose()
+        };
+        Ok(BindingFunction(match function {
+            "as_much_as_fits" => BindingSummary::AsMuchAsFits {
+                arc: member("arc").and_then(name).ok_or(
+                    "binding function \"as_much_as_fits\" needs an \"arc\", a string of one \
+                     character or more",
+                )?,
+                least: bound("least", 0)?,
+                most: bound("most", 1)?,
+            },
+            "declaration_order" => BindingSummary::DeclarationOrder { arcs: arcs()? },
+            "even_shares" => BindingSummary::EvenShares { arcs: arcs()? },
+            designers => BindingSummary::Function {
+                name: designers.to_owned(),
+            },
+        }))
+    }
+}
+
+/// A bound of `as_much_as_fits`, its `least` or `most`, named `which`:
+/// `{"parameter": "<name>"}` alone, or a whole number of `lowest` or more.
+fn binding_bound(
+    given: &Value,
+    which: &str,
+    lowest: u32,
+) -> Result<petritype::BindingBound, String> {
+    let parameter = given
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("parameter"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(|name| petritype::BindingBound::Parameter(name.to_owned()));
+    let number = given
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .filter(|number| *number >= lowest)
+        .map(petritype::BindingBound::Number);
+    parameter.or(number).ok_or_else(|| {
+        format!(
+            "binding function \"as_much_as_fits\" has a {which:?} that is a whole number, \
+             {lowest} or more, or {{\"parameter\": \"<name>\"}}, not {given}"
+        )
+    })
+}
+
+/// A topology's binding function is read as [`BindingFunction::read`] reads
+/// one: one that does not fit its function refuses the topology, as it does
+/// in the runners.
+impl<'de> Deserialize<'de> for BindingFunction {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        BindingFunction::read(&value).map_err(de::Error::custom)
     }
 }
 

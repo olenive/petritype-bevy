@@ -19,11 +19,11 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use bevy::prelude::*;
-use petritype::{Comparison, Filter, KeyValue, Keys, Operand, PlaceId};
+use petritype::{BindingBound, Comparison, Filter, KeyValue, Keys, Operand, PlaceId};
 
 use crate::mirror::{DirtyPlaces, StaleLabel, Unplaced};
 use crate::reader::{
-    Epoch, FilterSummary, GuardSummary, HeldInPlace, KeySummary, NetReader, NetView,
+    BindingSummary, Epoch, FilterSummary, GuardSummary, HeldInPlace, KeySummary, NetReader, NetView,
 };
 use crate::remote::RemoteNet;
 use crate::view::{FilteredOut, InPane, TokenView, Tween, ViewFilter, ViewIndex};
@@ -472,6 +472,52 @@ pub(crate) fn guard_label(guard: &GuardSummary) -> String {
             .collect::<Vec<_>>()
             .join(" and "),
         GuardSummary::Function { name } => name.clone(),
+    }
+}
+
+/// A transition's binding function in the words the libraries' drawings
+/// write after `binding`: a designer's by its name, `declaration order` and
+/// `even shares` whatever arcs they name, and `parcels as much as fits` with
+/// `, at least 1` and `, up to 4` where given, a net parameter in angle
+/// brackets, `up to <load>`.
+pub(crate) fn binding_label(binding: &BindingSummary) -> String {
+    match binding {
+        BindingSummary::AsMuchAsFits { arc, least, most } => {
+            let mut words = format!("{arc} as much as fits");
+            for (said, bound) in [("at least", least), ("up to", most)] {
+                match bound {
+                    Some(BindingBound::Number(number)) => {
+                        words.push_str(&format!(", {said} {number}"));
+                    }
+                    Some(BindingBound::Parameter(name)) => {
+                        words.push_str(&format!(", {said} <{name}>"));
+                    }
+                    None => {}
+                }
+            }
+            words
+        }
+        BindingSummary::DeclarationOrder { .. } => "declaration order".to_string(),
+        BindingSummary::EvenShares { .. } => "even shares".to_string(),
+        BindingSummary::Function { name } => name.clone(),
+    }
+}
+
+/// The same as the inspector says it, with the arcs a standard function
+/// names, `even shares of north, south`, or, where it names none, that it
+/// decides every arc that takes all: `even shares of every arc that takes
+/// all`.
+pub(crate) fn binding_text(binding: &BindingSummary) -> String {
+    let label = binding_label(binding);
+    match binding {
+        BindingSummary::DeclarationOrder { arcs } | BindingSummary::EvenShares { arcs } => {
+            if arcs.is_empty() {
+                format!("{label} of every arc that takes all")
+            } else {
+                format!("{label} of {}", arcs.join(", "))
+            }
+        }
+        _ => label,
     }
 }
 

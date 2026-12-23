@@ -174,6 +174,7 @@ fn reading_external_state_is_a_row_and_the_hover_tells_each_row_with_its_meaning
         None,
         None,
         None,
+        None,
         Some(&external),
         Some(&timing),
         Some(&deadline),
@@ -186,9 +187,9 @@ fn reading_external_state_is_a_row_and_the_hover_tells_each_row_with_its_meaning
     assert_eq!(
         rows[1..],
         [
-            "reads external state: the clock, rechecked every 1s: its guard, a filter or its \
-             priority reads what the net does not hold, so the net asks again rather than keeping \
-             the answer",
+            "reads external state: the clock, rechecked every 1s: its guard, a filter, its \
+             priority or its binding function reads what the net does not hold, so the net asks \
+             again rather than keeping the answer",
             "after 30s: timing: due then, counted from the instant it became enabled, and firable \
              no sooner",
             "lands by every 5min: net-time deadline: each firing must have landed by then, \

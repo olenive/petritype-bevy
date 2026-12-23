@@ -44,10 +44,10 @@ use super::PathStep;
 use super::wire::{self, Enabling, NetRef, Notification, PlaceName, PlaceTokens, State};
 use crate::clock::{LaunchTime, NetClock};
 use crate::reader::{
-    AbandonedFiring, ArcSummary, BetweenTries, ControlInfo, FilterSummary, FiringLimits,
-    GuardSummary, HeldBackSummary, HoldingSummary, KeySummary, LeftBehindSummary, LimitPlace,
-    LimitSummary, PlaceSummary, PrioritySummary, ReachSummary, RoomReservedSummary, SubnetActivity,
-    ThreadLimit, TieBreakSummary, TransitionSummary,
+    AbandonedFiring, ArcSummary, BetweenTries, BindingSummary, ControlInfo, FilterSummary,
+    FiringLimits, GuardSummary, HeldBackSummary, HoldingSummary, KeySummary, LeftBehindSummary,
+    LimitPlace, LimitSummary, PlaceSummary, PrioritySummary, ReachSummary, RoomReservedSummary,
+    SubnetActivity, ThreadLimit, TieBreakSummary, TransitionSummary,
 };
 use crate::view::InputDoes;
 use crate::waiting::Outranker;
@@ -266,6 +266,8 @@ pub(crate) struct RemoteTransition {
     pub(crate) group: Option<String>,
     /// Its guard, or `None`.
     pub(crate) guard: Option<GuardSummary>,
+    /// Its binding function, or `None`.
+    pub(crate) binding_function: Option<BindingSummary>,
     /// The name of its placement function, or `None`.
     pub(crate) placement_function: Option<String>,
     /// How its function runs, or `None` when the topology does not say, or
@@ -1200,6 +1202,7 @@ impl Mirror {
                 detail: detail_rows(transition.detail.as_ref()),
                 group: transition.group,
                 guard: transition.guard.as_ref().map(guard_summary),
+                binding_function: transition.binding_function.map(|binding| binding.0),
                 placement_function: transition.placement_function,
                 runs: runs(&transition.name, &transition.runs),
                 waits_for_launch: transition.waits_for_launch,
@@ -1637,6 +1640,7 @@ impl Mirror {
                 detail: Vec::new(),
                 group: info.group.map(str::to_string),
                 guard: info.guard.map(GuardSummary::of),
+                binding_function: info.binding_function.map(BindingSummary::of),
                 placement_function: info.placement_function.map(str::to_string),
                 runs: Some(info.runs),
                 waits_for_launch: info.waits_for_launch,
@@ -1669,7 +1673,7 @@ impl Mirror {
             .map(AbandonedFiring::of_local)
             .collect();
         mirror.threads = Some(ThreadLimit::of_net(net));
-        mirror.arcs = net.arcs().filter_map(ArcSummary::of).collect();
+        mirror.arcs = ArcSummary::of_net(net);
         mirror.controls = ControlInfo::of_net(net);
         mirror.groups = net.groups().map(str::to_string).collect();
         mirror
@@ -1785,8 +1789,8 @@ impl Mirror {
     /// [`InputDoes::Unknown`], with a warning, so that it is drawn as
     /// unknown and never as an arc that takes; its count, its least, its
     /// filter, places by id (§13.5), the places it says it reaches, as the
-    /// wire names them, none when it names none, and whether it cancels
-    /// what is reserved.
+    /// wire names them, none when it names none, whether it cancels
+    /// what is reserved, and whether a binding function chooses its tokens.
     fn arc(&self, arc: &wire::TopologyArc) -> Option<ArcSummary> {
         let place = self
             .resolve_name(&PlaceName::of(&arc.place, arc.port.as_deref()))
@@ -1812,6 +1816,7 @@ impl Mirror {
                     filter: arc.filter.as_ref().map(Self::filter_summary),
                     reaches: arc.reaches.iter().map(reach_summary).collect(),
                     cancels_reserved: arc.cancels_reserved == Some(true),
+                    chosen: arc.chosen_by.is_some() && does == InputDoes::Take,
                 })
             }
             "out" => Some(ArcSummary::Output {
@@ -4398,6 +4403,7 @@ impl Mirror {
             detail: record.detail.clone(),
             group: record.group.clone(),
             guard: record.guard.clone(),
+            binding_function: record.binding_function.clone(),
             placement_function: record.placement_function.clone(),
             runs: record.runs,
             waits_for_launch: record.waits_for_launch,
@@ -4759,6 +4765,7 @@ mod tests {
             filter: filter.as_ref().map(FilterSummary::of),
             reaches: Vec::new(),
             cancels_reserved: false,
+            chosen: false,
         }
     }
 
@@ -5016,6 +5023,7 @@ mod tests {
             filter,
             reaches: Vec::new(),
             cancels_reserved: false,
+            chosen: false,
         };
         let one = Count::One;
         assert_eq!(
@@ -5303,6 +5311,7 @@ mod tests {
                     filter: None,
                     reaches: Vec::new(),
                     cancels_reserved: false,
+                    chosen: false,
                 },
                 ArcSummary::Input {
                     name: "unit".into(),
@@ -5318,6 +5327,7 @@ mod tests {
                         None,
                     )],
                     cancels_reserved: false,
+                    chosen: false,
                 },
                 ArcSummary::Output {
                     name: "unit".into(),
@@ -5352,6 +5362,7 @@ mod tests {
                         ),
                     ],
                     cancels_reserved: true,
+                    chosen: false,
                 },
                 // An output arc has no reaches: what one sends is dropped.
                 ArcSummary::Output {
@@ -5370,6 +5381,7 @@ mod tests {
                     filter: None,
                     reaches: Vec::new(),
                     cancels_reserved: false,
+                    chosen: false,
                 },
                 ArcSummary::Input {
                     name: "unit".into(),
@@ -5388,6 +5400,7 @@ mod tests {
                         }),
                     )],
                     cancels_reserved: false,
+                    chosen: false,
                 },
                 ArcSummary::Output {
                     name: "report".into(),
