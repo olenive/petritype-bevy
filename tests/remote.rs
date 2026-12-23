@@ -214,7 +214,7 @@ fn a_firing_runs_between_launched_and_landed() {
         "launched",
         json!({"firing": 1, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "1", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Running);
@@ -227,7 +227,7 @@ fn a_firing_runs_between_launched_and_landed() {
         json!({"firing": 1, "transition": "Sort",
                "produced": [{"arc": "parcel", "place": "Sorting", "id": "8",
                              "label": "Parcel { id: 1 }"}],
-               "duration_ms": 0.5, "marking_version": 2, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_ne!(transition_state(&mut app, SORT), TransitionState::Running);
@@ -286,7 +286,7 @@ fn a_token_taken_by_an_arc_this_viewer_does_not_know_travels_nothing() {
         "launched",
         json!({"firing": 1, "transition": "Mystery",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "1", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(
@@ -300,7 +300,7 @@ fn a_token_taken_by_an_arc_this_viewer_does_not_know_travels_nothing() {
         "launched",
         json!({"firing": 2, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "2", "does": "take"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(token_view(&mut app, token(2)).is_none());
@@ -321,7 +321,7 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
         "launched",
         json!({"firing": 1, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "4", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -334,7 +334,7 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
         "failed",
         json!({"firing": 1, "transition": "Sort", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "4"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -364,7 +364,7 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
         "launched",
         json!({"firing": 2, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "4", "does": "take"}],
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
@@ -372,7 +372,7 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
         json!({"firing": 2, "transition": "Sort", "kind": "transition_function", "error": "boom again",
                "restored": false,
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "4"}],
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -405,7 +405,7 @@ fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
     let failed = |version: u64, firing: u64, kind: &str| {
         json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "4"}],
-               "marking_version": version, "running": false})
+               "marking_stamp": version, "running": false, "running_stamp": 0})
     };
     notify(&handle, "launched", sort_launched(1, 1, 4));
     update(&mut app);
@@ -489,7 +489,7 @@ fn a_token_passed_on_over_the_wire_keeps_its_id_and_its_disc() {
         "launched",
         json!({"firing": 1, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "1", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(discs_of(&mut app, token(1)), [disc], "on its way in");
@@ -498,7 +498,7 @@ fn a_token_passed_on_over_the_wire_keeps_its_id_and_its_disc() {
         "landed",
         json!({"firing": 1, "transition": "Sort",
                "produced": [{"arc": "parcel", "place": "Sorting", "id": "1", "label": parcel(1)}],
-               "duration_ms": 0.5, "marking_version": 2, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(tokens_of(&mut app, SORTING), [token(1)]);
@@ -551,14 +551,14 @@ fn a_places_tokens_are_listed_in_the_wires_order_not_by_id() {
         "launched",
         json!({"firing": 1, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "2", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "landed",
         json!({"firing": 1, "transition": "Sort",
                "produced": [{"arc": "parcel", "place": "Sorting", "id": "2", "label": parcel(2)}],
-               "duration_ms": 0.5, "marking_version": 2, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -572,14 +572,14 @@ fn a_places_tokens_are_listed_in_the_wires_order_not_by_id() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Sorting", "id": "30", "marking_version": 3, "running": false}),
+        json!({"place": "Sorting", "id": "30", "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_place_tokens");
     respond(
         &handle,
         &id,
-        json!({"place": "Sorting", "marking_version": 3, "count": 3, "offset": 0,
+        json!({"place": "Sorting", "marking_stamp": 3, "count": 3, "offset": 0,
                "limit": 200, "tokens": [wire_token(9), wire_token(4), wire_token(2)],
                "has_more": false}),
     );
@@ -628,8 +628,9 @@ fn a_failed_firing_puts_a_token_back_in_its_slot_whatever_its_id() {
     let mut version = 0;
     let mut say = |handle: &ScriptedHandle, method: &str, mut params: Value| {
         version += 1;
-        params["marking_version"] = json!(version);
+        params["marking_stamp"] = json!(version);
         params["running"] = json!(false);
+        params["running_stamp"] = json!(0);
         notify(handle, method, params);
     };
     for (method, params) in steps {
@@ -686,7 +687,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
         &handle,
         "added",
         json!({"place": "Sorting", "id": "8", "label": "Parcel(id=8, deferrals=0)",
-               "fill": "#00ff00", "marking_version": 1, "running": false}),
+               "fill": "#00ff00", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -697,7 +698,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Receiving", "id": "7", "marking_version": 2, "running": false}),
+        json!({"place": "Receiving", "id": "7", "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(token_view(&mut app, token(7)).is_none());
@@ -707,7 +708,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
         &handle,
         "mutated",
         json!({"place": "Receiving", "id": "1", "label": "Parcel(id=1, deferrals=1)",
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -718,7 +719,8 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
     notify(
         &handle,
         "switched",
-        json!({"transition": "Stage", "switched_on": false, "marking_version": 4, "running": false}),
+        json!({"transition": "Stage", "switched_on": false, "marking_stamp": 4,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -734,7 +736,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
                             "firable": false, "waiting_for_thread": false},
                    "Dispatch Truck": {"enabling_degree": 1, "waiting_for_free_token": false,
                                       "firable": true, "waiting_for_thread": false}},
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -757,7 +759,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
         json!({"transitions": {
                    "Dispatch Truck": {"enabling_degree": 1, "waiting_for_free_token": false,
                                       "firable": false, "waiting_for_thread": false}},
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -823,7 +825,7 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
         json!({"firing": 1, "transition": "Sort", "kind": "timed_out",
                "error": "firing 1 of transition 'Sort' ran out of its real_time_limit of 300 s: its function, abandoned, has not returned, and no net launches beside it until it returns",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
-               "abandoned": true, "marking_version": 2, "running": false}),
+               "abandoned": true, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Failed);
@@ -864,7 +866,7 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
     notify(
         &handle,
         "function_returned",
-        json!({"firing": 1, "transition": "Sort", "marking_version": 3, "running": false}),
+        json!({"firing": 1, "transition": "Sort", "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(read(&mut app, |view| view.abandoned()).is_empty());
@@ -955,7 +957,7 @@ fn a_reload_rebuilds_the_view_and_forgets_the_old_net() {
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": 1, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_state");
@@ -1023,7 +1025,7 @@ fn a_capped_place_is_paged_when_an_unknown_token_is_named() {
     respond(
         &handle,
         &id,
-        json!({"place": "Receiving", "marking_version": 4, "count": 298, "offset": 0,
+        json!({"place": "Receiving", "marking_stamp": 4, "count": 298, "offset": 0,
                "limit": 200, "tokens": page, "has_more": true}),
     );
     app.world_mut().resource_mut::<Seen>().0.clear();
@@ -1068,7 +1070,7 @@ fn lines_the_viewer_cannot_read_are_skipped_until_the_process_goes() {
     notify(
         &handle,
         "teleported",
-        json!({"marking_version": 1, "running": false}),
+        json!({"marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     handle.push("this is not JSON");
     handle.push("[1, 2, 3]");
@@ -1471,7 +1473,7 @@ fn a_remote_nets_groups_start_closed_a_refetch_keeps_what_was_opened_and_a_reloa
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": 0, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_state");
@@ -1519,13 +1521,13 @@ fn a_token_keeps_the_fill_its_runtime_gave_it() {
         &handle,
         "added",
         json!({"place": "Receiving", "id": "30", "label": parcel(30), "fill": "#00ff00",
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "added",
         json!({"place": "Receiving", "id": "31", "label": parcel(31), "fill": "teal",
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -1539,7 +1541,7 @@ fn a_token_keeps_the_fill_its_runtime_gave_it() {
         &handle,
         "mutated",
         json!({"place": "Receiving", "id": "30", "label": parcel(30), "fill": "#0000ff",
-               "marking_version": 5, "running": false}),
+               "marking_stamp": 5, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -1550,7 +1552,7 @@ fn a_token_keeps_the_fill_its_runtime_gave_it() {
         &handle,
         "mutated",
         json!({"place": "Receiving", "id": "30", "label": parcel(30),
-               "marking_version": 6, "running": false}),
+               "marking_stamp": 6, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(

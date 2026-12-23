@@ -3319,15 +3319,15 @@ mod tests {
         };
         tell(
             "execution_stopped",
-            serde_json::json!({"reason": "no_enabled_transitions", "marking_version": 3,
-                               "running": false}),
+            serde_json::json!({"reason": "no_enabled_transitions", "marking_stamp": 3,
+                               "running": false, "running_stamp": 0}),
         );
         remote.pump();
         assert_eq!(waiting(&remote), None, "nothing waits");
         let words = "firing 4 of transition \"Board Depot\" waits for a launch";
         tell(
             "execution_stopped",
-            serde_json::json!({"reason": "waiting", "marking_version": 3, "running": false,
+            serde_json::json!({"reason": "waiting", "marking_stamp": 3, "running": false, "running_stamp": 0,
                                "waiting": {"kind": "launch", "words": words, "firing": 4,
                                            "transition": "Board Depot"}}),
         );
@@ -3337,11 +3337,11 @@ mod tests {
         tell(
             "clock",
             serde_json::json!({"now": "2026-12-08T10:00:05.000Z", "rate": 0,
-                               "marking_version": 3, "running": false}),
+                               "marking_stamp": 3, "running": false, "running_stamp": 0}),
         );
         tell(
             "enabled",
-            serde_json::json!({"transitions": {}, "marking_version": 3, "running": false}),
+            serde_json::json!({"transitions": {}, "marking_stamp": 3, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         assert_eq!(waiting(&remote), said, "a launch, whatever the clock says");
@@ -3349,7 +3349,7 @@ mod tests {
             "launched",
             serde_json::json!({"firing": 4, "transition": "Board Depot",
                                "launched_at": "2026-12-08T10:00:05.000Z",
-                               "marking_version": 4, "running": false}),
+                               "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         assert_eq!(waiting(&remote), None, "launched");
@@ -3378,7 +3378,7 @@ mod tests {
         assert_eq!(said(&remote), launch, "the state's");
         handle.push(
             json!({"method": "execution_stopped", "params": {
-                "reason": "waiting", "marking_version": 3, "running": false,
+                "reason": "waiting", "marking_stamp": 3, "running": false, "running_stamp": 0,
                 "waiting": {"kind": "clock", "words": "waits for the clock",
                             "at": "2026-12-08T11:00:00.000Z", "what": "fire",
                             "transition": "Board Depot"}}})
@@ -3393,7 +3393,7 @@ mod tests {
         // A stop `waiting` that says nothing of what for is skipped too.
         handle.push(
             json!({"method": "execution_stopped", "params": {
-                "reason": "waiting", "marking_version": 3, "running": false}})
+                "reason": "waiting", "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
@@ -3406,7 +3406,7 @@ mod tests {
         remote.pump();
         answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
         );
         remote.pump();
         state["waiting"]
@@ -3469,7 +3469,7 @@ mod tests {
         assert_eq!(remote.waiting_at(a_day_on), None, "its instant read");
         tell(
             "enabled",
-            json!({"transitions": {}, "marking_version": 3, "running": false}),
+            json!({"transitions": {}, "marking_stamp": 3, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         assert_eq!(
@@ -3484,8 +3484,8 @@ mod tests {
                     token whose net, at any depth, has a firing in flight";
         tell(
             "idle",
-            json!({"idle_since": "2026-12-08T10:00:00.000Z", "marking_version": 3,
-                   "running": true,
+            json!({"idle_since": "2026-12-08T10:00:00.000Z", "marking_stamp": 3,
+                   "running": true, "running_stamp": 1,
                    "waiting": {"kind": "free_token", "words": free, "transition": "Board Depot",
                                "token": {"place": "Depot", "id": "1"}, "use": "take",
                                "holder": {"transition": "Sit", "path": cabin_steps(),
@@ -3494,7 +3494,7 @@ mod tests {
         tell(
             "heartbeat",
             json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0,
-                   "marking_version": 3, "running": true}),
+                   "marking_stamp": 3, "running": true, "running_stamp": 1}),
         );
         remote.pump();
         assert_eq!(
@@ -3508,8 +3508,8 @@ mod tests {
         assert_eq!(sentence(&remote), Some(format!("waiting: {free}")));
         tell(
             "idle",
-            json!({"idle_since": "2026-12-08T10:00:00.000Z", "marking_version": 3,
-                   "running": true}),
+            json!({"idle_since": "2026-12-08T10:00:00.000Z", "marking_stamp": 3,
+                   "running": true, "running_stamp": 1}),
         );
         remote.pump();
         assert_eq!(said(&remote), None, "idle with nothing to wait for");
@@ -3517,7 +3517,7 @@ mod tests {
         let launch = "firing 4 of transition \"Board Depot\" waits for a launch";
         tell(
             "execution_stopped",
-            json!({"reason": "waiting", "marking_version": 3, "running": false,
+            json!({"reason": "waiting", "marking_stamp": 3, "running": false, "running_stamp": 0,
                    "waiting": {"kind": "launch", "words": launch, "firing": 4,
                                "transition": "Board Depot", "clock": clock_wait}}),
         );
@@ -3533,8 +3533,8 @@ mod tests {
         );
         tell(
             "removed",
-            json!({"place": "Platform@Depot", "id": "2", "marking_version": 4,
-                   "running": false}),
+            json!({"place": "Platform@Depot", "id": "2", "marking_stamp": 4,
+                   "running": false, "running_stamp": 0}),
         );
         remote.pump();
         assert_eq!(said(&remote), None, "a change of the net");
@@ -3542,20 +3542,20 @@ mod tests {
         // A gap: the state is asked for again, and a `clock` is heard
         // before its answer, which then says nothing.
         let mut later = city(2);
-        later["marking_version"] = json!(9);
+        later["marking_stamp"] = json!(9);
         later["waiting"] = json!({"kind": "launch", "words": launch, "firing": 4,
                                   "transition": "Board Depot"});
         tell(
             "removed",
-            json!({"place": "Platform@Depot", "id": "2", "marking_version": 8,
-                   "running": false}),
+            json!({"place": "Platform@Depot", "id": "2", "marking_stamp": 8,
+                   "running": false, "running_stamp": 0}),
         );
         remote.pump();
         assert!(!remote.is_live(), "reading the state again");
         tell(
             "clock",
-            json!({"now": "2026-12-08T10:00:05.000Z", "rate": 0, "marking_version": 4,
-                   "running": false}),
+            json!({"now": "2026-12-08T10:00:05.000Z", "rate": 0, "marking_stamp": 4,
+                   "running": false, "running_stamp": 0}),
         );
         remote.pump();
         answer(&handle, later.clone());
@@ -3565,11 +3565,11 @@ mod tests {
 
         // Asked again with nothing heard since: its `waiting` stands, but
         // not while a firing of the net's own is in flight.
-        later["marking_version"] = json!(12);
+        later["marking_stamp"] = json!(12);
         tell(
             "removed",
-            json!({"place": "Platform@Depot", "id": "2", "marking_version": 11,
-                   "running": false}),
+            json!({"place": "Platform@Depot", "id": "2", "marking_stamp": 11,
+                   "running": false, "running_stamp": 0}),
         );
         remote.pump();
         answer(&handle, later.clone());
@@ -3578,14 +3578,14 @@ mod tests {
             said(&remote).as_deref(),
             Some("waiting: firing 4 of Board Depot waits for its launch")
         );
-        later["marking_version"] = json!(15);
+        later["marking_stamp"] = json!(15);
         later["transitions"]["Board Depot"]["in_flight"] = json!([
             {"firing": 5, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": []}
         ]);
         tell(
             "removed",
-            json!({"place": "Platform@Depot", "id": "2", "marking_version": 14,
-                   "running": false}),
+            json!({"place": "Platform@Depot", "id": "2", "marking_stamp": 14,
+                   "running": false, "running_stamp": 0}),
         );
         remote.pump();
         answer(&handle, later);
@@ -3910,7 +3910,7 @@ mod tests {
                    "params": {"transitions": {"Board Depot": {"enabling_degree": 0,
                                                               "waiting_for_free_token": false,
                                                               "firable": false, "waiting_for_thread": false}},
-                              "marking_version": 3, "running": false}})
+                              "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
@@ -4082,7 +4082,7 @@ mod tests {
         assert_eq!(holds("cabin", 3), "holds cabin (3 tokens)");
         assert_eq!(holds("", 1), "holds a net (1 token)");
         let peek = Peek {
-            marking_version: 9,
+            marking_stamp: 9,
             places: vec![
                 ("Door".into(), 3),
                 ("Seats".into(), 0),
@@ -6462,7 +6462,7 @@ mod tests {
         handle.push(
             json!({"method": "function_returned", "params": {
                 "firing": 2, "transition": "Board Depot", "error": "panicked: the door jammed",
-                "marking_version": 4, "running": false}})
+                "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         let mut app = bar_app_on(remote, ViewMode::Interactive);
@@ -6666,7 +6666,7 @@ mod tests {
             }
             handle.push(
                 json!({"id": id, "result": {"firings": [firing],
-                                            "marking_version": 3, "running": false}})
+                                            "marking_stamp": 3, "running": false, "running_stamp": 0}})
                 .to_string(),
             );
             let mut log = String::new();

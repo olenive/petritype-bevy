@@ -309,7 +309,7 @@ pub(crate) struct LoadResult {
     /// The generation now loaded.
     pub(crate) generation: u64,
     /// The version at the time.
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
 }
 
 /// The answer to `get_state` (protocol §5).
@@ -326,9 +326,11 @@ pub(crate) struct State {
     /// Loads and resets so far.
     pub(crate) generation: u64,
     /// The version this state reflects.
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
     /// Whether the net process is running on its own.
     pub(crate) running: bool,
+    /// How often that has changed (protocol §4).
+    pub(crate) running_stamp: u64,
     /// The clock the net goes by, the loaded net's for every net inside it
     /// (protocol §5).
     pub(crate) clock: Clock,
@@ -2656,7 +2658,7 @@ pub(crate) struct PlaceTokens {
     #[serde(default)]
     pub(crate) port: Option<String>,
     /// The version the page reflects.
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
     /// The true count.
     pub(crate) count: usize,
     /// Where the page starts.
@@ -2724,9 +2726,11 @@ pub(crate) struct FireResult {
     pub(crate) reserved: Vec<AnsweredFiring>,
     /// The version after the launches.
     #[allow(dead_code)]
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
     /// Whether the net process is running.
     pub(crate) running: bool,
+    /// How often that has changed (protocol §4).
+    pub(crate) running_stamp: u64,
 }
 
 /// One firing an answer names (protocol §6.3): its id and transition, the
@@ -2783,14 +2787,14 @@ pub(crate) struct PressResult {
     pub(crate) reserved: Option<Vec<AnsweredFiring>>,
     /// The version after whatever it did.
     #[allow(dead_code)]
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
 }
 
 /// The answer to `query` (protocol §13.3).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct QueryResult {
     /// The version it reflects.
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
     /// How many tokens matched.
     pub(crate) count: usize,
     /// The first `token_limit` of them.
@@ -2817,7 +2821,7 @@ pub(crate) struct QueryMatch {
 pub(crate) struct DistinctResult {
     /// The version it reflects.
     #[allow(dead_code)]
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
     /// The key asked about.
     pub(crate) key: String,
     /// Its values, in order of first appearance.
@@ -2983,8 +2987,8 @@ pub(crate) struct Longest {
     pub(crate) nested_id: Option<String>,
 }
 
-/// A notification (protocol §7), each carrying the version after it and
-/// whether the net process is running.
+/// A notification (protocol §7), each carrying the marking stamp after it,
+/// whether the net process is running and how often that has changed.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 #[allow(dead_code)]
@@ -3021,15 +3025,17 @@ pub(crate) enum Notification {
         /// The new version of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
+        subnet_marking_stamps: BTreeMap<String, u64>,
         /// The new version of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
+        outer_marking_stamp: Option<u64>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A firing launched: the tokens it takes are out of their places,
     /// and its transition function may run. Every firing is told so, and
@@ -3077,15 +3083,17 @@ pub(crate) enum Notification {
         /// The new version of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
+        subnet_marking_stamps: BTreeMap<String, u64>,
         /// The new version of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
+        outer_marking_stamp: Option<u64>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A firing landed: what its transition function produced is in its
     /// places.
@@ -3106,15 +3114,17 @@ pub(crate) enum Notification {
         /// The new version of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
+        subnet_marking_stamps: BTreeMap<String, u64>,
         /// The new version of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
+        outer_marking_stamp: Option<u64>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A firing failed: nothing landed, and what it took is back.
     Failed {
@@ -3143,15 +3153,17 @@ pub(crate) enum Notification {
         /// The new version of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
+        subnet_marking_stamps: BTreeMap<String, u64>,
         /// The new version of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
+        outer_marking_stamp: Option<u64>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A try of a firing failed and another follows (protocol §6.3): the
     /// firing is between tries, its tokens and room with it, and nothing
@@ -3176,9 +3188,11 @@ pub(crate) enum Notification {
         #[serde(default)]
         abandoned: bool,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A try of a firing after its first was launched (protocol §6.3).
     TryLaunched {
@@ -3191,9 +3205,11 @@ pub(crate) enum Notification {
         /// When this try was launched.
         launched_at: String,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// The function of a failed firing, which the engine abandoned,
     /// returned: the net's `abandoned` no longer lists it.
@@ -3215,15 +3231,17 @@ pub(crate) enum Notification {
         /// by subnet place (protocol §12.7): what the function kept there
         /// coming free. Empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
+        subnet_marking_stamps: BTreeMap<String, u64>,
         /// The new version of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
+        outer_marking_stamp: Option<u64>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Who holds a net a token carries directly changed, or the room its
     /// holder reserved in it (protocol §7.1, §12.3): told on that net's
@@ -3237,9 +3255,11 @@ pub(crate) enum Notification {
         #[serde(default)]
         places: Vec<HeldPlace>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A token arrived from outside.
     Added {
@@ -3266,15 +3286,17 @@ pub(crate) enum Notification {
         /// The new version of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
+        subnet_marking_stamps: BTreeMap<String, u64>,
         /// The new version of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
+        outer_marking_stamp: Option<u64>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A token was removed from outside.
     Removed {
@@ -3293,15 +3315,17 @@ pub(crate) enum Notification {
         /// The new version of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
+        subnet_marking_stamps: BTreeMap<String, u64>,
         /// The new version of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
+        outer_marking_stamp: Option<u64>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A token changed in place.
     Mutated {
@@ -3330,15 +3354,17 @@ pub(crate) enum Notification {
         /// The new version of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
+        subnet_marking_stamps: BTreeMap<String, u64>,
         /// The new version of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
+        outer_marking_stamp: Option<u64>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Stands in for an `added`, `removed` or `mutated` about a token the
     /// connection's filter hides (§13.4): it moves the version, and says
@@ -3354,15 +3380,17 @@ pub(crate) enum Notification {
         /// The new version of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
+        subnet_marking_stamps: BTreeMap<String, u64>,
         /// The new version of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
+        outer_marking_stamp: Option<u64>,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A switch changed.
     Switched {
@@ -3371,18 +3399,22 @@ pub(crate) enum Notification {
         /// Its switch now.
         switched_on: bool,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// `set_param` took effect.
     ParamChanged {
         /// The parameter's name.
         param: String,
         /// The version after it.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// The marking was replaced wholesale: refetch.
     Reloaded {
@@ -3391,9 +3423,11 @@ pub(crate) enum Notification {
         /// `"load"`, `"reset"` or `"resync"`.
         reason: String,
         /// The version now.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Each transition whose enabling degree or waiting changed since the
     /// last `enabled`; one no longer enabled is told at 0, not waiting.
@@ -3404,9 +3438,11 @@ pub(crate) enum Notification {
         #[serde(default)]
         threads: Option<ThreadLimit>,
         /// The version now.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// The loaded net's clock was moved or given a new rate (protocol
     /// §6.3, §7.2): its reading, its rate and the earliest instant anything
@@ -3421,9 +3457,11 @@ pub(crate) enum Notification {
         #[serde(default)]
         next_due: Option<String>,
         /// The version now.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A `"24/7"` net found nothing to fire.
     Idle {
@@ -3438,9 +3476,11 @@ pub(crate) enum Notification {
         #[serde(default, deserialize_with = "checked_boxed")]
         waiting: Option<Box<Waiting>>,
         /// The version now.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// The net stopped running on its own.
     ExecutionStopped {
@@ -3463,9 +3503,11 @@ pub(crate) enum Notification {
         #[serde(default, deserialize_with = "checked_boxed")]
         waiting: Option<Box<Waiting>>,
         /// The version now.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Periodic while loaded: four counts over the whole tree, and the
     /// firing that has run longest.
@@ -3483,9 +3525,11 @@ pub(crate) enum Notification {
         #[serde(default)]
         longest: Option<Longest>,
         /// The version now.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Progress of a `load`.
     LoadProgress {
@@ -3496,13 +3540,15 @@ pub(crate) enum Notification {
         #[serde(deserialize_with = "present")]
         message: Option<String>,
         /// The version now.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// An event inside an inner net (protocol §12.4): the notification
     /// that net would send on its own, wrapped once whatever the depth. Not
-    /// a state notification of the outer net: `marking_version` is the
+    /// a state notification of the outer net: `marking_stamp` is the
     /// outer net's, unchanged, and the inner net's is in `event`.
     Nested {
         /// The inner net's path as the marking stood when the event
@@ -3515,9 +3561,11 @@ pub(crate) enum Notification {
         #[serde(deserialize_with = "inner_event")]
         event: Box<Notification>,
         /// The outer net's version, which this does not move.
-        marking_version: u64,
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A relay lost part of what the net process said (protocol §9): refetch.
     /// Never sent by a net process; the HTTP transport writes it. It carries
@@ -3612,50 +3660,22 @@ impl Notification {
 
     /// The version a state notification moves the marking to, or `None`
     /// for one that does not move it (protocol §7.2).
-    pub(crate) fn state_version(&self) -> Option<u64> {
+    pub(crate) fn state_stamp(&self) -> Option<u64> {
         match self {
-            Notification::Reserved {
-                marking_version, ..
-            }
-            | Notification::Launched {
-                marking_version, ..
-            }
-            | Notification::Landed {
-                marking_version, ..
-            }
-            | Notification::Failed {
-                marking_version, ..
-            }
-            | Notification::TryFailed {
-                marking_version, ..
-            }
-            | Notification::TryLaunched {
-                marking_version, ..
-            }
-            | Notification::FunctionReturned {
-                marking_version, ..
-            }
-            | Notification::Held {
-                marking_version, ..
-            }
-            | Notification::Added {
-                marking_version, ..
-            }
-            | Notification::Removed {
-                marking_version, ..
-            }
-            | Notification::Mutated {
-                marking_version, ..
-            }
-            | Notification::Hidden {
-                marking_version, ..
-            }
-            | Notification::Switched {
-                marking_version, ..
-            }
-            | Notification::ParamChanged {
-                marking_version, ..
-            } => Some(*marking_version),
+            Notification::Reserved { marking_stamp, .. }
+            | Notification::Launched { marking_stamp, .. }
+            | Notification::Landed { marking_stamp, .. }
+            | Notification::Failed { marking_stamp, .. }
+            | Notification::TryFailed { marking_stamp, .. }
+            | Notification::TryLaunched { marking_stamp, .. }
+            | Notification::FunctionReturned { marking_stamp, .. }
+            | Notification::Held { marking_stamp, .. }
+            | Notification::Added { marking_stamp, .. }
+            | Notification::Removed { marking_stamp, .. }
+            | Notification::Mutated { marking_stamp, .. }
+            | Notification::Hidden { marking_stamp, .. }
+            | Notification::Switched { marking_stamp, .. }
+            | Notification::ParamChanged { marking_stamp, .. } => Some(*marking_stamp),
             _ => None,
         }
     }
@@ -3663,44 +3683,44 @@ impl Notification {
     /// The new version of each subnet whose port places this changed, by
     /// subnet place (protocol §12.7): what the views of those subnets move
     /// to. `None` for a notification that changed none.
-    pub(crate) fn subnet_versions(&self) -> Option<&BTreeMap<String, u64>> {
+    pub(crate) fn subnet_stamps(&self) -> Option<&BTreeMap<String, u64>> {
         match self {
             Notification::Reserved {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Launched {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Landed {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Failed {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::FunctionReturned {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Added {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Removed {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Mutated {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Hidden {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
-            } => Some(subnet_marking_versions).filter(|versions| !versions.is_empty()),
+            } => Some(subnet_marking_stamps).filter(|versions| !versions.is_empty()),
             _ => None,
         }
     }
@@ -3708,44 +3728,44 @@ impl Notification {
     /// The new version of the net around this one, a subnet, when this
     /// changed one of this net's port places (protocol §12.7): what the
     /// mirror of that net moves to.
-    pub(crate) fn outer_version(&self) -> Option<u64> {
+    pub(crate) fn outer_stamp(&self) -> Option<u64> {
         match self {
             Notification::Reserved {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Launched {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Landed {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Failed {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::FunctionReturned {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Added {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Removed {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Mutated {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Hidden {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
-            } => *outer_marking_version,
+            } => *outer_marking_stamp,
             _ => None,
         }
     }
@@ -3794,77 +3814,33 @@ impl Notification {
         }
     }
 
-    /// The loaded net's marking version it was said at, which a
+    /// The loaded net's marking stamp it was said at, which a
     /// notification that moves no version gives as the version now, or
     /// `None` for a relay's `stream_gap` or `projection`, which give none.
-    pub(crate) fn said_version(&self) -> Option<u64> {
+    pub(crate) fn said_stamp(&self) -> Option<u64> {
         match self {
-            Notification::Reserved {
-                marking_version, ..
-            }
-            | Notification::Launched {
-                marking_version, ..
-            }
-            | Notification::Landed {
-                marking_version, ..
-            }
-            | Notification::Failed {
-                marking_version, ..
-            }
-            | Notification::TryFailed {
-                marking_version, ..
-            }
-            | Notification::TryLaunched {
-                marking_version, ..
-            }
-            | Notification::FunctionReturned {
-                marking_version, ..
-            }
-            | Notification::Held {
-                marking_version, ..
-            }
-            | Notification::Added {
-                marking_version, ..
-            }
-            | Notification::Removed {
-                marking_version, ..
-            }
-            | Notification::Mutated {
-                marking_version, ..
-            }
-            | Notification::Hidden {
-                marking_version, ..
-            }
-            | Notification::Switched {
-                marking_version, ..
-            }
-            | Notification::ParamChanged {
-                marking_version, ..
-            }
-            | Notification::Reloaded {
-                marking_version, ..
-            }
-            | Notification::Enabled {
-                marking_version, ..
-            }
-            | Notification::Clock {
-                marking_version, ..
-            }
-            | Notification::Idle {
-                marking_version, ..
-            }
-            | Notification::ExecutionStopped {
-                marking_version, ..
-            }
-            | Notification::Heartbeat {
-                marking_version, ..
-            }
-            | Notification::LoadProgress {
-                marking_version, ..
-            }
-            | Notification::Nested {
-                marking_version, ..
-            } => Some(*marking_version),
+            Notification::Reserved { marking_stamp, .. }
+            | Notification::Launched { marking_stamp, .. }
+            | Notification::Landed { marking_stamp, .. }
+            | Notification::Failed { marking_stamp, .. }
+            | Notification::TryFailed { marking_stamp, .. }
+            | Notification::TryLaunched { marking_stamp, .. }
+            | Notification::FunctionReturned { marking_stamp, .. }
+            | Notification::Held { marking_stamp, .. }
+            | Notification::Added { marking_stamp, .. }
+            | Notification::Removed { marking_stamp, .. }
+            | Notification::Mutated { marking_stamp, .. }
+            | Notification::Hidden { marking_stamp, .. }
+            | Notification::Switched { marking_stamp, .. }
+            | Notification::ParamChanged { marking_stamp, .. }
+            | Notification::Reloaded { marking_stamp, .. }
+            | Notification::Enabled { marking_stamp, .. }
+            | Notification::Clock { marking_stamp, .. }
+            | Notification::Idle { marking_stamp, .. }
+            | Notification::ExecutionStopped { marking_stamp, .. }
+            | Notification::Heartbeat { marking_stamp, .. }
+            | Notification::LoadProgress { marking_stamp, .. }
+            | Notification::Nested { marking_stamp, .. } => Some(*marking_stamp),
             Notification::StreamGap { .. } | Notification::Projection { .. } => None,
         }
     }
@@ -3897,7 +3873,7 @@ mod tests {
     fn full_state(transitions: Value) -> Value {
         json!({
             "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
-            "marking_version": 4, "running": false,
+            "marking_stamp": 4, "running": false, "running_stamp": 0,
             "topology": {"places": [], "transitions": transitions, "arcs": [],
                          "tie_break": "first_declared"},
             "transitions": {},
@@ -3925,22 +3901,19 @@ mod tests {
             r##"{"method":"launched","params":{"firing":7,"transition":"Sort",
                 "launched_at":"2026-12-08T10:00:00.000Z","tokens":[{"arc":"parcel","place":"Receiving","id":"1","does":"take"},
                           {"arc":"rates","place":"Rates","id":"3","does":"read","extra":1}],
-                "marking_version":6,"running":false}}"##,
+                "marking_stamp":6,"running":false,"running_stamp":0}}"##,
         );
         let Notification::Launched {
             firing,
             transition,
             tokens,
-            marking_version,
+            marking_stamp,
             ..
         } = launched
         else {
             panic!("not launched: {launched:?}");
         };
-        assert_eq!(
-            (firing, transition.as_str(), marking_version),
-            (7, "Sort", 6)
-        );
+        assert_eq!((firing, transition.as_str(), marking_stamp), (7, "Sort", 6));
         let tokens = tokens.expect("a launch not reserved lists its tokens");
         assert_eq!(
             tokens,
@@ -3965,13 +3938,13 @@ mod tests {
             r##"{"method":"landed","params":{"firing":7,"transition":"Sort",
                 "produced":[{"arc":"sorted","place":"Sorting","id":"9","label":"Parcel(id=1)","fill":"#d94f4f"},
                             {"arc":"sorted","place":"Sorting","id":"10","label":"Parcel(id=2)"}],
-                "duration_ms":3.5,"marking_version":7,"running":false}}"##,
+                "duration_ms":3.5,"marking_stamp":7,"running":false,"running_stamp":0}}"##,
         );
         let Notification::Landed {
             firing,
             produced,
             duration_ms,
-            marking_version,
+            marking_stamp,
             ..
         } = landed
         else {
@@ -3983,7 +3956,7 @@ mod tests {
         assert_eq!(produced[0].fill.as_deref(), Some("#d94f4f"));
         assert_eq!(produced[0].label, "Parcel(id=1)");
         assert_eq!(produced[1].fill, None);
-        assert_eq!((duration_ms, marking_version), (Some(3.5), 7));
+        assert_eq!((duration_ms, marking_stamp), (Some(3.5), 7));
     }
 
     /// A state tells each firing in flight with its launch and every
@@ -4110,7 +4083,7 @@ mod tests {
                         "outranked_by":{"transition":"Dismiss","priority":1.0}},
                 "Rush":{"enabling_degree":1,"waiting_for_free_token":false,"firable":false,
                         "waiting_for_thread":false,"priority_failed":true}},
-                "marking_version":7,"running":false}}"#,
+                "marking_stamp":7,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Enabled { transitions, .. } = n else {
             panic!("an enabled");
@@ -4126,7 +4099,7 @@ mod tests {
 
         let launched = r#"{"method":"launched","params":{"firing":7,"transition":"Sort",
             "launched_at":"2026-12-08T10:00:00.000Z","tokens":[],
-            "marking_version":5,"running":false}}"#;
+            "marking_stamp":5,"running":false,"running_stamp":0}}"#;
         assert!(matches!(
             notification(launched),
             Notification::Launched { launched_at, .. } if launched_at == "2026-12-08T10:00:00.000Z"
@@ -4136,7 +4109,7 @@ mod tests {
 
         let added = notification(
             r#"{"method":"added","params":{"place":"Door","id":"50","label":"x","firing":3,
-                "marking_version":6,"running":false}}"#,
+                "marking_stamp":6,"running":false,"running_stamp":0}}"#,
         );
         assert!(matches!(
             added,
@@ -4150,7 +4123,7 @@ mod tests {
             r#"{"method":"heartbeat","params":{"reserved":0,"in_flight":3,"between_tries":0,"abandoned":1,
                 "longest":{"firing":7,"transition":"Sort","launched_at":"2026-12-08T10:00:00.000Z",
                            "path":[{"place":"Depot","token":"17","net":"cabin"}],"nested_id":"3"},
-                "marking_version":42,"running":true}}"#,
+                "marking_stamp":42,"running":true,"running_stamp":1}}"#,
         );
         let Notification::Heartbeat {
             in_flight,
@@ -4177,7 +4150,7 @@ mod tests {
         let n = notification(
             r#"{"method":"failed","params":{"firing":8,"transition":"Glaze","kind":"transition_function",
                 "error":"cracked","put_back":[{"arc":"cup","place":"Bench","id":"2"}],
-                "marking_version":9,"running":false}}"#,
+                "marking_stamp":9,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
             n,
@@ -4192,10 +4165,11 @@ mod tests {
                     id: "2".into(),
                 }],
                 abandoned: false,
-                subnet_marking_versions: BTreeMap::new(),
-                outer_marking_version: None,
-                marking_version: 9,
+                subnet_marking_stamps: BTreeMap::new(),
+                outer_marking_stamp: None,
+                marking_stamp: 9,
                 running: false,
+                running_stamp: 0,
             }
         );
     }
@@ -4209,14 +4183,16 @@ mod tests {
             r#"["Receiving","1"]"#,
         ] {
             let line = format!(
-                r#"{{"method":"launched","params":{{"firing":1,"transition":"Sort","launched_at":"2026-12-08T10:00:00.000Z","tokens":[{token}],"marking_version":1,"running":false}}}}"#
+                r#"{{"method":"launched","params":{{"firing":1,"transition":"Sort","launched_at":"2026-12-08T10:00:00.000Z","tokens":[{token}],"marking_stamp":1,
+                "running":false,"running_stamp":0}}}}"#
             );
             assert_eq!(parse_line(&line), None, "{token}");
         }
-        let unnamed = r#"{"method":"landed","params":{"transition":"Sort","produced":[],"duration_ms":1.0,"marking_version":1,"running":false}}"#;
+        let unnamed = r#"{"method":"landed","params":{"transition":"Sort","produced":[],"duration_ms":1.0,"marking_stamp":1,
+        "running":false,"running_stamp":0}}"#;
         assert_eq!(parse_line(unnamed), None, "a landing that names no firing");
         let old = serde_json::json!({"transition": "Sort", "consumed": [["Receiving", "1"]],
-            "marking_version": 1});
+            "marking_stamp": 1});
         assert_eq!(
             read_notification("fired", old),
             Ok(None),
@@ -4228,7 +4204,7 @@ mod tests {
     fn a_python_state_with_a_free_detail_hints_and_fills_is_read() {
         let value = result(
             r##"{"id":"3","result":{"protocol_version":4,"runtime":"python","net":"n",
-                "generation":1,"marking_version":0,"running":false,"extra":{"a":1},
+                "generation":1,"marking_stamp":0,"running":false,"running_stamp":0,"extra":{"a":1},
                 "topology":{"places":[{"name":"A","type_name":"Parcel","serializable":true,"shiny":true}],
                   "transitions":[{"name":"T","detail":{"function_name":"t","signature":"(p: Parcel) -> Parcel","docstring":null},
                                   "runs":"thread", "waits_for_launch":false,"real_time_limit":300.0,"tries":1,"switched_off_when_failed":false,"auto_concurrency":1,
@@ -4273,7 +4249,7 @@ mod tests {
         let mut twice = crate::remote::testing::transition("T");
         twice["auto_concurrency"] = json!(2);
         let mut state = full_state(json!([twice, crate::remote::testing::transition("U")]));
-        state["marking_version"] = json!(9);
+        state["marking_stamp"] = json!(9);
         state["transitions"] = json!({
             "T": {"switched_on": true, "enabled": true,
                   "reserved": [], "between_tries": [], "in_flight": [{"firing": 1, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": []}],
@@ -4431,7 +4407,7 @@ mod tests {
             r#"{"method":"failed","params":{"firing":3,"transition":"Dry","kind":"timed_out",
                 "error":"firing 3 of transition 'Dry' ran out of its real_time_limit of 0.05 s: it ended late, and its result is refused",
                 "put_back":[{"arc":"pot","place":"Rack","id":"1"}],
-                "marking_version":5,"running":false}}"#,
+                "marking_stamp":5,"running":false,"running_stamp":0}}"#,
         );
         assert!(matches!(
             &failed,
@@ -4440,7 +4416,7 @@ mod tests {
         let abandoned = notification(
             r#"{"method":"failed","params":{"firing":3,"transition":"Dry","kind":"timed_out",
                 "error":"firing 3 of transition 'Dry' ran out of its real_time_limit of 0.05 s: its function, abandoned, has not returned, and no net launches beside it until it returns",
-                "put_back":[],"abandoned":true,"marking_version":5,"running":false}}"#,
+                "put_back":[],"abandoned":true,"marking_stamp":5,"running":false,"running_stamp":0}}"#,
         );
         assert!(matches!(
             &abandoned,
@@ -4661,7 +4637,7 @@ mod tests {
         let begins = notification(
             r#"{"method":"enabled","params":{"transitions":{},
                 "threads":{"limit":2,"in_use":[[1,1]],"refused":true},
-                "marking_version":8,"running":false}}"#,
+                "marking_stamp":8,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
             begins,
@@ -4672,14 +4648,15 @@ mod tests {
                     in_use: vec![(1, 1)],
                     refused: true,
                 }),
-                marking_version: 8,
+                marking_stamp: 8,
                 running: false,
+                running_stamp: 0,
             },
             "the refusal alone"
         );
         let line = r#"{"method":"enabled","params":{"transitions":{},
             "threads":{"limit":2,"in_use":[],"refused":false},
-            "marking_version":9,"running":false}}"#;
+            "marking_stamp":9,"running":false,"running_stamp":0}}"#;
         assert!(parse_line(line).is_none(), "skipped");
     }
 
@@ -4700,7 +4677,7 @@ mod tests {
                            "waiting_for_thread":false},
                 "Inspect":{"enabling_degree":1,"waiting_for_free_token":false,"firable":true,
                            "waiting_for_thread":true}},
-                "marking_version":7,"running":false}}"#,
+                "marking_stamp":7,"running":false,"running_stamp":0}}"#,
         );
         let enabling =
             |enabling_degree, waiting_for_free_token, firable, waiting_for_thread| Enabling {
@@ -4722,14 +4699,15 @@ mod tests {
                     ("Inspect".to_string(), enabling(1, false, true, true)),
                 ]),
                 threads: None,
-                marking_version: 7,
+                marking_stamp: 7,
                 running: false,
+                running_stamp: 0,
             }
         );
         let threads = notification(
             r#"{"method":"enabled","params":{"transitions":{},
                 "threads":{"limit":4,"in_use":[[1,2],[10,3]]},
-                "marking_version":8,"running":false}}"#,
+                "marking_stamp":8,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
             threads,
@@ -4740,8 +4718,9 @@ mod tests {
                     in_use: vec![(1, 2), (10, 3)],
                     refused: false,
                 }),
-                marking_version: 8,
+                marking_stamp: 8,
                 running: false,
+                running_stamp: 0,
             },
             "the threads alone"
         );
@@ -4758,11 +4737,12 @@ mod tests {
             "waiting for a thread is enabled"
         );
         assert!(!enabling(0, false, false, false).enabled());
-        assert_eq!(n.state_version(), None, "it moves no version");
+        assert_eq!(n.state_stamp(), None, "it moves no version");
         assert!(
             read_notification(
                 "enabled",
-                json!({"transitions": ["Check the Front"], "marking_version": 7, "running": false})
+                json!({"transitions": ["Check the Front"], "marking_stamp": 7,
+                       "running": false, "running_stamp": 0})
             )
             .is_err()
         );
@@ -4777,8 +4757,8 @@ mod tests {
             entry.as_object_mut().unwrap().remove(field);
             let refused = read_notification(
                 "enabled",
-                json!({"transitions": {"Dismiss": entry}, "marking_version": 7,
-                       "running": false}),
+                json!({"transitions": {"Dismiss": entry}, "marking_stamp": 7,
+                       "running": false, "running_stamp": 0}),
             )
             .expect_err("refused");
             assert!(refused.contains(&format!("`{field}`")), "{refused}");
@@ -4793,7 +4773,7 @@ mod tests {
         assert!(Notification::METHODS.contains(&"function_returned"));
         let n = notification(
             r#"{"method":"function_returned","params":{"firing":3,"transition":"Dry",
-                "marking_version":6,"running":false}}"#,
+                "marking_stamp":6,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
             n,
@@ -4802,17 +4782,18 @@ mod tests {
                 transition: "Dry".into(),
                 generation: None,
                 error: None,
-                subnet_marking_versions: BTreeMap::new(),
-                outer_marking_version: None,
-                marking_version: 6,
+                subnet_marking_stamps: BTreeMap::new(),
+                outer_marking_stamp: None,
+                marking_stamp: 6,
                 running: false,
+                running_stamp: 0,
             }
         );
         // The Rust runner's line, word for word.
         let failed = notification(
             r#"{"method":"function_returned","params":{"firing":4,"transition":"Dry",
                 "generation":2,"error":"panicked: Cracked dish broke as it cooled",
-                "subnet_marking_versions":{"Kiln":5},"marking_version":9,"running":false}}"#,
+                "subnet_marking_stamps":{"Kiln":5},"marking_stamp":9,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
             failed,
@@ -4821,15 +4802,16 @@ mod tests {
                 transition: "Dry".into(),
                 generation: Some(2),
                 error: Some("panicked: Cracked dish broke as it cooled".into()),
-                subnet_marking_versions: BTreeMap::from([("Kiln".to_string(), 5)]),
-                outer_marking_version: None,
-                marking_version: 9,
+                subnet_marking_stamps: BTreeMap::from([("Kiln".to_string(), 5)]),
+                outer_marking_stamp: None,
+                marking_stamp: 9,
                 running: false,
+                running_stamp: 0,
             }
         );
         let earlier = notification(
             r#"{"method":"function_returned","params":{"firing":3,"transition":"Dry",
-                "generation":1,"marking_version":7,"running":false}}"#,
+                "generation":1,"marking_stamp":7,"running":false,"running_stamp":0}}"#,
         );
         assert!(
             matches!(
@@ -4841,23 +4823,23 @@ mod tests {
             ),
             "of an earlier generation: {earlier:?}"
         );
-        assert_eq!(n.state_version(), Some(6));
-        assert_eq!(n.said_version(), Some(6));
+        assert_eq!(n.state_stamp(), Some(6));
+        assert_eq!(n.said_stamp(), Some(6));
         assert_eq!(n.running(), Some(false));
         assert!(!n.fires(), "nothing fires");
-        assert_eq!((n.subnet_versions(), n.outer_version()), (None, None));
+        assert_eq!((n.subnet_stamps(), n.outer_stamp()), (None, None));
         // What an abandoned function kept at a port comes free at its
         // return, a change of the port for the net across (§12.7).
         let across = notification(
             r#"{"method":"function_returned","params":{"firing":3,"transition":"Dry",
-                "subnet_marking_versions":{"Rack":4},"outer_marking_version":9,
-                "marking_version":8,"running":false}}"#,
+                "subnet_marking_stamps":{"Rack":4},"outer_marking_stamp":9,
+                "marking_stamp":8,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
-            across.subnet_versions(),
+            across.subnet_stamps(),
             Some(&BTreeMap::from([("Rack".to_string(), 4)]))
         );
-        assert_eq!(across.outer_version(), Some(9));
+        assert_eq!(across.outer_stamp(), Some(9));
     }
 
     /// `held` tells who holds a net a token carries and the room its holder
@@ -4872,8 +4854,8 @@ mod tests {
                 "nested_id":"7","event":{"method":"held","params":{
                 "held_by":[{"firing":9,"transition":"Pack","reserved":true}],
                 "places":[{"place":"Slots","coming":1}],
-                "marking_version":3,"running":false}},
-                "marking_version":12,"running":false}}"#,
+                "marking_stamp":3,"running":false,"running_stamp":0}},
+                "marking_stamp":12,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Nested { event, .. } = &n else {
             panic!("a nested line: {n:?}");
@@ -4892,17 +4874,18 @@ mod tests {
                     place: "Slots".into(),
                     coming: 1,
                 }],
-                marking_version: 3,
+                marking_stamp: 3,
                 running: false,
+                running_stamp: 0,
             }
         );
-        assert_eq!(event.state_version(), Some(3));
-        assert_eq!(event.said_version(), Some(3));
+        assert_eq!(event.state_stamp(), Some(3));
+        assert_eq!(event.said_stamp(), Some(3));
         assert_eq!(event.running(), Some(false));
         assert!(!event.fires());
         let let_go = read_notification(
             "held",
-            json!({"held_by": [], "marking_version": 4, "running": true}),
+            json!({"held_by": [], "marking_stamp": 4, "running": true, "running_stamp": 1}),
         )
         .expect("read")
         .expect("known");
@@ -4911,12 +4894,17 @@ mod tests {
             Notification::Held {
                 held_by: vec![],
                 places: vec![],
-                marking_version: 4,
+                marking_stamp: 4,
                 running: true,
+                running_stamp: 1,
             }
         );
-        let refused = read_notification("held", json!({"marking_version": 4, "running": true}))
-            .expect_err("refused");
+        let refused = read_notification(
+            "held",
+            json!({"marking_stamp": 4,
+                                                       "running": true, "running_stamp": 1}),
+        )
+        .expect_err("refused");
         assert!(refused.contains("`held_by`"), "{refused}");
     }
 
@@ -4938,7 +4926,7 @@ mod tests {
     #[test]
     fn an_unknown_notification_is_skipped() {
         assert_eq!(
-            parse_line(r#"{"method":"teleported","params":{"marking_version":3}}"#),
+            parse_line(r#"{"method":"teleported","params":{"marking_stamp":3}}"#),
             None
         );
     }
@@ -4959,7 +4947,7 @@ mod tests {
                 reason: "evicted".into()
             }
         );
-        assert_eq!((gap.state_version(), gap.running()), (None, None));
+        assert_eq!((gap.state_stamp(), gap.running()), (None, None));
         let gap = notification(r#"{"method":"stream_gap","params":{}}"#);
         assert_eq!(
             gap,
@@ -5024,7 +5012,7 @@ mod tests {
             ],
             "as set_filter carries them"
         );
-        assert_eq!((held.state_version(), held.running()), (None, None));
+        assert_eq!((held.state_stamp(), held.running()), (None, None));
         let none =
             notification(r#"{"method":"projection","params":{"net_id":"n-1","filters":[]}}"#);
         assert_eq!(none, Notification::Projection { filters: vec![] });
@@ -5039,15 +5027,16 @@ mod tests {
                 "nested_id":"3",
                 "event":{"method":"launched","params":{"firing":1,"transition":"Sit",
                          "launched_at":"2026-12-08T10:00:00.000Z","tokens":[{"arc":"guest","place":"Door","id":"1","does":"take"}],
-                         "marking_version":4,"running":false}},
-                "marking_version":42,"running":true}}"#,
+                         "marking_stamp":4,"running":false,"running_stamp":0}},
+                "marking_stamp":42,"running":true,"running_stamp":1}}"#,
         );
         let Notification::Nested {
             path,
             nested_id,
             event,
-            marking_version,
+            marking_stamp,
             running,
+            running_stamp,
         } = &n
         else {
             panic!("not nested: {n:?}");
@@ -5056,17 +5045,13 @@ mod tests {
             (&path[..], nested_id.as_str()),
             (&[PathStep::token("Depot", "17", "cabin")][..], "3")
         );
-        assert_eq!((*marking_version, *running), (42, true));
-        assert_eq!(
-            event.state_version(),
-            Some(4),
-            "the inner version is inside"
-        );
+        assert_eq!((*marking_stamp, *running, *running_stamp), (42, true, 1));
+        assert_eq!(event.state_stamp(), Some(4), "the inner stamp is inside");
         assert!(
             matches!(**event, Notification::Launched { ref transition, .. } if transition == "Sit")
         );
         assert_eq!(
-            n.state_version(),
+            n.state_stamp(),
             None,
             "not a state notification of the outer net"
         );
@@ -5076,8 +5061,8 @@ mod tests {
         assert_eq!(
             parse_line(
                 r#"{"method":"nested","params":{"path":[{"place":"p"}],"nested_id":"3",
-                    "event":{"method":"teleported","params":{}},"marking_version":1,
-                    "running":false}}"#
+                    "event":{"method":"teleported","params":{}},"marking_stamp":1,
+                    "running":false,"running_stamp":0}}"#
             ),
             None
         );
@@ -5086,8 +5071,8 @@ mod tests {
             parse_line(
                 r#"{"method":"nested","params":{"path":[{"place":"p"}],"nested_id":"3",
                     "event":{"method":"added","params":{"place":7,"id":"1","label":"x",
-                             "marking_version":1,"running":false}},
-                    "marking_version":1,"running":false}}"#
+                             "marking_stamp":1,"running":false,"running_stamp":0}},
+                    "marking_stamp":1,"running":false,"running_stamp":0}}"#
             ),
             None
         );
@@ -5097,7 +5082,7 @@ mod tests {
     fn nets_nested_places_and_an_inner_state_are_read() {
         let mut value = full_state(json!([]));
         value["net"] = json!("cabin");
-        value["marking_version"] = json!(2);
+        value["marking_stamp"] = json!(2);
         value["path"] = json!([{"place": "Depot", "token": "1", "net": "cabin"}]);
         value["nested_id"] = json!("3");
         value["template"] = json!("Cabin");
@@ -5154,8 +5139,8 @@ mod tests {
                     {"place":"#Lobby","token":"4","net":"","extra":1}],
                 "nested_id":"9",
                 "event":{"method":"added","params":{"place":"#Door/1","id":"2","label":"x",
-                         "marking_version":3,"running":false}},
-                "marking_version":7,"running":false}}"##,
+                         "marking_stamp":3,"running":false,"running_stamp":0}},
+                "marking_stamp":7,"running":false,"running_stamp":0}}"##,
         );
         let Notification::Nested { path, event, .. } = &n else {
             panic!("not nested: {n:?}");
@@ -5190,7 +5175,7 @@ mod tests {
             json!([{"place": "Depot", "token": 1, "net": "cabin"}]),
         ] {
             let page: PlaceTokens = serde_json::from_value(
-                json!({"place": "Door", "marking_version": 3, "count": 0, "offset": 0,
+                json!({"place": "Door", "marking_stamp": 3, "count": 0, "offset": 0,
                        "limit": 200, "tokens": [], "has_more": false, "path": bad,
                        "nested_id": "3"}),
             )
@@ -5213,7 +5198,7 @@ mod tests {
                              "keys":{"species":"Robin","legs":2,"weight":0.5,
                                      "wings":2.0,"eggs":18446744073709551615,"nest":null}},
                             {"arc":"kite","place":"Sky","id":"10","label":"Kite","fill":"#ff0000"}],
-                "duration_ms":1.0,"marking_version":4,"running":false}}"##,
+                "duration_ms":1.0,"marking_stamp":4,"running":false,"running_stamp":0}}"##,
         );
         let Notification::Landed { produced, .. } = n else {
             panic!("not landed");
@@ -5241,7 +5226,7 @@ mod tests {
 
         let n = notification(
             r#"{"method":"mutated","params":{"place":"Forest","id":"1",
-                "keys":{"class":"Bird","flies":true},"marking_version":5,"running":false}}"#,
+                "keys":{"class":"Bird","flies":true},"marking_stamp":5,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Mutated { keys, label, .. } = n else {
             panic!("not mutated");
@@ -5250,7 +5235,7 @@ mod tests {
         assert_eq!(keys.expect("keys")["flies"], KeyValue::Bool(true));
         let n = notification(
             r#"{"method":"added","params":{"place":"Forest","id":"1","label":"x","keys":[1],
-                "marking_version":6,"running":false}}"#,
+                "marking_stamp":6,"running":false,"running_stamp":0}}"#,
         );
         assert!(
             matches!(n, Notification::Added { keys: None, .. }),
@@ -5264,7 +5249,8 @@ mod tests {
     #[test]
     fn hidden_is_a_state_notification() {
         let n = notification(
-            r#"{"method":"hidden","params":{"kind":"added","place":"Forest","marking_version":7,"running":true}}"#,
+            r#"{"method":"hidden","params":{"kind":"added","place":"Forest","marking_stamp":7,
+            "running":true,"running_stamp":1}}"#,
         );
         assert_eq!(
             n,
@@ -5272,13 +5258,14 @@ mod tests {
                 kind: "added".into(),
                 place: "Forest".into(),
                 port: None,
-                subnet_marking_versions: BTreeMap::new(),
-                outer_marking_version: None,
-                marking_version: 7,
+                subnet_marking_stamps: BTreeMap::new(),
+                outer_marking_stamp: None,
+                marking_stamp: 7,
                 running: true,
+                running_stamp: 1,
             }
         );
-        assert_eq!((n.state_version(), n.running()), (Some(7), Some(true)));
+        assert_eq!((n.state_stamp(), n.running()), (Some(7), Some(true)));
     }
 
     /// Every shape of filter protocol §13.2 gives reads, as the runners
@@ -6433,7 +6420,8 @@ mod tests {
         let failed = notification(
             r#"{"method":"try_failed","params":{"firing":1,"transition":"Polish","try_number":1,
                 "kind":"transition_function","error":"Bowl needs another coat",
-                "next_try_at":"2026-12-14T08:00:01.000Z","marking_version":5,"running":false}}"#,
+                "next_try_at":"2026-12-14T08:00:01.000Z","marking_stamp":5,
+                "running":false,"running_stamp":0}}"#,
         );
         assert!(matches!(
             &failed,
@@ -6446,14 +6434,15 @@ mod tests {
         ));
         let launched = notification(
             r#"{"method":"try_launched","params":{"firing":1,"transition":"Polish","try_number":2,
-                "launched_at":"2026-12-14T08:00:01.000Z","marking_version":6,"running":true}}"#,
+                "launched_at":"2026-12-14T08:00:01.000Z","marking_stamp":6,
+                "running":true,"running_stamp":1}}"#,
         );
         assert!(matches!(
             &launched,
             Notification::TryLaunched { try_number: 2, .. }
         ));
         assert_eq!(
-            (failed.state_version(), launched.state_version()),
+            (failed.state_stamp(), launched.state_stamp()),
             (Some(5), Some(6))
         );
         assert_eq!(
@@ -6591,17 +6580,17 @@ mod tests {
                 told(
                     r#"{"method":"reserved","params":{"firing":1,"transition":"Throw",
                         "reserved_at":"2026-12-14T08:00:00.000Z","tokens":[],"times":2,
-                        "marking_version":2,"running":false}}"#
+                        "marking_stamp":2,"running":false,"running_stamp":0}}"#
                 ),
                 told(
                     r#"{"method":"launched","params":{"firing":1,"transition":"Throw",
-                        "launched_at":"2026-12-14T08:00:00.000Z","marking_version":3,
-                        "running":false}}"#
+                        "launched_at":"2026-12-14T08:00:00.000Z","marking_stamp":3,
+                        "running":false,"running_stamp":0}}"#
                 ),
                 told(
                     r#"{"method":"launched","params":{"firing":2,"transition":"Throw",
                         "launched_at":"2026-12-14T08:00:00.000Z","tokens":[],"times":3,
-                        "marking_version":4,"running":false}}"#
+                        "marking_stamp":4,"running":false,"running_stamp":0}}"#
                 ),
             ],
             [Some(2), None, Some(3)]
@@ -6688,7 +6677,7 @@ mod tests {
 
         let told = |method: &str, at: &str, extra: Value| {
             let mut params = json!({"firing": 5, "transition": "Lift", at: "2026-12-08T10:00:00.000Z",
-                                    "tokens": [], "marking_version": 3, "running": false});
+                                    "tokens": [], "marking_stamp": 3, "running": false, "running_stamp": 0});
             if let (Some(params), Value::Object(extra)) = (params.as_object_mut(), extra) {
                 params.extend(extra);
             }
@@ -6776,7 +6765,7 @@ mod tests {
                                        "port": "Bay"}},
                 "Sort": {"enabling_degree": 1, "waiting_for_free_token": false,
                          "firable": true, "waiting_for_thread": false},
-            }, "marking_version": 3, "running": false}})
+            }, "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         ) else {
             panic!("an enabled");
@@ -6815,8 +6804,8 @@ mod tests {
         let n = notification(
             r#"{"method":"launched","params":{"firing":3,"transition":"Climb",
                 "launched_at":"2026-12-08T10:00:00.000Z","tokens":[{"arc":"hero","place":"Level 1","port":"Exit Hall","id":"4","does":"take"}],
-                "subnet_marking_versions":{"Level 1":8},
-                "marking_version":5,"running":false}}"#,
+                "subnet_marking_stamps":{"Level 1":8},
+                "marking_stamp":5,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Launched {
             tokens: Some(tokens),
@@ -6830,22 +6819,22 @@ mod tests {
             r#"{"method":"landed","params":{"firing":3,"transition":"Climb",
                 "produced":[{"arc":"hero","place":"Level 2","port":"Lobby","id":"1",
                              "label":"{\"name\":\"Ada\",\"xp\":1,\"fought\":false}"}],
-                "subnet_marking_versions":{"Level 1":8,"Level 2":1},
-                "duration_ms":1.0,"marking_version":6,"running":false}}"#,
+                "subnet_marking_stamps":{"Level 1":8,"Level 2":1},
+                "duration_ms":1.0,"marking_stamp":6,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Landed { produced, .. } = &n else {
             panic!("not landed: {n:?}");
         };
         assert_eq!(produced[0].place, PlaceName::port("Level 2", "Lobby"));
-        let versions = n.subnet_versions().expect("both levels moved");
+        let versions = n.subnet_stamps().expect("both levels moved");
         assert_eq!((versions["Level 1"], versions["Level 2"]), (8, 1));
-        assert_eq!((n.outer_version(), n.state_version()), (None, Some(6)));
+        assert_eq!((n.outer_stamp(), n.state_stamp()), (None, Some(6)));
         // A pair and a name side by side.
         let n = notification(
             r#"{"method":"failed","params":{"firing":4,"transition":"Leave","kind":"transition_function",
                 "error":"lost","put_back":[{"arc":"hero","place":"Level 2","port":"Exit Hall","id":"3"},
                                            {"arc":"map","place":"Maps","id":"2"}],
-                "subnet_marking_versions":{"Level 2":9},"marking_version":7,"running":false}}"#,
+                "subnet_marking_stamps":{"Level 2":9},"marking_stamp":7,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Failed { put_back, .. } = &n else {
             panic!("not failed: {n:?}");
@@ -6857,15 +6846,15 @@ mod tests {
             r#"{"method":"nested","params":{"path":[{"place":"Level 1"}],"nested_id":"5",
                 "event":{"method":"launched","params":{"firing":1,"transition":"Walk In",
                          "launched_at":"2026-12-08T10:00:00.000Z","tokens":[{"arc":"guest","place":"Lobby","id":"4","does":"take"}],
-                         "outer_marking_version":45,
-                         "marking_version":9,"running":false}},
-                "marking_version":45,"running":false}}"#,
+                         "outer_marking_stamp":45,
+                         "marking_stamp":9,"running":false,"running_stamp":0}},
+                "marking_stamp":45,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Nested { event, .. } = &n else {
             panic!("not nested: {n:?}");
         };
         assert_eq!(
-            (event.outer_version(), event.subnet_versions()),
+            (event.outer_stamp(), event.subnet_stamps()),
             (Some(45), None)
         );
         assert!(event.fires());
@@ -6873,7 +6862,7 @@ mod tests {
         let n = notification(
             r#"{"method":"added","params":{"place":"Level 1","port":"Lobby","id":"5",
                 "label":"{\"name\":\"Bram\",\"xp\":0,\"fought\":false}",
-                "subnet_marking_versions":{"Level 1":9},"marking_version":8,"running":false}}"#,
+                "subnet_marking_stamps":{"Level 1":9},"marking_stamp":8,"running":false,"running_stamp":0}}"#,
         );
         assert!(
             matches!(&n, Notification::Added { place, port: Some(port), .. }
@@ -6883,7 +6872,8 @@ mod tests {
         // read.
         for bad in [r#"{"place":"Level 1"}"#, r#""Level 1","port":7"#, "7"] {
             let line = format!(
-                r#"{{"method":"launched","params":{{"firing":1,"transition":"T","launched_at":"2026-12-08T10:00:00.000Z","tokens":[{{"arc":"a","place":{bad},"id":"1","does":"take"}}],"marking_version":1,"running":false}}}}"#
+                r#"{{"method":"launched","params":{{"firing":1,"transition":"T","launched_at":"2026-12-08T10:00:00.000Z","tokens":[{{"arc":"a","place":{bad},"id":"1","does":"take"}}],"marking_stamp":1,
+                "running":false,"running_stamp":0}}}}"#
             );
             assert_eq!(parse_line(&line), None, "{bad}");
         }
@@ -7016,10 +7006,10 @@ mod tests {
         );
 
         let pressed: PressResult =
-            serde_json::from_value(json!({"status": "pressed", "marking_version": 9})).unwrap();
+            serde_json::from_value(json!({"status": "pressed", "marking_stamp": 9})).unwrap();
         assert_eq!((pressed.status.as_str(), pressed.reason), ("pressed", None));
         let nothing: PressResult = serde_json::from_value(
-            json!({"status": "nothing", "reason": "Change is not enabled", "marking_version": 9}),
+            json!({"status": "nothing", "reason": "Change is not enabled", "marking_stamp": 9}),
         )
         .unwrap();
         assert_eq!(nothing.reason.as_deref(), Some("Change is not enabled"));
@@ -7032,7 +7022,7 @@ mod tests {
     fn an_answer_lists_the_firings_it_reserved() {
         let reserved = json!({"firing": 4, "transition": "Approve"});
         let only_reserved = json!({"firings": [], "reserved": [reserved],
-                                   "marking_version": 3, "running": false});
+                                   "marking_stamp": 3, "running": false, "running_stamp": 0});
         for method in ["fire", "step"] {
             let answer: FireResult =
                 decode(method, only_reserved.clone()).expect("an answer that reserved");
@@ -7053,7 +7043,7 @@ mod tests {
         }
         let none: FireResult = decode(
             "fire",
-            json!({"firings": [], "marking_version": 3, "running": false}),
+            json!({"firings": [], "marking_stamp": 3, "running": false, "running_stamp": 0}),
         )
         .expect("an answer that reserved nothing");
         assert!(none.reserved.is_empty());
@@ -7061,7 +7051,7 @@ mod tests {
         let pressed: PressResult = decode(
             "press",
             json!({"status": "pressed", "firings": [], "reserved": [reserved],
-                   "marking_version": 3}),
+                   "marking_stamp": 3}),
         )
         .expect("a press that reserved");
         assert_eq!(pressed.status, "pressed");
@@ -7130,8 +7120,9 @@ mod tests {
             ("", "runtime"),
             ("", "net"),
             ("", "generation"),
-            ("", "marking_version"),
+            ("", "marking_stamp"),
             ("", "running"),
+            ("", "running_stamp"),
             ("", "topology"),
             ("", "transitions"),
             ("", "marking"),
@@ -7248,8 +7239,9 @@ mod tests {
         ];
         for (method, params) in notifications {
             let mut whole = params;
-            whole["marking_version"] = json!(5);
+            whole["marking_stamp"] = json!(5);
             whole["running"] = json!(false);
+            whole["running_stamp"] = json!(0);
             assert!(
                 matches!(read_notification(method, whole.clone()), Ok(Some(_))),
                 "{method} reads whole"
@@ -7278,19 +7270,19 @@ mod tests {
         }
         let produced = json!({"firing": 1, "transition": "Ship", "duration_ms": 0.5,
                               "produced": [{"arc": "out", "place": "Dock", "id": "3"}],
-                              "marking_version": 5, "running": false});
+                              "marking_stamp": 5, "running": false, "running_stamp": 0});
         let refused = read_notification("landed", produced).expect_err("a produced token's label");
         assert!(refused.contains("`label`"), "{refused}");
         let nested = |event: Value| {
             json!({"path": [], "nested_id": "7", "event": event,
-                   "marking_version": 5, "running": false})
+                   "marking_stamp": 5, "running": false, "running_stamp": 0})
         };
         let inner = json!({"method": "removed",
-                           "params": {"place": "Bay", "id": "1", "running": false}});
-        let refused = read_notification("nested", nested(inner)).expect_err("inner version");
-        assert!(refused.contains("`marking_version`"), "{refused}");
+                           "params": {"place": "Bay", "id": "1", "running": false, "running_stamp": 0}});
+        let refused = read_notification("nested", nested(inner)).expect_err("inner stamp");
+        assert!(refused.contains("`marking_stamp`"), "{refused}");
         let mut wrapper = nested(json!({"method": "removed", "params": {
-            "place": "Bay", "id": "1", "marking_version": 2, "running": false}}));
+            "place": "Bay", "id": "1", "marking_stamp": 2, "running": false, "running_stamp": 0}}));
         assert!(matches!(
             read_notification("nested", wrapper.clone()),
             Ok(Some(_))
@@ -7302,8 +7294,8 @@ mod tests {
         // An answer whose own fields say a field is sent.
         let answer = |method: &str, answer: Value| decode::<Value>(method, answer);
         let launched = |firing: Value| {
-            json!({"firings": [firing], "marking_version": 5,
-                                              "running": false})
+            json!({"firings": [firing], "marking_stamp": 5,
+                                              "running": false, "running_stamp": 0})
         };
         for method in ["fire", "step"] {
             let landed = launched(json!({"firing": 1, "transition": "T", "status": "landed"}));
@@ -7318,14 +7310,15 @@ mod tests {
             }
             let in_flight = launched(json!({"firing": 1, "transition": "T"}));
             assert!(answer(method, in_flight).is_ok(), "in flight, no end");
-            let none = json!({"firings": [], "marking_version": 5, "running": false});
+            let none =
+                json!({"firings": [], "marking_stamp": 5, "running": false, "running_stamp": 0});
             assert!(answer(method, none).is_ok(), "nothing launched");
         }
-        let press = json!({"status": "nothing", "marking_version": 5});
+        let press = json!({"status": "nothing", "marking_stamp": 5});
         assert!(answer("press", press).is_err_and(|e| e.contains("`reason`")));
-        let pressed = json!({"status": "pressed", "marking_version": 5});
+        let pressed = json!({"status": "pressed", "marking_stamp": 5});
         assert!(answer("press", pressed).is_ok());
-        let fired = json!({"status": "pressed", "marking_version": 5,
+        let fired = json!({"status": "pressed", "marking_stamp": 5,
                            "firings": [{"firing": 2, "transition": "T", "status": "landed"}]});
         assert!(answer("press", fired).is_err_and(|e| e.contains("`produced`")));
         let token = |kind: &str| {
@@ -7339,7 +7332,7 @@ mod tests {
             decode::<Describe>("describe", describe)
                 .is_err_and(|e| e.contains("`runtime_version`"))
         );
-        let tokens = json!({"place": "Dock", "marking_version": 5, "count": 1, "offset": 0,
+        let tokens = json!({"place": "Dock", "marking_stamp": 5, "count": 1, "offset": 0,
                             "limit": 200, "tokens": []});
         assert!(
             decode::<PlaceTokens>("get_place_tokens", tokens)
@@ -7364,6 +7357,37 @@ mod tests {
             panic!("an error");
         };
         assert!(error.message.contains("`code`"), "{error}");
+    }
+
+    /// A runner that names a net's marking stamp its version, as protocol
+    /// version 4 did before the release, says `protocol_version: 4` too: its
+    /// lines are refused, naming the field they lack. The stamps of the nets
+    /// across a port are read by their names now.
+    #[test]
+    fn a_line_with_the_earlier_name_of_the_marking_stamp_is_refused_naming_the_stamp() {
+        let removed = json!({"place": "Dock", "id": "2", "marking_version": 5,
+                             "running": false, "running_stamp": 0});
+        let refused = read_notification("removed", removed).expect_err("the earlier name");
+        assert!(refused.contains("`marking_stamp`"), "{refused}");
+        let mut state = full_state(json!([]));
+        let fields = state.as_object_mut().expect("a state");
+        let stamp = fields.remove("marking_stamp").expect("a stamp");
+        fields.insert("marking_version".to_string(), stamp);
+        let refused = decode::<State>("get_state", state).expect_err("the earlier name");
+        assert!(refused.contains("`marking_stamp`"), "{refused}");
+        let answer = json!({"firings": [], "marking_version": 5, "running": false,
+                            "running_stamp": 0});
+        let refused = decode::<FireResult>("fire", answer).expect_err("the earlier name");
+        assert!(refused.contains("`marking_stamp`"), "{refused}");
+
+        let across = json!({"place": "Hold", "port": "Bay", "id": "1", "marking_stamp": 5,
+                            "subnet_marking_stamps": {"Hold": 3}, "outer_marking_stamp": 9,
+                            "running": false, "running_stamp": 0});
+        let read = read_notification("removed", across)
+            .expect("it reads")
+            .expect("known");
+        assert_eq!(read.subnet_stamps().map(|stamps| stamps["Hold"]), Some(3));
+        assert_eq!(read.outer_stamp(), Some(9));
     }
 
     /// A topology carries its `tie_break`, always, as a word kept as it
@@ -7442,15 +7466,15 @@ mod tests {
         };
         let clock = notification(json!({"method": "clock", "params": {
             "now": "2026-12-12T06:10:00.000Z", "rate": 60, "next_due": "2026-12-12T06:30:00.000Z",
-            "marking_version": 4, "running": false}}));
-        assert_eq!(clock.said_version(), Some(4));
+            "marking_stamp": 4, "running": false, "running_stamp": 0}}));
+        assert_eq!(clock.said_stamp(), Some(4));
         assert_eq!(clock.running(), Some(false));
         assert!(matches!(&clock, Notification::Clock { rate, .. } if *rate == 60.0));
         let rise = json!({"kind": "clock", "words": "waits for the clock: transition \"Rise\" is due to fire at 2026-12-12T07:00:00.000Z",
                           "at": "2026-12-12T07:00:00.000Z", "what": "fire", "transition": "Rise", "switched_off": false});
         let stopped = notification(json!({"method": "execution_stopped", "params": {
             "reason": "waiting", "next_due": "2026-12-12T07:00:00.000Z", "waiting": rise,
-            "marking_version": 4, "running": false}}));
+            "marking_stamp": 4, "running": false, "running_stamp": 0}}));
         let Notification::ExecutionStopped {
             reason,
             next_due,
@@ -7478,7 +7502,7 @@ mod tests {
         assert_eq!(waiting.as_deref(), Some(&rise_read));
         let idle = notification(json!({"method": "idle", "params": {
             "idle_since": "2026-12-12T06:10:00.000Z", "next_due": "2026-12-12T07:00:00.000Z",
-            "waiting": rise, "marking_version": 4, "running": true}}));
+            "waiting": rise, "marking_stamp": 4, "running": true, "running_stamp": 1}}));
         assert!(matches!(
             &idle,
             Notification::Idle {
@@ -7488,7 +7512,7 @@ mod tests {
             } if **waiting == rise_read
         ));
         let quiet = notification(json!({"method": "execution_stopped", "params": {
-            "reason": "no_enabled_transitions", "marking_version": 4, "running": false}}));
+            "reason": "no_enabled_transitions", "marking_stamp": 4, "running": false, "running_stamp": 0}}));
         assert!(matches!(
             &quiet,
             Notification::ExecutionStopped { waiting: None, .. }
@@ -7498,7 +7522,7 @@ mod tests {
             "enabling_degree": 1, "waiting_for_free_token": false, "firable": false,
             "waiting_for_thread": false, "enabled_since": "2026-12-12T06:00:00.000Z",
             "due": "2026-12-12T07:00:00.000Z", "timing_failed": true}},
-            "marking_version": 4, "running": false}}),
+            "marking_stamp": 4, "running": false, "running_stamp": 0}}),
         );
         let Notification::Enabled { transitions, .. } = enabled else {
             panic!("an enabled");
@@ -7564,15 +7588,15 @@ mod tests {
         let stopped_with = |waiting: &Value| {
             read_notification(
                 "execution_stopped",
-                json!({"reason": "waiting", "waiting": waiting, "marking_version": 5,
-                       "running": false}),
+                json!({"reason": "waiting", "waiting": waiting, "marking_stamp": 5,
+                       "running": false, "running_stamp": 0}),
             )
         };
         let idle_with = |waiting: &Value| {
             read_notification(
                 "idle",
-                json!({"idle_since": null, "waiting": waiting, "marking_version": 5,
-                       "running": true}),
+                json!({"idle_since": null, "waiting": waiting, "marking_stamp": 5,
+                       "running": true, "running_stamp": 1}),
             )
         };
         for whole in whole_waits() {
@@ -7611,8 +7635,8 @@ mod tests {
                 assert_eq!(
                     parse_line(
                         &json!({"method": "execution_stopped", "params": {
-                            "reason": "waiting", "waiting": bare, "marking_version": 5,
-                            "running": false}})
+                            "reason": "waiting", "waiting": bare, "marking_stamp": 5,
+                            "running": false, "running_stamp": 0}})
                         .to_string()
                     ),
                     None,
@@ -7655,7 +7679,8 @@ mod tests {
     #[test]
     fn a_stop_waiting_that_carries_no_wait_is_refused_naming_it() {
         for waiting in [None, Some(Value::Null)] {
-            let mut params = json!({"reason": "waiting", "marking_version": 5, "running": false});
+            let mut params = json!({"reason": "waiting", "marking_stamp": 5,
+                                    "running": false, "running_stamp": 0});
             if let Some(waiting) = waiting {
                 params["waiting"] = waiting;
             }
@@ -7666,7 +7691,7 @@ mod tests {
             assert_eq!(parse_line(&line.to_string()), None, "skipped");
         }
         let whole = json!({"reason": "waiting", "waiting": whole_waits().remove(4),
-                           "marking_version": 5, "running": false});
+                           "marking_stamp": 5, "running": false, "running_stamp": 0});
         assert!(matches!(
             read_notification("execution_stopped", whole),
             Ok(Some(Notification::ExecutionStopped {
@@ -7683,7 +7708,7 @@ mod tests {
                 matches!(
                     read_notification(
                         "execution_stopped",
-                        json!({"reason": reason, "marking_version": 5, "running": false})
+                        json!({"reason": reason, "marking_stamp": 5, "running": false, "running_stamp": 0})
                     ),
                     Ok(Some(Notification::ExecutionStopped { waiting: None, .. }))
                 ),

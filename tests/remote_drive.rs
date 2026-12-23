@@ -121,7 +121,7 @@ fn launch_answer(firings: &[u64], version: u64) -> Value {
         .iter()
         .map(|firing| json!({"firing": firing, "transition": "Sort"}))
         .collect();
-    json!({"firings": firings, "marking_version": version, "running": false})
+    json!({"firings": firings, "marking_stamp": version, "running": false, "running_stamp": 0})
 }
 
 /// The answer to a `fire` whose firing of Sort, `firing`, ended within the
@@ -131,7 +131,7 @@ fn landed_answer(firing: u64, made: u64, taken: u64, version: u64) -> Value {
     let produced = sort_landed(version, firing, made, taken)["produced"].clone();
     json!({"firings": [{"firing": firing, "transition": "Sort", "status": "landed",
                         "produced": produced}],
-           "marking_version": version, "running": false})
+           "marking_stamp": version, "running": false, "running_stamp": 0})
 }
 
 // ----- Fire, Step and Repeat Fire --------------------------------------------------------
@@ -216,8 +216,8 @@ fn a_token_taken_in_flight_keeps_to_the_arrows() {
             "firing": 2,
             "transition": "Stage",
             "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Sorting", "id": "8", "does": "take"}],
-            "marking_version": 3,
-            "running": false,
+            "marking_stamp": 3,
+            "running": false, "running_stamp": 0,
         }),
     );
     notify(
@@ -229,8 +229,8 @@ fn a_token_taken_in_flight_keeps_to_the_arrows() {
             "produced": [{"arc": "parcel", "place": "Staging Area", "id": "9",
                           "label": parcel(1), "fill": "#4f8fd9"}],
             "duration_ms": 1.0,
-            "marking_version": 4,
-            "running": false,
+            "marking_stamp": 4,
+            "running": false, "running_stamp": 0,
         }),
     );
     update(&mut app);
@@ -444,7 +444,7 @@ fn a_fire_that_only_reserved_follows_nothing_and_repeat_fire_goes_on() {
         &handle,
         &id,
         json!({"firings": [], "reserved": [{"firing": 1, "transition": "Sort"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(fire_phase(&app), FirePhase::Ready, "nothing followed");
@@ -509,7 +509,7 @@ fn a_rust_shaped_fire_absorbs_runs_and_settles() {
         json!({"firing": 1, "transition": "Sort",
                "produced": [{"arc": "parcel", "place": "Sorting", "id": "8",
                              "label": "Parcel { id: 1 }"}],
-               "duration_ms": 0.5, "marking_version": 2, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     run_until(&mut app, 30, &mut seen, |app| {
         fire_phase(app) == FirePhase::Ready
@@ -663,14 +663,14 @@ fn a_step_sends_step_and_follows_every_firing_it_launched_until_each_has_landed(
         "launched",
         json!({"firing": 2, "transition": "Stage",
                "launched_at": "2026-12-08T10:00:00.000Z", "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Sorting", "id": "8", "does": "take"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     respond(
         &handle,
         &id,
         json!({"firings": [{"firing": 1, "transition": "Sort"},
                            {"firing": 2, "transition": "Stage"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     let mut seen = vec![phase(&app)];
     let mut absorbing = 0;
@@ -713,7 +713,7 @@ fn a_step_sends_step_and_follows_every_firing_it_launched_until_each_has_landed(
         json!({"firing": 2, "transition": "Stage",
                "produced": [{"arc": "parcel", "place": "Staging Area", "id": "9",
                              "label": parcel(8)}],
-               "duration_ms": 0.5, "marking_version": 3, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     for _ in 0..5 {
         update(&mut app);
@@ -801,7 +801,7 @@ fn fail_the_firing_repeat_fire_follows(kind: &str, error: &str) -> FailureSeen {
         "failed",
         json!({"firing": 1, "transition": "Sort", "kind": kind, "error": error,
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "3"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     let mut flashed = false;
     let mut path = Vec::new();
@@ -961,14 +961,14 @@ fn fail_at_launch_the_firing_repeat_fire_follows(kind: &str, error: &str) -> InT
         "failed",
         json!({"firing": 1, "transition": "Sort", "kind": kind, "error": error,
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "3"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     respond(
         &handle,
         &id,
         json!({"firings": [{"firing": 1, "transition": "Sort", "status": "failed",
                             "kind": kind, "error": error}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     let mut phases = vec![FirePhase::Requested];
     update(&mut app);
@@ -1106,7 +1106,7 @@ fn a_failure_told_part_way_through_the_move_in_shows_when_the_move_ends() {
         "failed",
         json!({"firing": 1, "transition": "Sort", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "3"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     let mut frames = 0;
     while let Some(tween) = {
@@ -1197,7 +1197,7 @@ fn sort_waiting_for_a_thread() -> Value {
 /// limit of one with `in_use` in use.
 fn enabled_with(version: u64, transitions: Value, in_use: Value) -> Value {
     json!({"transitions": transitions, "threads": {"limit": 1, "in_use": in_use},
-           "marking_version": version, "running": false})
+           "marking_stamp": version, "running": false, "running_stamp": 0})
 }
 
 /// An `enabled` entry: enabled at degree 1 and firable, waiting for a
@@ -1212,7 +1212,7 @@ fn stage_landed(version: u64, firing: u64, made: u64, from: u64) -> Value {
     json!({"firing": firing, "transition": "Stage",
            "produced": [{"arc": "parcel", "place": "Staging Area", "id": made.to_string(),
                          "label": parcel(from)}],
-           "duration_ms": 0.5, "marking_version": version, "running": false})
+           "duration_ms": 0.5, "marking_stamp": version, "running": false, "running_stamp": 0})
 }
 
 /// A transition the wire says waits for a thread, first in the state and
@@ -1283,7 +1283,7 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_thread_limit_is_re
         json!({"firing": 5, "transition": "Dispatch Truck",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcels", "place": "Staging Area", "id": "10", "does": "take"},
                           {"arc": "parcels", "place": "Staging Area", "id": "11", "does": "take"}],
-               "marking_version": 9, "running": false}),
+               "marking_stamp": 9, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
@@ -1363,7 +1363,7 @@ fn a_press_of_a_control_that_fires_is_answered_at_launch_or_refused_with_the_rea
         &handle,
         &id,
         json!({"status": "pressed", "firings": [{"firing": 1, "transition": "Sort"}],
-               "marking_version": 1}),
+               "marking_stamp": 1}),
     );
     update(&mut app);
     assert_eq!(
@@ -1491,8 +1491,10 @@ fn a_read_only_connection_refuses_to_send_what_changes_the_net_whoever_asks_and_
 #[test]
 fn activate_sends_start_and_stop_and_follows_the_process() {
     let (mut app, handle) = live_python();
-    let started = json!({"status": "started", "marking_version": 0, "running": true});
-    let stopped = json!({"status": "stopped", "marking_version": 0, "running": false});
+    let started =
+        json!({"status": "started", "marking_stamp": 0, "running": true, "running_stamp": 1});
+    let stopped =
+        json!({"status": "stopped", "marking_stamp": 0, "running": false, "running_stamp": 0});
 
     // The process runs to quiescence and stops on its own.
     set_mode(&mut app, RunMode::Activate);
@@ -1503,7 +1505,7 @@ fn activate_sends_start_and_stop_and_follows_the_process() {
     notify(
         &handle,
         "execution_stopped",
-        json!({"reason": "no_enabled_transitions", "marking_version": 0, "running": false}),
+        json!({"reason": "no_enabled_transitions", "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(mode(&app), RunMode::Idle);
@@ -1529,7 +1531,8 @@ fn activate_sends_start_and_stop_and_follows_the_process() {
     notify(
         &handle,
         "idle",
-        json!({"idle_since": "2026-10-04T10:00:00Z", "marking_version": 0, "running": true}),
+        json!({"idle_since": "2026-10-04T10:00:00Z", "marking_stamp": 0,
+               "running": true, "running_stamp": 1}),
     );
     update(&mut app);
     update(&mut app);
@@ -1617,17 +1620,17 @@ fn reset_sends_reset_while_live_and_the_reload_rebuilds_the_view() {
         json!({"firing": 2, "transition": "Sort", "kind": "cancelled",
                "error": "cancelled by a reset",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "2"}],
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": 0, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     respond(
         &handle,
         &id,
-        json!({"status": "reset", "generation": 2, "marking_version": 0}),
+        json!({"status": "reset", "generation": 2, "marking_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_state");
@@ -1706,7 +1709,7 @@ fn the_selected_token_is_fetched_once_per_generation() {
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": 0, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_state");
@@ -1759,7 +1762,7 @@ fn the_selected_tokens_value_is_read_again_after_it_is_changed_in_place() {
         &handle,
         "mutated",
         json!({"place": "Receiving", "id": "1", "label": "Parcel(id=1, deferrals=1)",
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -1808,7 +1811,8 @@ fn the_revision_moves_with_what_the_version_does_not_say() {
     notify(
         &handle,
         "heartbeat",
-        json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0, "marking_version": 0, "running": false}),
+        json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0, "marking_stamp": 0,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let after_heartbeat = revision(&app);
@@ -1838,7 +1842,8 @@ fn the_revision_moves_with_what_the_version_does_not_say() {
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 1, "reason": "resync", "marking_version": 2, "running": false}),
+        json!({"generation": 1, "reason": "resync", "marking_stamp": 2,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(phase(&app), Phase::Syncing);
@@ -1990,7 +1995,8 @@ fn a_heartbeat_that_disagrees_with_the_mirror_reads_the_state_again() {
     notify(
         &handle,
         "heartbeat",
-        json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0, "marking_version": 0, "running": false}),
+        json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0, "marking_stamp": 0,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(take_requests(&handle).is_empty(), "it agrees");
@@ -2000,7 +2006,7 @@ fn a_heartbeat_that_disagrees_with_the_mirror_reads_the_state_again() {
         json!({"reserved": 0, "in_flight": 1, "between_tries": 0, "abandoned": 0,
                "longest": {"firing": 1, "transition": "Sort",
                            "launched_at": "2026-12-08T10:00:00.000Z"},
-               "marking_version": 0, "running": false}),
+               "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (_, params) = one_request(&handle, "get_state");

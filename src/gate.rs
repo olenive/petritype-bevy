@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
@@ -100,8 +101,18 @@ pub(crate) struct TaskQueue(Arc<Mutex<Vec<petritype::FiringTask>>>);
 impl TaskQueue {
     /// The spawner that hands this queue its tasks.
     pub(crate) fn spawner(&self) -> petritype::Spawner {
-        let tasks = Arc::clone(&self.0);
+        self.spawner_unless(&Arc::default())
+    }
+
+    /// The same, refusing every task while `shut` holds.
+    pub(crate) fn spawner_unless(&self, shut: &Arc<AtomicBool>) -> petritype::Spawner {
+        let (tasks, shut) = (Arc::clone(&self.0), Arc::clone(shut));
         petritype::Spawner::on_calling_thread(move |task| {
+            if shut.load(Ordering::SeqCst) {
+                return Err(petritype::SpawnRefused {
+                    reason: "the desk is shut".to_string(),
+                });
+            }
             tasks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)

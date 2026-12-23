@@ -3946,7 +3946,7 @@ mod tests {
 
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Eggs"), place("Recipes"), place("Closed"),
                            {"name": "Orders", "type_name": null, "serializable": false, "keys": [{"name": "priority", "kind": "string"}]},
@@ -4239,7 +4239,7 @@ mod tests {
         };
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "pack", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Shelf"), place("Crates"), place("Glazes"), place("Rules"),
                            place("Alarms")],
@@ -6145,7 +6145,7 @@ mod tests {
 
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Orders"), place("Plates")],
                 "tie_break": "first_declared",
@@ -6218,7 +6218,7 @@ mod tests {
         }
         json!({
             "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": topology,
             "transitions": states,
             "marking": {"places": {"Orders": {"count": 0, "tokens": []}}},
@@ -6628,7 +6628,7 @@ mod tests {
         // runner from before they did could send it.
         let (remote, _handle) = live_on(json!({
             "protocol_version": 4, "runtime": "python", "net": "walk", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "groups": ["Walk/Eat", ""],
                 "places": [
@@ -6988,7 +6988,7 @@ mod tests {
         use serde_json::json;
         let state = json!({
             "protocol_version": 4, "runtime": "rust", "net": "traffic-light", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Light", "serializable": false, "type_name": "Colour", "style": {"fill": "token"}},
@@ -7079,21 +7079,21 @@ mod tests {
             &mut app,
             "added",
             json!({"place": "Light", "id": "3", "label": "\"green\"", "fill": "#32cd32",
-                   "marking_version": 4, "running": false}),
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).0, idle, "two tokens");
         // One again, green.
         notify(
             &mut app,
             "removed",
-            json!({"place": "Light", "id": "1", "marking_version": 5, "running": false}),
+            json!({"place": "Light", "id": "1", "marking_stamp": 5, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).1, Some(tint(0x32, 0xcd, 0x32)));
         // None: the theme's fill.
         notify(
             &mut app,
             "removed",
-            json!({"place": "Light", "id": "3", "marking_version": 6, "running": false}),
+            json!({"place": "Light", "id": "3", "marking_stamp": 6, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).0, idle, "empty");
         // One without a fill: the theme's fill.
@@ -7101,20 +7101,20 @@ mod tests {
             &mut app,
             "added",
             json!({"place": "Light", "id": "4", "label": "\"off\"",
-                   "marking_version": 7, "running": false}),
+                   "marking_stamp": 7, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).0, idle, "a token without a fill");
         // Red again, the material it had: one per colour.
         notify(
             &mut app,
             "removed",
-            json!({"place": "Light", "id": "4", "marking_version": 8, "running": false}),
+            json!({"place": "Light", "id": "4", "marking_stamp": 8, "running": false, "running_stamp": 0}),
         );
         notify(
             &mut app,
             "added",
             json!({"place": "Light", "id": "5", "label": "\"red\"", "fill": "#ff6347",
-                   "marking_version": 9, "running": false}),
+                   "marking_stamp": 9, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).0, red, "one material per colour");
 
@@ -8544,7 +8544,7 @@ mod tests {
 
         let state = json!({
             "protocol_version": 4, "runtime": "rust", "net": "desk", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Inbox", "serializable": true, "type_name": "u32"},
@@ -8593,7 +8593,7 @@ mod tests {
             json!({"firing": 1, "transition": "Approve", "reserved_at": "2026-12-08T10:00:00.000Z",
                    "tokens": [{"arc": "order", "place": "Inbox", "id": "1", "does": "take"},
                               {"arc": "rule", "place": "Rules", "id": "2", "does": "read"}],
-                   "marking_version": 4, "running": false}),
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         assert_eq!(
             counts(&mut app),
@@ -8604,13 +8604,13 @@ mod tests {
             "launched",
             json!({"firing": 2, "transition": "Check", "launched_at": "2026-12-08T10:00:01.000Z",
                    "tokens": [{"arc": "rule", "place": "Rules", "id": "2", "does": "read"}],
-                   "marking_version": 5, "running": false}),
+                   "marking_stamp": 5, "running": false, "running_stamp": 0}),
         );
         tell(
             &mut app,
             "launched",
             json!({"firing": 1, "transition": "Approve", "launched_at": "2026-12-08T10:00:02.000Z",
-                   "marking_version": 6, "running": false}),
+                   "marking_stamp": 6, "running": false, "running_stamp": 0}),
         );
         assert_eq!(
             counts(&mut app),
@@ -8622,13 +8622,13 @@ mod tests {
             "landed",
             json!({"firing": 1, "transition": "Approve",
                    "produced": [{"arc": "done", "place": "Done", "id": "3", "label": "7"}],
-                   "duration_ms": 0.1, "marking_version": 7, "running": false}),
+                   "duration_ms": 0.1, "marking_stamp": 7, "running": false, "running_stamp": 0}),
         );
         tell(
             &mut app,
             "landed",
             json!({"firing": 2, "transition": "Check", "produced": [], "duration_ms": 0.1,
-                   "marking_version": 8, "running": false}),
+                   "marking_stamp": 8, "running": false, "running_stamp": 0}),
         );
         assert_eq!(counts(&mut app), ["0 tokens", "1 token", "1 token"]);
     }

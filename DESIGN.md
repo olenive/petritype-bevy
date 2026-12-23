@@ -706,7 +706,7 @@ notification a request causes before the request's response, from one
 thread (protocol §3). So:
 
 - **The version rule.** A state notification is applied when its
-  `marking_version` is the mirror's plus one; a higher one is a gap; one at
+  `marking_stamp` is the mirror's plus one; a higher one is a gap; one at
   or below is stale, applies nothing and is not a gap (over a relay a state
   can overtake the notifications it reflects).
 - **While a `get_state` is out, the net's notifications are kept**, and

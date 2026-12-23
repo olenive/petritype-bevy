@@ -72,9 +72,9 @@ test("11. read-only: no key and no click on the bar changes the net; set_read_on
   const sent = standIn.requests(mark, /./);
   const changed = sent.filter((line) => CHANGES.test(line));
   const after = await standIn.state();
-  keep("read-only", browserName, { sent, changed, before: before.marking_version, after: after.marking_version });
+  keep("read-only", browserName, { sent, changed, before: before.marking_stamp, after: after.marking_stamp });
   expect(changed, "nothing that changes the net reached the stand-in").toEqual([]);
-  expect(after.marking_version).toBe(before.marking_version);
+  expect(after.marking_stamp).toBe(before.marking_stamp);
   expect(after.generation).toBe(before.generation);
 
   // Interactive again: a Fire goes through.
@@ -88,8 +88,8 @@ test("11. read-only: no key and no click on the bar changes the net; set_read_on
     .poll(() => standIn.requests(stepAt, /^api POST \S+\/execution\/fire 200$/).length, { timeout: 10000 })
     .toBe(1);
   const stepped = await standIn.state();
-  expect(stepped.marking_version).toBeGreaterThan(after.marking_version);
+  expect(stepped.marking_stamp).toBeGreaterThan(after.marking_stamp);
   await expect
     .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
-    .toBe(stepped.marking_version);
+    .toBe(stepped.marking_stamp);
 });

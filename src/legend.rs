@@ -1449,7 +1449,7 @@ mod tests {
     fn five_kinds() -> Json {
         json!({
             "protocol_version": 4, "runtime": "python", "net": "traffic-light",
-            "generation": 1, "marking_version": 3, "running": false,
+            "generation": 1, "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Light", "type_name": "Colour", "serializable": true,
@@ -1812,7 +1812,7 @@ mod tests {
         );
         handle.push(
             json!({"method": "switched", "params": {"transition": "Go", "switched_on": false,
-                   "marking_version": 4, "running": false}})
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -1949,7 +1949,7 @@ mod tests {
         handle.take_sent();
         handle.push(
             json!({"id": id, "result": {"status": "nothing", "reason": "the queue is full",
-                                         "marking_version": 3}})
+                                         "marking_stamp": 3}})
             .to_string(),
         );
         app.update();
@@ -1969,7 +1969,7 @@ mod tests {
         app.update();
         assert_eq!(note(&app).as_deref(), Some("+ Car: a name, please"));
         press(&mut app, LegendWidget::Press(0));
-        answer(&handle, json!({"status": "pressed", "marking_version": 4}));
+        answer(&handle, json!({"status": "pressed", "marking_stamp": 4}));
         app.update();
         assert_eq!(note(&app).as_deref(), Some("+ Car: a name, please"));
         // Gone after three seconds.
@@ -2025,7 +2025,7 @@ mod tests {
                               "firable": true, "waiting_for_thread": false},
                        "Change": {"enabling_degree": 0, "waiting_for_free_token": false,
                                   "firable": false, "waiting_for_thread": false}},
-                   "marking_version": 3, "running": false}})
+                   "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -2050,7 +2050,7 @@ mod tests {
                               "firable": false, "waiting_for_thread": false},
                        "Change": {"enabling_degree": 1, "waiting_for_free_token": false,
                                   "firable": true, "waiting_for_thread": false}},
-                   "marking_version": 3, "running": false}})
+                   "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -2893,7 +2893,7 @@ mod tests {
         use crate::remote::testing::transition_with;
         json!({
             "protocol_version": 4, "runtime": "rust", "net": "kiln",
-            "generation": 1, "marking_version": 3, "running": false,
+            "generation": 1, "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Greenware", "type_name": "Pot", "serializable": true},
@@ -2993,11 +2993,11 @@ mod tests {
         handle.push(
             json!({"method": "failed", "params": {"firing": 4, "transition": "Load",
                        "kind": "cancelled", "error": "cancelled", "put_back": [],
-                       "marking_version": 4, "running": false}})
+                       "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         handle.push(
-            json!({"id": id, "result": {"status": "pressed", "marking_version": 4,
+            json!({"id": id, "result": {"status": "pressed", "marking_stamp": 4,
                        "firings": [{"firing": 4, "transition": "Load", "status": "failed",
                                     "kind": "cancelled", "error": "cancelled"}]}})
             .to_string(),
@@ -3009,7 +3009,7 @@ mod tests {
 
         handle.push(
             json!({"method": "switched", "params": {"transition": "Load", "switched_on": false,
-                       "marking_version": 5, "running": false}})
+                       "marking_stamp": 5, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -3039,13 +3039,13 @@ mod tests {
 
         handle.push(
             json!({"method": "switched", "params": {"transition": "Load", "switched_on": true,
-                       "marking_version": 6, "running": false}})
+                       "marking_stamp": 6, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         handle.push(
             json!({"method": "failed", "params": {"firing": 5, "transition": "Load",
                        "kind": "cancelled", "error": "cancelled", "put_back": [],
-                       "marking_version": 7, "running": false}})
+                       "marking_stamp": 7, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -3054,7 +3054,7 @@ mod tests {
         handle.push(
             json!({"method": "reserved", "params": {"firing": 6, "transition": "Load",
                        "reserved_at": "2026-12-08T10:00:03.000Z", "tokens": [],
-                       "marking_version": 8, "running": false}})
+                       "marking_stamp": 8, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -3401,7 +3401,7 @@ mod tests {
         let broken = Arc::new(AtomicBool::new(true));
         let mut app = scale_in_process(&broken);
         press(&mut app, LegendWidget::Press(0));
-        let said = "Weigh: control \"weigh\" panicked: the scale is broken".to_string();
+        let said = format!("Weigh: {}", panicked("a press of \"weigh\""));
         assert_eq!(note(&app), Some(said.clone()));
         app.update();
         assert!(status(&mut app).starts_with(&said), "{}", status(&mut app));
@@ -3454,7 +3454,7 @@ mod tests {
             json!({"method": "enabled", "params": {"transitions": {
                        "Change": {"enabling_degree": 1, "waiting_for_free_token": false,
                                   "firable": true, "waiting_for_thread": false}},
-                   "marking_version": 3, "running": false}})
+                   "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();

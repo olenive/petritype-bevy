@@ -658,7 +658,7 @@ mod tests {
             .collect();
         json!({
             "protocol_version": 4, "runtime": "rust", "net": "roll-call", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {"places": places, "transitions": transitions, "arcs": arcs,
                          "tie_break": "first_declared"},
             "transitions": told,
@@ -836,8 +836,8 @@ mod tests {
         let tell = |entry: Value, version: u64| {
             handle.push(
                 json!({"method": "enabled", "params": {"transitions": {"Rush": entry},
-                                                        "marking_version": version,
-                                                        "running": false}})
+                                                        "marking_stamp": version,
+                                                        "running": false, "running_stamp": 0}})
                 .to_string(),
             );
         };
@@ -906,8 +906,8 @@ mod tests {
     fn tell_threads(handle: &crate::remote::ScriptedHandle, threads: Value, version: u64) {
         handle.push(
             json!({"method": "enabled", "params": {"transitions": {}, "threads": threads,
-                                                    "marking_version": version,
-                                                    "running": false}})
+                                                    "marking_stamp": version,
+                                                    "running": false, "running_stamp": 0}})
             .to_string(),
         );
     }

@@ -380,7 +380,7 @@ fn activate_waits_for_a_try_in_flight_in_a_net_inside_as_a_run_does() {
         let charge = till.transition_named("Charge").expect("Charge");
         let firing = till.fire(charge).expect("Charge fires").expect("named");
         heard.recv_timeout(PATIENCE).expect("its first try returns");
-        till.catch_up();
+        till.catch_up().expect("the next try is not due");
         firing
     });
     assert!(firing.is_between_tries());

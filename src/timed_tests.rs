@@ -654,7 +654,7 @@ fn a_remote_net_is_sent_the_clocks_requests_and_a_relay_is_offered_no_controls()
     relayed.pump();
     crate::remote::testing::answer(
         &handle,
-        json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+        json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
     );
     relayed.pump();
     let mut state = crate::remote::testing::city(0);

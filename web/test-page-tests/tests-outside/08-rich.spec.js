@@ -105,7 +105,7 @@ test("16. rich net: live, the crowded place drawn and inspected, and what is ask
     {
       firstNetMs,
       facts,
-      server: { generation: state.generation, marking_version: state.marking_version, counts: counts(state), controls: (state.topology.controls ?? state.controls ?? []).map((control) => `${control.name} (${control.kind ?? control.type ?? "?"})`) },
+      server: { generation: state.generation, marking_stamp: state.marking_stamp, counts: counts(state), controls: (state.topology.controls ?? state.controls ?? []).map((control) => `${control.name} (${control.kind ?? control.type ?? "?"})`) },
       dotsDrawn: drawing.places.map((place) => place.tokens.length),
       subnetsDrawn: drawing.subnets.map((subnet) => subnet.ports.length),
       askedOnSelectingThePlace: onSelect,
@@ -117,7 +117,7 @@ test("16. rich net: live, the crowded place drawn and inspected, and what is ask
     from,
     ids,
   );
-  expect(facts.marking_version).toBe(state.marking_version);
+  expect(facts.marking_version).toBe(state.marking_stamp);
   expect(facts.places).toBeGreaterThan(0);
   expect(onSelect, "a place selected asks nothing").toEqual([]);
   expect(viewer.errors()).toEqual([]);
@@ -190,7 +190,7 @@ test("17. rich net: the filter bar with real keys, a value chosen, Project on an
     const distinct = asked(network, 0, /^POST \S+\/distinct$/);
     expect(distinct.every((entry) => entry.method === "POST" && entry.fields?.includes("key"))).toBe(true);
     expect(asked(network, 0, /^POST \S+\/filter$/).map((entry) => entry.status)).toEqual([200, 200]);
-    expect(facts.marking_version).toBe(state.marking_version);
+    expect(facts.marking_version).toBe(state.marking_stamp);
     expect(viewer.errors()).toEqual([]);
   } finally {
     console.log(`  left: ${JSON.stringify(await leaveStopped(context, netId))}`);
@@ -216,13 +216,13 @@ test("18. rich net: the legend's controls pressed by their digits, and the viewe
       await expect.poll(() => asked(network, mark, /^POST \S+\/press$/).filter((entry) => entry.status).length, { timeout: 15000 }).toBe(1);
       await wait(2000);
       const after = (await read(context, "/execution/state", netId)).body;
-      await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 }).toBe(after.marking_version);
+      await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 }).toBe(after.marking_stamp);
       const [press] = asked(network, mark, /^POST \S+\/press$/);
       stages.push({
         digit,
         press: { status: press.status, fields: press.fields, reason: press.reason ?? null },
         asked: since(network, mark, netId),
-        versions: [before.marking_version, after.marking_version],
+        versions: [before.marking_stamp, after.marking_stamp],
         counts: [counts(before), counts(after)],
       });
     }
@@ -253,7 +253,7 @@ test("19. rich net: a parcel shipped into the depot through its dock, a descent,
     const server = async () => (await read(context, "/execution/state?token_limit=0", netId)).body;
     const following = async () => {
       const state = await server();
-      await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 15000 }).toBe(state.marking_version);
+      await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 15000 }).toBe(state.marking_stamp);
       return state;
     };
 
@@ -385,7 +385,7 @@ test("20. rich net: Start by the Activate button, Stop by it while the net runs 
     const ranFor = Date.now() - t0;
     await wait(2000);
     const after = (await read(context, "/execution/state", netId)).body;
-    await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 15000 }).toBe(after.marking_version);
+    await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 15000 }).toBe(after.marking_stamp);
     await shootCanvas(page, `rich-after-run-${browserName}`);
     const [start] = asked(network, mark, /^POST \S+\/execution\/start$/);
     const [stop] = asked(network, stopMark, /^POST \S+\/execution\/stop$/);
@@ -397,7 +397,7 @@ test("20. rich net: Start by the Activate button, Stop by it while the net runs 
         start: start && { status: start.status ?? null, reason: start.reason ?? null, ms: start.answeredAt ? start.answeredAt - start.at : null },
         stop: stillRunning ? stop && { status: stop.status ?? null, reason: stop.reason ?? null, ms: stop.answeredAt ? stop.answeredAt - stop.at : null } : "not pressed: the run did not last a second by the viewer's word",
         ranForMs: ranFor,
-        versions: { before: before.marking_version, after: after.marking_version },
+        versions: { before: before.marking_stamp, after: after.marking_stamp },
         counts: [counts(before), counts(after)],
         pages: asked(network, mark, /^GET \S+\/place-tokens$/).map((entry) => `${entry.query.join("&")} -> ${entry.status}`),
         errors: viewer.errors().map((message) => message.text),

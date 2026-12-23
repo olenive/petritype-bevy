@@ -2417,7 +2417,7 @@ fn remote_rows(remote: &RemoteNet) -> Vec<String> {
         rows.push("Backspace: up".to_string());
     }
     rows.push(format!("generation: {}", remote.generation()));
-    rows.push(format!("version: {}", remote.marking_version()));
+    rows.push(format!("version: {}", remote.marking_stamp()));
     rows.push(format!("connection: {}", remote.status()));
     if let Some(beat) = remote.heartbeat() {
         let now = NetView::of_outer(remote).reading();
@@ -3186,7 +3186,7 @@ mod tests {
         handle.push(
             json!({"method": "mutated", "params": {"place": "Platform@Depot", "id": "2",
                                                    "label": "\"Daniel\"",
-                                                   "marking_version": 4, "running": false}})
+                                                   "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
@@ -3709,7 +3709,7 @@ mod tests {
         remote.project(Some(&mammals.effective()));
         // The state under the projection: the fox alone listed, two in all.
         let mut state = zoo();
-        state["marking_version"] = serde_json::json!(4);
+        state["marking_stamp"] = serde_json::json!(4);
         state["marking"]["places"]["Forest"] = serde_json::json!({
             "count": 2, "matching": 1,
             "tokens": [{"id": "1", "label": "Fox", "keys": {"class": "Mammal", "species": "Fox"}}]
@@ -3791,7 +3791,7 @@ mod tests {
         let workshop = b.build().expect("the workshop builds");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "workshop", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Rack")],
                 "tie_break": "first_declared",
@@ -3855,7 +3855,7 @@ mod tests {
         let ballroom = b.build().expect("the ballroom builds");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "ballroom", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Floor", "type_name": null, "serializable": false,
                             "keys": [{"name": "role", "kind": "string"}]}, place("Couples")],
@@ -3924,7 +3924,7 @@ mod tests {
         let kitchen = b.build().expect("the kitchen builds");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Checks"), place("Pass"), place("Log")],
                 "tie_break": "first_declared",
@@ -4078,7 +4078,7 @@ mod tests {
         let kitchen = b.build().expect("the kitchen builds");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Eggs"), place("Recipes"), place("Closed"),
                            {"name": "Orders", "type_name": null, "serializable": false, "keys": [{"name": "priority", "kind": "string"}]},
@@ -4281,7 +4281,7 @@ mod tests {
             {"name": "courier", "kind": "string", "optional": true}]);
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "depot", "generation": 1,
-            "marking_version": 1, "running": false,
+            "marking_stamp": 1, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Dock", "type_name": null, "serializable": false, "keys": keys}, {"name": "Heavy", "type_name": null, "serializable": false, "keys": keys},
                            {"name": "Held", "type_name": null, "serializable": false, "keys": keys}, place("Out")],
@@ -4395,7 +4395,7 @@ mod tests {
         let shop = shop_net::build_shop().expect("the shop builds");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "shop", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Orders", "type_name": null, "serializable": false, "port": true}, {"name": "Promotions", "type_name": null, "serializable": false, "port": true},
                            place("Priced"), place("Savings")],
@@ -4438,7 +4438,7 @@ mod tests {
         let light = traffic_light_net::build_traffic_light().expect("the traffic light builds");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "traffic-light", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Light"), {"name": "Waiting", "type_name": null, "serializable": false, "port": true},
                            place("Passed")],
@@ -4545,7 +4545,7 @@ mod tests {
         let roll_call = b.build().expect("the roll call builds");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "roll-call", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Barracks", "type_name": null, "serializable": false, "keys": [{"name": "leader", "kind": "string"}]},
@@ -4672,7 +4672,7 @@ mod tests {
         let couriers_net = b.build().expect("the couriers build");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "couriers", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Couriers", "type_name": null, "serializable": false, "keys": [{"name": "name", "kind": "string"}]},
@@ -4788,7 +4788,7 @@ mod tests {
         let built = b.build().expect("the net builds");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "split", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Inbox"), place("Out")],
                 "tie_break": "first_declared",
@@ -4926,7 +4926,7 @@ mod tests {
         let trays = b.build().expect("the trays build");
         let (remote, _handle) = live_on(serde_json::json!({
             "protocol_version": 4, "runtime": "rust", "net": "trays", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     place("Orders"),
@@ -5893,7 +5893,7 @@ mod tests {
         use serde_json::json;
         let mut cabin = json!({
             "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
-            "marking_version": 5, "running": false,
+            "marking_stamp": 5, "running": false, "running_stamp": 0,
             "path": [{"place": "Depot", "token": "1", "net": "cabin"}],
             "nested_id": "7", "template": "Cabin",
             "topology": {
@@ -5922,7 +5922,7 @@ mod tests {
         use serde_json::json;
         let mut luggage = json!({
             "protocol_version": 4, "runtime": "rust", "net": "luggage", "generation": 1,
-            "marking_version": 2, "running": false,
+            "marking_stamp": 2, "running": false, "running_stamp": 0,
             "path": [{"place": "Depot", "token": "1", "net": "cabin"},
                      {"place": "Racks", "token": "3", "net": "luggage"}],
             "nested_id": "9",

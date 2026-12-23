@@ -748,7 +748,7 @@ pub(crate) fn project(filter: Res<TokenFilter>, mut remote: ResMut<RemoteNet>) {
 /// (`distinct`) when the filter bar opens, and again when the net shown
 /// changes while it is open; only when the mirror does not know every
 /// token, since otherwise its own values are all of them. Each key is asked
-/// at most once per marking version ([`RemoteNet::fetch_distinct`]). The
+/// at most once per marking stamp ([`RemoteNet::fetch_distinct`]). The
 /// bar's opening is a person's ask, which goes at once; a change of the
 /// net shown while it is open is the viewer's own, which waits while the
 /// net is busy.

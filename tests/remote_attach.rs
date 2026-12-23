@@ -186,7 +186,7 @@ fn the_view_follows_what_the_program_fires() {
     });
     assert_eq!(count_in(&mut app, ticks), 1);
     // Its launch and its landing, each a version.
-    assert_eq!(remote(&app).marking_version(), 2);
+    assert_eq!(remote(&app).marking_stamp(), 2);
     assert_eq!(phase(&app), Phase::Live, "no gap, so no resync");
 }
 
@@ -206,7 +206,7 @@ fn a_view_attached_late_reads_the_state_as_it_is() {
     });
     let done = place_named(&mut app, "Done");
     assert_eq!(count_in(&mut app, done), 2);
-    assert_eq!(remote(&app).marking_version(), 4, "two versions a firing");
+    assert_eq!(remote(&app).marking_stamp(), 4, "two versions a firing");
 }
 
 #[test]
@@ -386,7 +386,7 @@ fn a_host_of_another_protocol_version_is_refused() {
         let request: Value = serde_json::from_str(&line).expect("JSON");
         assert_eq!(request["method"], json!("get_state"));
         let state = json!({"protocol_version": 2, "runtime": "rust", "net": "world",
-                           "generation": 1, "marking_version": 0, "running": false,
+                           "generation": 1, "marking_stamp": 0, "running": false, "running_stamp": 0,
                            "topology": {"places": [], "transitions": [], "arcs": [],
                                         "tie_break": "first_declared"},
                            "transitions": {}, "marking": {"places": {}},

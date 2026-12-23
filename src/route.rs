@@ -1684,7 +1684,7 @@ mod tests {
         };
         let (remote, handle) = live_on(json!({
             "protocol_version": 4, "runtime": "python", "net": "oxygen", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Radicals", "serializable": false, "type_name": "str"},
                            {"name": "Molecules", "serializable": false, "type_name": "str"}],
@@ -1735,7 +1735,7 @@ mod tests {
                 "firing": 1, "transition": "Bond",
                 "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "a", "place": "Radicals", "id": "1", "does": "take"},
                            {"arc": "b", "place": "Radicals", "id": "2", "does": "take"}],
-                "marking_version": 4, "running": false}})
+                "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -1783,7 +1783,7 @@ mod tests {
         };
         let (remote, handle) = live_on(json!({
             "protocol_version": 4, "runtime": "python", "net": "oxygen", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Radicals", "serializable": false, "type_name": "str"},
                            {"name": "Molecules", "serializable": false, "type_name": "str"}],
@@ -1846,7 +1846,7 @@ mod tests {
                 "firing": 1, "transition": "Bond",
                 "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "a", "place": "Radicals", "id": "1", "does": "take"},
                            {"arc": "b", "place": "Radicals", "id": "2", "does": "take"}],
-                "marking_version": 4, "running": false}})
+                "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -1875,7 +1875,7 @@ mod tests {
                 "firing": 1, "transition": "Bond", "kind": "transition_function", "error": "boom",
                 "put_back": [{"arc": "a", "place": "Radicals", "id": "1"},
                              {"arc": "b", "place": "Radicals", "id": "2"}],
-                "marking_version": 5, "running": false}})
+                "marking_stamp": 5, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();

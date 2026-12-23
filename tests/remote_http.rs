@@ -309,13 +309,13 @@ struct Rig {
     client: String,
     /// The last sequence number sent.
     seq: u64,
-    /// The last marking version sent.
+    /// The last marking stamp sent.
     version: u64,
 }
 
 impl Rig {
     fn live(state: Value) -> Rig {
-        let version = state["marking_version"].as_u64().expect("a version");
+        let version = state["marking_stamp"].as_u64().expect("a version");
         let cp = ControlPlane::start();
         serve_net(&cp);
         cp.on("GET", &net_path("/execution/state"), Answer::ok(state));
@@ -350,7 +350,7 @@ impl Rig {
     /// An event of another net on the same worker.
     fn event_of(&mut self, net: &str, kind: &str, data: Value) {
         self.seq += 1;
-        let version = data["marking_version"].as_u64().unwrap_or(self.version);
+        let version = data["marking_stamp"].as_u64().unwrap_or(self.version);
         if net == NET {
             self.version = version;
         }
@@ -389,7 +389,7 @@ fn launched(firing: u64, token: u64, version: u64) -> Value {
     json!({"firing": firing, "transition": "Sort", "launched_at": "2026-12-08T10:00:00.000Z",
            "tokens": [{"arc": "parcel", "place": "Receiving", "id": token.to_string(),
                        "does": "take"}],
-           "marking_version": version, "running": false})
+           "marking_stamp": version, "running": false, "running_stamp": 0})
 }
 
 /// Sort's landing of firing `firing`: parcel `from` passed on as `made`.
@@ -397,7 +397,7 @@ fn landed(firing: u64, made: u64, from: u64, version: u64) -> Value {
     json!({"firing": firing, "transition": "Sort",
            "produced": [{"arc": "parcel", "place": "Sorting", "id": made.to_string(),
                          "label": parcel(from)}],
-           "duration_ms": 0.5, "marking_version": version, "running": false})
+           "duration_ms": 0.5, "marking_stamp": version, "running": false, "running_stamp": 0})
 }
 
 /// The answer to a `fire`, written at launch (protocol §6.3): the firings
@@ -407,7 +407,9 @@ fn fire_answer(firings: &[u64], version: u64) -> Answer {
         .iter()
         .map(|firing| json!({"firing": firing, "transition": "Sort"}))
         .collect();
-    Answer::ok(json!({"firings": firings, "marking_version": version, "running": false}))
+    Answer::ok(
+        json!({"firings": firings, "marking_stamp": version, "running": false, "running_stamp": 0}),
+    )
 }
 
 // ----- going live --------------------------------------------------------------------
@@ -735,12 +737,14 @@ fn an_answer_that_changed_nothing_is_not_held_on_a_quiet_stream() {
     rig.cp.on(
         "POST",
         &net_path("/execution/stop"),
-        Answer::ok(json!({"status": "stopped", "marking_version": 7, "running": false})),
+        Answer::ok(
+            json!({"status": "stopped", "marking_stamp": 7, "running": false, "running_stamp": 0}),
+        ),
     );
     rig.cp.on(
         "POST",
         &net_path("/enable"),
-        Answer::ok(json!({"marking_version": 7})),
+        Answer::ok(json!({"marking_stamp": 7})),
     );
     rig.cp
         .on("POST", &net_path("/execution/fire"), fire_answer(&[], 7));
@@ -784,7 +788,7 @@ fn the_hold_follows_versions_that_start_over() {
         "enabled",
         json!({"transitions": {"Sort": {"enabling_degree": 1, "waiting_for_free_token": false,
                                         "firable": true, "waiting_for_thread": false}},
-               "marking_version": 50, "running": false}),
+               "marking_stamp": 50, "running": false, "running_stamp": 0}),
     );
     // The net is loaded again on the server's page: a new process, whose
     // versions start over.
@@ -795,7 +799,7 @@ fn the_hold_follows_versions_that_start_over() {
     );
     rig.event(
         "reloaded",
-        json!({"generation": 2, "reason": "load", "marking_version": 1, "running": false}),
+        json!({"generation": 2, "reason": "load", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     rig.wait("the reloaded net", |app| {
         remote(app).generation() == 2 && phase(app) == Phase::Live
@@ -1280,7 +1284,9 @@ fn a_start_a_busy_net_did_not_answer_goes_on_and_one_not_sent_leaves_the_mode() 
     rig.cp.on(
         "POST",
         &stop,
-        Answer::ok(json!({"status": "stopped", "marking_version": 0, "running": false})),
+        Answer::ok(
+            json!({"status": "stopped", "marking_stamp": 0, "running": false, "running_stamp": 0}),
+        ),
     );
     rig.cp.on("POST", &start, timed_out());
     *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
@@ -1316,7 +1322,9 @@ fn a_start_answered_after_its_run_has_ended_leaves_the_net_stopped_and_activate_
     rig.cp.on(
         "POST",
         &start,
-        Answer::ok(json!({"status": "started", "marking_version": 0, "running": true})).held(&hold),
+        Answer::ok(json!({"status": "started", "marking_stamp": 0,
+                          "running": true, "running_stamp": 1}))
+        .held(&hold),
     );
     *rig.app.world_mut().resource_mut::<RunMode>() = RunMode::Activate;
     rig.wait_request("the start", |r| r.is("POST", &start));
@@ -1325,11 +1333,11 @@ fn a_start_answered_after_its_run_has_ended_leaves_the_net_stopped_and_activate_
         "launched",
         json!({"firing": 1, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "1", "does": "take"}],
-               "marking_version": 1, "running": true}),
+               "marking_stamp": 1, "running": true, "running_stamp": 1}),
     );
     rig.event(
         "execution_stopped",
-        json!({"reason": "no_enabled_transitions", "marking_version": 1, "running": false}),
+        json!({"reason": "no_enabled_transitions", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     let lines = rig.lines.clone();
     rig.wait("the run's end", |_| {
@@ -1652,7 +1660,7 @@ const INNER: u64 = 4;
 fn city(aboard: usize) -> Value {
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "transit", "generation": 1,
-        "marking_version": CITY, "running": false,
+        "marking_stamp": CITY, "running": false, "running_stamp": 0,
         "topology": {
             "places": [
                 {"name": "Depot", "type_name": "transit::Vehicle", "serializable": true,
@@ -1698,7 +1706,7 @@ fn cabin(version: u64, door: &[u64], seats: &[u64]) -> Value {
     };
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
-        "marking_version": version, "running": false,
+        "marking_stamp": version, "running": false, "running_stamp": 0,
         "path": cabin_path(), "nested_id": CABIN, "template": "Cabin",
         "topology": {
             "places": [
@@ -1813,18 +1821,18 @@ fn a_descent_reads_the_inner_net_by_its_nested_id_and_its_events_reach_the_view(
         "launched",
         json!({"firing": 1, "transition": "Sit",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": "1", "does": "take"}],
-               "marking_version": INNER + 1, "running": false}),
+               "marking_stamp": INNER + 1, "running": false, "running_stamp": 0}),
     );
     rig.nested(
         "landed",
         json!({"firing": 1, "transition": "Sit",
                "produced": [{"arc": "seats", "place": "Seats", "id": "3", "label": "\"P1\""}],
-               "duration_ms": 0.2, "marking_version": INNER + 2, "running": false}),
+               "duration_ms": 0.2, "marking_stamp": INNER + 2, "running": false, "running_stamp": 0}),
     );
     rig.event(
         "added",
         json!({"place": "Platform@Depot", "id": "4", "label": "\"P10\"",
-               "marking_version": CITY + 1, "running": false}),
+               "marking_stamp": CITY + 1, "running": false, "running_stamp": 0}),
     );
     rig.wait("the firing inside", |app| version(app) == INNER + 2);
     assert_eq!(tokens_of(&mut rig.app, DOOR), [token(2)]);
@@ -1903,7 +1911,7 @@ fn an_inject_into_an_inner_net_names_it_and_its_answer_waits_for_the_inner_event
         "POST",
         &net_path("/inject"),
         Answer::ok(
-            json!({"status": "injected", "id": "9", "marking_version": INNER + 1,
+            json!({"status": "injected", "id": "9", "marking_stamp": INNER + 1,
                           "path": cabin_path(), "nested_id": CABIN}),
         ),
     );
@@ -1927,7 +1935,7 @@ fn an_inject_into_an_inner_net_names_it_and_its_answer_waits_for_the_inner_event
     rig.nested(
         "added",
         json!({"place": "Door", "id": "9", "label": "\"Zed\"",
-               "marking_version": INNER + 1, "running": false}),
+               "marking_stamp": INNER + 1, "running": false, "running_stamp": 0}),
     );
     let lines = rig.lines.clone();
     rig.wait("the answer", |_| lines.answer_at(&id).is_some());
@@ -1947,7 +1955,7 @@ fn an_inject_into_an_inner_net_names_it_and_its_answer_waits_for_the_inner_event
         json!({"firing": 1, "transition": "Board Depot",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
                            "does": "take"}],
-               "marking_version": CITY + 1, "running": true}),
+               "marking_stamp": CITY + 1, "running": true, "running_stamp": 1}),
     );
     rig.wait("the city's firing", |app| version(app) == CITY + 1);
     let touch = remote(&rig.app).outer_touch(view).expect("a touch").clone();
@@ -2005,7 +2013,7 @@ fn levels_world() -> Value {
     let hero = |id: &str, name: &str| json!({"id": id, "label": hero_label(name)});
     json!({
         "protocol_version": 4, "runtime": "python", "net": "levels", "generation": 1,
-        "marking_version": 0, "running": false,
+        "marking_stamp": 0, "running": false, "running_stamp": 0,
         "topology": {
             "places": [hero_place("Door"), level("Level 1"), level("Level 2"),
                        hero_place("Outside")],
@@ -2051,7 +2059,7 @@ fn levels_level() -> Value {
     };
     json!({
         "protocol_version": 4, "runtime": "python", "net": "Level 1", "generation": 1,
-        "marking_version": 0, "running": false,
+        "marking_stamp": 0, "running": false, "running_stamp": 0,
         "path": [{"place": "Level 1"}], "nested_id": "1", "template": "Level",
         "topology": {"places": [port("Lobby"), hero_place("Arena"), port("Exit Hall")],
                      "transitions": [wire_transition("Walk In"), wire_transition("Fight"),
@@ -2119,15 +2127,15 @@ fn a_subnet_place_over_the_relay_keeps_both_views_of_a_port_and_names_it_by_its_
         "launched",
         json!({"firing": 1, "transition": "Enter",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Door", "id": "1", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     rig.event(
         "landed",
         json!({"firing": 1, "transition": "Enter",
                "produced": [{"arc": "hero", "place": "Level 1", "port": "Lobby", "id": "1",
                              "label": hero_label("Ada")}],
-               "duration_ms": 0.4, "subnet_marking_versions": {"Level 1": 1},
-               "marking_version": 2, "running": false}),
+               "duration_ms": 0.4, "subnet_marking_stamps": {"Level 1": 1},
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     rig.wait("the hero in the lobby", |app| {
         lobby_inside(app) == Some((vec![token(1)], 1))
@@ -2148,7 +2156,7 @@ fn a_subnet_place_over_the_relay_keeps_both_views_of_a_port_and_names_it_by_its_
             "launched",
             json!({"firing": 1, "transition": "Walk In",
                    "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Lobby", "id": "1", "does": "take"}],
-                   "outer_marking_version": 3, "marking_version": 2, "running": false}),
+                   "outer_marking_stamp": 3, "marking_stamp": 2, "running": false, "running_stamp": 0}),
         ),
         3,
     );
@@ -2481,7 +2489,7 @@ fn zoo(version: u64, classes: Option<&[String]>) -> Value {
     }
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "wildlife", "generation": 1,
-        "marking_version": version, "running": false,
+        "marking_stamp": version, "running": false, "running_stamp": 0,
         "topology": {
             "places": [
                 {"name": "Forest", "type_name": "wildlife::Species", "serializable": true,
@@ -2648,7 +2656,7 @@ fn a_projection_goes_through_the_filter_route_and_its_counts_are_kept_true() {
     // A hidden arrival over the stream moves the count and the version.
     rig.event(
         "hidden",
-        json!({"kind": "added", "place": "Forest", "marking_version": 1, "running": false}),
+        json!({"kind": "added", "place": "Forest", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     rig.wait("the hidden arrival", |app| {
         counted(app, FOREST) == (3, Some(1))
@@ -2672,7 +2680,7 @@ fn a_projection_goes_through_the_filter_route_and_its_counts_are_kept_true() {
     );
     rig.event(
         "removed",
-        json!({"place": "Forest", "id": "1", "marking_version": 2, "running": false}),
+        json!({"place": "Forest", "id": "1", "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     let recount = rig.wait_request("the count read", |r| {
         r.param("token_limit").as_deref() == Some("0")
@@ -2688,7 +2696,8 @@ fn a_projection_goes_through_the_filter_route_and_its_counts_are_kept_true() {
     );
     rig.event(
         "hidden",
-        json!({"kind": "added", "place": "Wetland", "marking_version": 3, "running": false}),
+        json!({"kind": "added", "place": "Wetland", "marking_stamp": 3,
+               "running": false, "running_stamp": 0}),
     );
     rig.wait("the counts read", |app| {
         counted(app, FOREST) == (3, Some(0)) && version(app) == 3
@@ -2939,7 +2948,7 @@ fn a_press_goes_to_its_route_and_its_answer_comes_back() {
         &route,
         Answer::ok(
             json!({"status": "nothing", "reason": "Change is not enabled",
-                          "marking_version": 0}),
+                          "marking_stamp": 0}),
         ),
     );
     let answer = press(&mut rig.app, "change", ControlValue::None, PATIENCE);
@@ -2957,7 +2966,7 @@ fn a_press_goes_to_its_route_and_its_answer_comes_back() {
     rig.cp.once(
         "POST",
         &route,
-        Answer::ok(json!({"status": "pressed", "marking_version": 1})),
+        Answer::ok(json!({"status": "pressed", "marking_stamp": 1})),
     );
     assert_eq!(
         send_press(&mut rig.app, "car", ControlValue::Text("Taxi".into())),
@@ -2971,7 +2980,7 @@ fn a_press_goes_to_its_route_and_its_answer_comes_back() {
     rig.event(
         "added",
         json!({"place": "Receiving", "id": "8", "label": "Taxi",
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     let answer = press_answer(&mut rig.app, "car", PATIENCE);
     assert_eq!((answer.status, answer.reason), (PressStatus::Pressed, None));
@@ -3044,7 +3053,7 @@ fn a_real_server_goes_live_fires_and_resets() {
         remote(&app).runtime(),
         remote(&app).net_name(),
         remote(&app).generation(),
-        remote(&app).marking_version()
+        remote(&app).marking_stamp()
     );
 
     request_fire(&mut app);
@@ -3055,7 +3064,7 @@ fn a_real_server_goes_live_fires_and_resets() {
     eprintln!(
         "fired: landed {}, version {}",
         read(&mut app, |view| view.counts().landed),
-        remote(&app).marking_version()
+        remote(&app).marking_stamp()
     );
 
     let generation = remote(&app).generation();
@@ -3135,7 +3144,7 @@ fn a_real_server_presses_a_control() {
         .iter()
         .find(|control| matches!(control.kind, ControlKind::Button))
     {
-        let version = remote(&app).marking_version();
+        let version = remote(&app).marking_stamp();
         let answer = press(&mut app, &button.name, ControlValue::None, 6 * PATIENCE);
         let fires = button.action == Some(Action::Fire);
         let launch_refused = |code: &str| {
@@ -3163,7 +3172,7 @@ fn a_real_server_presses_a_control() {
             button.name,
             answer.status,
             answer.reason,
-            remote(&app).marking_version()
+            remote(&app).marking_stamp()
         );
     }
 }

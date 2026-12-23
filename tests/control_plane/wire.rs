@@ -194,7 +194,7 @@ pub fn net_event(seq: u64, net_id: &str, kind: &str, data: Value, version: u64) 
     json!({
         "seq": seq, "scope": "net", "net_id": net_id, "kind": kind,
         "ts": "2026-10-05T12:00:00+00:00", "data": data,
-        "marking_version": version, "running": false,
+        "marking_stamp": version, "running": false, "running_stamp": 0,
     })
 }
 
@@ -203,7 +203,7 @@ pub fn worker_event(seq: u64, kind: &str, data: Value) -> Value {
     json!({
         "seq": seq, "scope": "worker", "net_id": null, "kind": kind,
         "ts": "2026-10-05T12:00:00+00:00", "data": data,
-        "marking_version": null, "running": null,
+        "marking_stamp": null, "running": null, "running_stamp": null,
     })
 }
 
@@ -223,7 +223,7 @@ pub fn nested_event(
         "nested",
         json!({"path": path, "nested_id": nested_id,
                "event": {"method": method, "params": params},
-               "marking_version": version, "running": false}),
+               "marking_stamp": version, "running": false, "running_stamp": 0}),
         version,
     )
 }
@@ -249,7 +249,7 @@ pub fn projection_event(net_id: &str, held: &[(Option<&str>, Value)]) -> Value {
     json!({
         "seq": 0, "scope": "net", "net_id": net_id, "notebook_id": null, "kind": "projection",
         "ts": "2026-10-14T12:00:00+00:00", "data": {"net_id": net_id, "filters": filters},
-        "marking_version": null, "running": null,
+        "marking_stamp": null, "running": null, "running_stamp": null,
     })
 }
 
@@ -257,7 +257,7 @@ pub fn projection_event(net_id: &str, held: &[(Option<&str>, Value)]) -> Value {
 /// (`projected_reads.set_client_filter`, `proxy.filter_for_client`):
 /// without `?client=`, or with a filter that names a net parameter, in
 /// `all_of` too, `422 invalid_params`, in the server's words; otherwise
-/// `{marking_version}` of the net, `version`.
+/// `{marking_stamp}` of the net, `version`.
 pub fn filter_route(request: &Recorded, version: u64) -> Answer {
     let refuse =
         |detail: String| Answer::status(422, json!({"detail": detail, "reason": "invalid_params"}));
@@ -281,7 +281,7 @@ pub fn filter_route(request: &Recorded, version: u64) -> Answer {
             named.join(", ")
         ));
     }
-    Answer::ok(json!({"marking_version": version}))
+    Answer::ok(json!({"marking_stamp": version}))
 }
 
 /// The keys, as `'key'`, of every comparison in `filter` that names a net

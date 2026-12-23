@@ -345,7 +345,8 @@ pub(crate) fn press_refusal(outer: &Net, error: &PressError) -> String {
 /// before any launch, a guard, a filter or a priority function, whose panic
 /// the library lets go on: the Rust runner's words, which it answers
 /// `net_function_failed` with, or stops its run with. `act` is the runner's
-/// name for the call: `a firing`, `a step` or `the run's next firing`.
+/// name for the call: `a firing`, `a step`, `the run's next firing`, `a
+/// launch`, or a press's ([`press_act`]).
 pub(crate) fn panicked(act: &str, payload: &(dyn std::any::Any + Send)) -> String {
     format!(
         "{act} met an error before any launch: the net's own code panicked: {}",
@@ -353,9 +354,26 @@ pub(crate) fn panicked(act: &str, payload: &(dyn std::any::Any + Send)) -> Strin
     )
 }
 
-/// What a press of the control `control` says where it panicked, in the
-/// control's function or in a call that function's command made: the
-/// Rust runner's words, which it answers `internal` with.
+/// What the catch-up of a frame says where the net's own code panicked as
+/// it landed what had returned, an observer's say: the Rust runner's words,
+/// which it stops its run with.
+pub(crate) fn landing_panicked(payload: &(dyn std::any::Any + Send)) -> String {
+    format!(
+        "the net's own code panicked landing a firing: {}",
+        panic_words(payload)
+    )
+}
+
+/// The runner's name for a press of the control `control` that fires,
+/// launches or cancels, for [`panicked`].
+pub(crate) fn press_act(control: &str) -> String {
+    format!("a press of {control:?}")
+}
+
+/// What a press of the control `control` says where its own function
+/// panicked, or a call that function's command made and that launches and
+/// cancels nothing: the Rust runner's words, which it answers `internal`
+/// with.
 pub(crate) fn press_panicked(control: &str, payload: &(dyn std::any::Any + Send)) -> String {
     format!("control {control:?} panicked: {}", panic_words(payload))
 }
@@ -377,14 +395,17 @@ fn panic_words(payload: &(dyn std::any::Any + Send)) -> String {
 /// net "NetId(9)"`, and where it is deeper, the net the token carries, `, a
 /// net inside net "Ship"`; where it reads the token across a port, the
 /// subnet, ` of net "Desk"`. None where the holder is in the net of the
-/// transition that waits, or where its path leads to no net.
+/// transition that waits, or where no path, or one to no net, leads to it.
 fn holder_nets<'a>(
     asked: &'a Net,
     free: &FreeTokenWaiting,
     holder: &WaitingHolder,
 ) -> Vec<(&'static str, &'a Net)> {
     let here = free.path.len();
-    let Some(nets) = along(asked, &holder.path).filter(|nets| nets.len() > here) else {
+    let Some(path) = holder.path.as_deref() else {
+        return Vec::new();
+    };
+    let Some(nets) = along(asked, path).filter(|nets| nets.len() > here) else {
         return Vec::new();
     };
     match holder.state {
@@ -392,7 +413,7 @@ fn holder_nets<'a>(
             let busy = nets[nets.len() - 1];
             // The net the token carries is the one its token's step leads
             // to, after a step into a subnet where the token is at a port.
-            let carrier = holder.path[here..]
+            let carrier = path[here..]
                 .iter()
                 .position(|step| matches!(step, PathStep::Token { .. }))
                 .map(|at| nets[here + at])
@@ -794,7 +815,7 @@ mod tests {
                 .expect("a deep step")
                 .expect("Inspect's first try");
             net.advance().expect("the second try's instant");
-            net.catch_up_deep();
+            net.catch_up_deep().expect("the second try is launched");
             // On the runner: the same, the second try launched by a tick.
             let ship = carried(&NetView::of_remote(&runner.remote), "Yard");
             runner.ask("fire", json!({}));

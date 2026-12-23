@@ -19,7 +19,7 @@ use petritype::Net;
 
 use crate::mirror::NetRes;
 use crate::reader::NetView;
-use crate::run::{Generation, Launches, RunMode, Stepper};
+use crate::run::{Generation, Launches, RunMode, Stepper, without_panic};
 use crate::view::ViewIndex;
 
 /// How to build the net from scratch, for Reset.
@@ -165,8 +165,19 @@ pub(crate) fn reset_net(
     // What the old net has in flight goes with it, whether its function has
     // returned or not.
     generation.discard(net.0.firings_in_flight().len());
-    // Its async functions stop; what the old net logs here goes with it.
-    net.0.cancel_in_flight();
+    // Its async functions stop; what the old net logs here goes with it. A
+    // key that fails as what had returned lands first, or a panic of the
+    // net's own code, leaves the rest of the cancel done and does not stop
+    // the viewer.
+    match without_panic(|| Ok(net.0.cancel_in_flight())) {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            warn!("reset: {}", crate::said::refusal(&net.0, &net.0, &error));
+        }
+        Err(payload) => {
+            warn!("reset: {}", crate::said::landing_panicked(payload.as_ref()));
+        }
+    }
     fresh.continue_firing_ids(&net.0);
     fresh.continue_abandoned(&net.0);
     stepper.reset();

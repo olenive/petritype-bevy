@@ -28,11 +28,11 @@
 //! net's filter across a reset, as the server does, and forgets the inner
 //! nets' with them. Besides: it serves one net on one worker, counts every
 //! event stream against one account, issues sessions it forgets when it
-//! stops, and sends no `heartbeat`, `memory_stats` or `log` events. Its
-//! routes are the server's version 2 build's (`GET /place-tokens`, `POST
-//! /enable` and `/disable`, `POST /distinct`), and it waits for the runner
-//! as long as the control plane waits for a worker before it answers
-//! `timeout`: fifteen seconds, sixty for `start` and `reset`.
+//! stops, and sends no `memory_stats` or `log` events. Its routes are the
+//! server's version 2 build's (`GET /place-tokens`, `POST /enable` and
+//! `/disable`, `POST /distinct`), and it waits for the runner as long as the
+//! control plane waits for a worker before it answers `timeout`: fifteen
+//! seconds, sixty for `start` and `reset`.
 //!
 //! Seen on the server on 25 November 2026, beside a Python net: a stream
 //! opens with a `projection` announcement for every net on the worker,
@@ -57,7 +57,7 @@
 //! `504 timeout` when the landing is more than fifteen seconds away, in
 //! words of its own, and takes at the landing; the landing after such a
 //! stop says `running: true`, and only the next `heartbeat` says the net
-//! stopped; and a reset keeps the marking version, the generation moving,
+//! stopped; and a reset keeps the marking stamp, the generation moving,
 //! as the stand-in's runner does.
 //!
 //! **A busy net, for tests.** The hook `POST /busy?answer=net_busy&count=N`

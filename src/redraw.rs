@@ -413,7 +413,7 @@ impl Moving<'_, '_> {
             note(remote.is_waiting(), EveryFrame, "request");
             let now = Some((
                 remote.generation(),
-                remote.marking_version(),
+                remote.marking_stamp(),
                 remote.revision(),
                 remote.status(),
             ));

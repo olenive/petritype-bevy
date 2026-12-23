@@ -449,7 +449,7 @@ async function leaveStopped(context, netId) {
     await reset();
     after = (await read(context, "/execution/state?token_limit=0", netId, 70000).catch(() => ({ body: null }))).body;
   }
-  return { done, running: after?.running ?? null, generation: after?.generation ?? null, marking_version: after?.marking_version ?? null };
+  return { done, running: after?.running ?? null, generation: after?.generation ?? null, marking_stamp: after?.marking_stamp ?? null };
 }
 
 // ----- the fixtures --------------------------------------------------------------

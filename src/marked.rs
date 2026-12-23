@@ -325,7 +325,9 @@ impl Told {
             Some(HolderTold {
                 firing: Some(holder.firing.get()),
                 transition: holder.name.clone(),
-                path: way(&holder.path)?,
+                // None for a net no way down from the one asked leads to,
+                // which the library's words name.
+                path: way(holder.path.as_deref()?)?,
                 state: match holder.state {
                     HolderState::Reads => Holds::Reads,
                     HolderState::Keeps => Holds::Keeps,

@@ -464,7 +464,7 @@ pub struct Heartbeat {
     /// The firing in flight launched earliest; `None` when none is.
     pub longest: Option<LongestFiring>,
     /// The loaded net's version it was written at.
-    pub marking_version: u64,
+    pub marking_stamp: u64,
 }
 
 /// The firing in flight a heartbeat names: the one launched earliest in the
@@ -491,7 +491,7 @@ impl Heartbeat {
         (reserved, in_flight, between_tries): (u64, u64, u64),
         abandoned: u64,
         longest: Option<wire::Longest>,
-        marking_version: u64,
+        marking_stamp: u64,
     ) -> Self {
         Heartbeat {
             reserved,
@@ -505,7 +505,7 @@ impl Heartbeat {
                 nested_id: longest.nested_id,
                 path: longest.path,
             }),
-            marking_version,
+            marking_stamp,
         }
     }
 }
@@ -779,7 +779,7 @@ impl fmt::Display for Gap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Gap::Version { expected, got } => {
-                write!(f, "expected marking version {expected}, got {got}")
+                write!(f, "expected marking stamp {expected}, got {got}")
             }
             Gap::UnknownTokens(tokens) => {
                 let ids: Vec<&str> = tokens.iter().map(|(_, id)| id.as_str()).collect();
@@ -857,7 +857,7 @@ pub(crate) struct Mirror {
     /// process.
     pub(crate) selector: Option<String>,
     pub(crate) generation: u64,
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
     pub(crate) running: bool,
     pub(crate) progress: wire::Progress,
     /// The net's own firings whose functions the engine abandoned and which
@@ -1094,7 +1094,7 @@ impl Mirror {
     pub(crate) fn from_state(state: State) -> Result<Mirror, String> {
         let mut mirror = Mirror {
             generation: state.generation,
-            marking_version: state.marking_version,
+            marking_stamp: state.marking_stamp,
             running: state.running,
             progress: state.progress,
             runtime: Some(state.runtime),
@@ -1427,7 +1427,7 @@ impl Mirror {
     pub(crate) fn from_local(net: &Net, name: &str) -> Mirror {
         let mut mirror = Mirror {
             generation: 1,
-            marking_version: net.state_counter(),
+            marking_stamp: net.state_counter(),
             net_name: Some(name.to_string()),
             template: crate::reader::local_template(net),
             exposed: net.is_exposed(),
@@ -2709,7 +2709,7 @@ impl Mirror {
             .iter()
             .all(|place| !place.nested && place.kind != PlaceKind::Subnet);
         alone
-            && beat.marking_version == self.marking_version
+            && beat.marking_stamp == self.marking_stamp
             && (beat.reserved != self.reserved_count() as u64
                 || beat.in_flight != self.in_flight_count() as u64
                 || beat.between_tries != self.between_tries_count() as u64
@@ -2798,10 +2798,10 @@ impl Mirror {
         changes: &[Told],
         tell: bool,
     ) -> Result<Applied, Gap> {
-        if version <= self.marking_version {
+        if version <= self.marking_stamp {
             return Ok(Applied { queued: 0 });
         }
-        let expected = self.marking_version + 1;
+        let expected = self.marking_stamp + 1;
         if version != expected {
             return Err(Gap::Version {
                 expected,
@@ -2912,7 +2912,7 @@ impl Mirror {
                 self.events.push(event);
             }
         }
-        self.marking_version = version;
+        self.marking_stamp = version;
         if let Some(running) = running {
             self.running = running;
         }
@@ -2972,13 +2972,13 @@ impl Mirror {
     /// still advances) and then reported, so the caller can page their
     /// places.
     pub(crate) fn apply(&mut self, notification: Notification) -> Result<Applied, Gap> {
-        let Some(version) = notification.state_version() else {
+        let Some(version) = notification.state_stamp() else {
             return Ok(Applied { queued: 0 });
         };
-        if version <= self.marking_version {
+        if version <= self.marking_stamp {
             return Ok(Applied { queued: 0 });
         }
-        let expected = self.marking_version + 1;
+        let expected = self.marking_stamp + 1;
         if version != expected {
             return Err(Gap::Version {
                 expected,
@@ -2988,7 +2988,7 @@ impl Mirror {
         let before = self.events.len();
         let running = notification.running();
         let unknown = self.translate(notification)?;
-        self.marking_version = version;
+        self.marking_stamp = version;
         if let Some(running) = running {
             self.running = running;
         }
@@ -4646,7 +4646,7 @@ mod tests {
             "get_state",
             json!({
                 "protocol_version": 4, "runtime": "python", "net": "n", "generation": 1,
-                "marking_version": version, "running": false,
+                "marking_stamp": version, "running": false, "running_stamp": 0,
                 "topology": {
                     "places": [place("A"), place("B")],
                     "tie_break": "first_declared",
@@ -4669,7 +4669,7 @@ mod tests {
     fn state_of(net: &str, version: u64, topology: Value, marking: Value) -> Value {
         json!({
             "protocol_version": 4, "runtime": "rust", "net": net, "generation": 1,
-            "marking_version": version, "running": false,
+            "marking_stamp": version, "running": false, "running_stamp": 0,
             "topology": topology, "transitions": {}, "marking": {"places": marking},
             "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
@@ -5550,7 +5550,7 @@ mod tests {
                 "params": {"firing": 1, "transition": "Go",
                            "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "cars", "place": "Waiting", "id": "2", "does": "take"},
                                       {"arc": "light", "place": "Light", "id": "1", "does": "read"}],
-                           "marking_version": 5, "running": false},
+                           "marking_stamp": 5, "running": false, "running_stamp": 0},
             }))
             .expect("the notification reads")
         };
@@ -5575,7 +5575,7 @@ mod tests {
             "method": "launched",
             "params": {"firing": 1, "transition": "Change",
                        "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "light", "place": "Light", "id": "1", "does": "take"}],
-                       "marking_version": 5, "running": false},
+                       "marking_stamp": 5, "running": false, "running_stamp": 0},
         }))
         .expect("the notification reads");
         assert_eq!(changing.apply(change), Ok(Applied { queued: 1 }));
@@ -5588,7 +5588,7 @@ mod tests {
             "params": {"firing": version, "transition": "T",
                        "launched_at": "2026-12-08T10:00:00.000Z",
                        "tokens": [{"arc": "a", "place": "A", "id": token, "does": "take"}],
-                       "marking_version": version, "running": true},
+                       "marking_stamp": version, "running": true, "running_stamp": 1},
         }))
         .expect("the notification reads")
     }
@@ -5617,8 +5617,9 @@ mod tests {
 
     /// A state notification of `method` at `version` with `params`.
     fn told(method: &str, version: u64, mut params: Value) -> Notification {
-        params["marking_version"] = json!(version);
+        params["marking_stamp"] = json!(version);
         params["running"] = json!(false);
+        params["running_stamp"] = json!(0);
         serde_json::from_value(json!({"method": method, "params": params}))
             .expect("the notification reads")
     }
@@ -6082,7 +6083,7 @@ mod tests {
             "get_state",
             json!({
                 "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
-                "marking_version": 0, "running": false,
+                "marking_stamp": 0, "running": false, "running_stamp": 0,
                 "topology": {
                     "places": [place("A"), place("B")],
                     "tie_break": "first_declared",
@@ -6173,7 +6174,7 @@ mod tests {
     fn how_a_function_runs_its_limit_and_the_abandoned_functions_are_kept() {
         let whole = json!({
             "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("A"), place("B")],
                 "tie_break": "first_declared",
@@ -6303,7 +6304,7 @@ mod tests {
             "get_state",
             json!({
                 "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
-                "marking_version": 4, "running": false,
+                "marking_stamp": 4, "running": false, "running_stamp": 0,
                 "topology": {"places": [], "transitions": [], "arcs": [],
                              "tie_break": "first_declared"},
                 "transitions": {},
@@ -6327,7 +6328,7 @@ mod tests {
             ))
             .expect("applies");
         assert_eq!(applied.queued, 0, "nothing to draw");
-        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(mirror.abandoned, [abandoned(2, u, FailureKind::Cancelled)]);
         assert!(
             mirror
@@ -6373,7 +6374,7 @@ mod tests {
                 "get_state",
                 json!({
                     "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
-                    "marking_version": version, "running": false,
+                    "marking_stamp": version, "running": false, "running_stamp": 0,
                     "topology": {
                         "places": [place("A"), place("B")],
                         "tie_break": "first_declared",
@@ -6446,7 +6447,7 @@ mod tests {
     fn a_firing_between_tries_keeps_what_it_holds_through_its_abandoned_try() {
         let whole = json!({
             "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("A"), place("B"), place("C")],
                 "tie_break": "first_declared",
@@ -6573,7 +6574,7 @@ mod tests {
             ))
             .expect("applies");
         assert!(mirror.holders_of(b, TokenId::new(2)).is_empty());
-        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(
             mirror.transition(t).map(|record| record.counts.launched),
             Some(1)
@@ -6592,7 +6593,7 @@ mod tests {
     fn an_enabled_is_applied_as_changes_onto_the_state() {
         let whole = json!({
             "protocol_version": 4, "runtime": "python", "net": "n", "generation": 1,
-            "marking_version": 0, "running": false,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {"places": [], "arcs": [], "transitions": [
                 transition_with("T", json!({"auto_concurrency": 2, "priority": 1.0})),
                 transition_with("U", json!({"auto_concurrency": 1, "priority": "urgency"})),
@@ -7057,8 +7058,8 @@ mod tests {
             json!({}),
         ))
         .expect("the mirror builds");
-        let beat = |in_flight, abandoned, marking_version| {
-            Heartbeat::of((0, in_flight, 0), abandoned, None, marking_version)
+        let beat = |in_flight, abandoned, marking_stamp| {
+            Heartbeat::of((0, in_flight, 0), abandoned, None, marking_stamp)
         };
         mirror.set_heartbeat(beat(1, 0, 4));
         assert!(!mirror.heartbeat_disagrees(), "the same counts");
@@ -7111,7 +7112,7 @@ mod tests {
             .apply(told("launched", 1, take(1, "2")))
             .expect("applies");
         let page: PlaceTokens = serde_json::from_value(json!({
-            "place": "A", "marking_version": 1, "count": 3, "offset": 0, "limit": 200,
+            "place": "A", "marking_stamp": 1, "count": 3, "offset": 0, "limit": 200,
             "tokens": [{"id": "5", "label": "token 5"}, {"id": "9", "label": "token 9"},
                        {"id": "7", "label": "token 7"}],
             "has_more": false,
@@ -7135,7 +7136,7 @@ mod tests {
                 "version {stale}"
             );
         }
-        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(mirror.tokens_of(PlaceId::new(0)).len(), 2);
         assert!(mirror.events.is_empty());
         assert!(!mirror.running, "a stale notification says nothing");
@@ -7149,7 +7150,7 @@ mod tests {
             "only a version beyond the next is a gap"
         );
         assert_eq!(mirror.apply(launched(6, "1")), Ok(Applied { queued: 1 }));
-        assert_eq!(mirror.marking_version, 6);
+        assert_eq!(mirror.marking_stamp, 6);
         assert_eq!(mirror.tokens_of(PlaceId::new(0)), [TokenId::new(2)]);
     }
 
@@ -7319,7 +7320,7 @@ mod tests {
             mirror.apply_told(5, Some(true), &[put("7"), took, put("8")], true),
             Ok(Applied { queued: 3 })
         );
-        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(mirror.tokens_of(lobby_1), [TokenId::new(8)]);
         assert!(mirror.running);
         assert_eq!(
@@ -7346,7 +7347,7 @@ mod tests {
             mirror.apply_told(7, None, &[back], true),
             Err(Gap::UnknownTokens(vec![(PlaceId::new(3), "4".into())]))
         );
-        assert_eq!(mirror.marking_version, 7);
+        assert_eq!(mirror.marking_stamp, 7);
     }
 
     /// A subnet's own view of a port whose tokens hold nets: a caller's
@@ -7406,15 +7407,15 @@ mod tests {
             "method": "launched",
             "params": {"firing": 1, "transition": "Enter",
                        "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Door", "id": "1", "does": "take"}],
-                       "marking_version": 5, "running": false},
+                       "marking_stamp": 5, "running": false, "running_stamp": 0},
         }));
         let landing = read(json!({
             "method": "landed",
             "params": {"firing": 1, "transition": "Enter",
                        "produced": [{"arc": "hero", "place": "Level 1", "port": "Lobby",
                                      "id": "5", "label": "Ada"}],
-                       "subnet_marking_versions": {"Level 1": 1},
-                       "duration_ms": 1.0, "marking_version": 6, "running": false},
+                       "subnet_marking_stamps": {"Level 1": 1},
+                       "duration_ms": 1.0, "marking_stamp": 6, "running": false, "running_stamp": 0},
         }));
         mirror.apply(launch).expect("applied");
         mirror.apply(landing).expect("applied");
@@ -7426,14 +7427,14 @@ mod tests {
             "method": "launched",
             "params": {"firing": 1, "transition": "Down",
                        "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Lobby", "id": "1", "does": "take"}],
-                       "marking_version": 9, "running": false},
+                       "marking_stamp": 9, "running": false, "running_stamp": 0},
         }));
         let landing = read(json!({
             "method": "landed",
             "params": {"firing": 1, "transition": "Down",
                        "produced": [{"arc": "hero", "place": "Cellar", "port": "Steps",
                                      "id": "2", "label": "Bram"}],
-                       "duration_ms": 1.0, "marking_version": 10, "running": false},
+                       "duration_ms": 1.0, "marking_stamp": 10, "running": false, "running_stamp": 0},
         }));
         assert_eq!(mirror.apply_nested("2", &launch), Touch::Nobody);
         assert_eq!(mirror.apply_nested("2", &landing), Touch::Nobody);
@@ -7666,7 +7667,7 @@ mod tests {
             .expect("applies");
         assert_eq!(applied.queued, 0, "no event");
         assert_eq!(
-            (mirror.marking_version, &mirror.held_by, coming(&mirror)),
+            (mirror.marking_stamp, &mirror.held_by, coming(&mirror)),
             (5, &vec![holder.clone()], 1)
         );
         assert_eq!(
@@ -7678,7 +7679,7 @@ mod tests {
             Err(Gap::UnknownName("Nowhere".into()))
         );
         assert_eq!(
-            (mirror.marking_version, &mirror.held_by, coming(&mirror)),
+            (mirror.marking_stamp, &mirror.held_by, coming(&mirror)),
             (5, &vec![holder], 1),
             "nothing applied"
         );
@@ -7687,7 +7688,7 @@ mod tests {
             .expect("applies");
         assert_eq!(
             (
-                mirror.marking_version,
+                mirror.marking_stamp,
                 mirror.held_by.is_empty(),
                 coming(&mirror)
             ),
@@ -7888,7 +7889,7 @@ mod tests {
 
         #[derive(Debug, PartialEq)]
         struct MirrorSnapshot {
-            marking_version: u64,
+            marking_stamp: u64,
             running: bool,
             enabled_stamp: u64,
             events_len: usize,
@@ -7904,7 +7905,7 @@ mod tests {
 
         fn snapshot(mirror: &Mirror) -> MirrorSnapshot {
             MirrorSnapshot {
-                marking_version: mirror.marking_version,
+                marking_stamp: mirror.marking_stamp,
                 running: mirror.running,
                 enabled_stamp: mirror.enabled_stamp,
                 events_len: mirror.events.len(),
@@ -8535,10 +8536,10 @@ mod tests {
                             } else if pid == PLACE_B {
                                 params["keys"] = json!({"k1": "val"});
                             }
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told("added", v, params));
                             prop_assert_eq!(res, Ok(Applied { queued: 1 }));
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::Removed {
                             place_idx,
@@ -8557,14 +8558,14 @@ mod tests {
                             if let Some(port) = port {
                                 params["port"] = json!(port);
                             }
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told("removed", v, params));
                             if expect_unknown {
                                 prop_assert!(matches!(res, Err(Gap::UnknownTokens(_))));
                             } else {
                                 prop_assert_eq!(res, Ok(Applied { queued: 1 }));
                             }
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::Mutated {
                             place_idx,
@@ -8592,21 +8593,21 @@ mod tests {
                             } else if pid == PLACE_B {
                                 params["keys"] = json!({"k1": "updated"});
                             }
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told("mutated", v, params));
                             if expect_unknown {
                                 prop_assert!(matches!(res, Err(Gap::UnknownTokens(_))));
                             } else {
                                 prop_assert_eq!(res, Ok(Applied { queued: 1 }));
                             }
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::Reserved { use_u, room } => {
                             let (t_name, tokens, room_reserved) =
                                 build_firing_inputs(&mirror, use_u, room);
                             let firing = next_firing;
                             next_firing += 1;
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told(
                                 "reserved",
                                 v,
@@ -8619,14 +8620,14 @@ mod tests {
                                 }),
                             ));
                             prop_assert_eq!(res, Ok(Applied { queued: 1 }));
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::LaunchedNew { use_u, room } => {
                             let (t_name, tokens, room_reserved) =
                                 build_firing_inputs(&mirror, use_u, room);
                             let firing = next_firing;
                             next_firing += 1;
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told(
                                 "launched",
                                 v,
@@ -8639,7 +8640,7 @@ mod tests {
                                 }),
                             ));
                             prop_assert_eq!(res, Ok(Applied { queued: 1 }));
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::LaunchedReserved { pick } => {
                             let mut reserved: Vec<(u64, String)> = mirror
@@ -8658,7 +8659,7 @@ mod tests {
                             reserved.sort_by_key(|(id, _)| *id);
                             if !reserved.is_empty() {
                                 let (firing, t_name) = &reserved[pick % reserved.len()];
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "launched",
                                     v,
@@ -8689,7 +8690,7 @@ mod tests {
                             flying.sort_by_key(|(id, ..)| *id);
                             if !flying.is_empty() {
                                 let (firing, t_name, try_number) = &flying[pick % flying.len()];
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "try_failed",
                                     v,
@@ -8724,7 +8725,7 @@ mod tests {
                             between.sort_by_key(|(id, ..)| *id);
                             if !between.is_empty() {
                                 let (firing, t_name, try_number) = &between[pick % between.len()];
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "try_launched",
                                     v,
@@ -8803,7 +8804,7 @@ mod tests {
                                         "label": format!("a-{a_id}")
                                     }])
                                 };
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "landed",
                                     v,
@@ -8848,7 +8849,7 @@ mod tests {
                                         }
                                     })
                                     .collect();
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "failed",
                                     v,
@@ -8871,7 +8872,7 @@ mod tests {
                                 let t_name = mirror.transitions[ab.transition.index() as usize]
                                     .name
                                     .clone();
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "function_returned",
                                     v,
@@ -8926,7 +8927,7 @@ mod tests {
                             let tid = TransitionId::new(u32::from(use_u));
                             let idx = tid.index() as usize;
                             let t_name = mirror.transitions[idx].name.clone();
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told(
                                 "switched",
                                 v,
@@ -8948,7 +8949,7 @@ mod tests {
                                 (reserved, in_flight, between_tries),
                                 abandoned,
                                 None,
-                                mirror.marking_version,
+                                mirror.marking_stamp,
                             );
                             mirror.set_heartbeat(beat);
                             prop_assert!(mirror.last_heartbeat.is_some());
@@ -9029,7 +9030,7 @@ mod tests {
                             let page = PlaceTokens {
                                 place: place_name.to_string(),
                                 port: port.map(str::to_string),
-                                marking_version: mirror.marking_version,
+                                marking_stamp: mirror.marking_stamp,
                                 count: page_tokens.len() + 1,
                                 offset: 0,
                                 limit: 200,
@@ -9042,7 +9043,7 @@ mod tests {
                             mirror.install_page(pid, page);
                         }
                         MirrorOp::StaleVersion { back } => {
-                            let stale = mirror.marking_version.saturating_sub(back);
+                            let stale = mirror.marking_stamp.saturating_sub(back);
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "added",
@@ -9053,7 +9054,7 @@ mod tests {
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::VersionGap { skip } => {
-                            let expected = mirror.marking_version + 1;
+                            let expected = mirror.marking_stamp + 1;
                             let got = expected + 1 + skip;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
@@ -9065,7 +9066,7 @@ mod tests {
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::UnknownPlace => {
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "added",
@@ -9076,7 +9077,7 @@ mod tests {
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::UnknownTransition => {
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "switched",
@@ -9087,7 +9088,7 @@ mod tests {
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::UnknownRoomPlace => {
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "launched",
@@ -9104,7 +9105,7 @@ mod tests {
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::BadTokenId => {
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "added",

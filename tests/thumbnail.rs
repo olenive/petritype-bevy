@@ -635,7 +635,7 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
         "launched",
         json!({"firing": 2, "transition": "Stage",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Sorting", "id": "8", "does": "take"}],
-               "marking_version": 3, "running": true}),
+               "marking_stamp": 3, "running": true, "running_stamp": 1}),
     );
     here.update();
     there.update();
@@ -660,7 +660,7 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
         json!({"firing": 2, "transition": "Stage",
                "produced": [{"arc": "parcel", "place": "Staging Area", "id": "9",
                              "label": parcel(1)}],
-               "duration_ms": 0.5, "marking_version": 4, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     here.update();
     there.update();
@@ -1298,7 +1298,7 @@ fn a_cancelled_firing_does_not_glow_as_a_failure() {
         let failed = |version: u64, firing: u64, kind: &str| {
             json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
                    "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
-                   "marking_version": version, "running": false})
+                   "marking_stamp": version, "running": false, "running_stamp": 0})
         };
         notify(&handle, "launched", sort_launched(1, 1, 1));
         notify(&handle, "failed", failed(2, 1, "cancelled"));

@@ -42,8 +42,8 @@ use std::time::Duration;
 use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 use petritype::{
-    FailureKind, Firing, FiringFailed, FiringId, FiringTask, Launch, Net, NetError, NetId,
-    SpawnRefused, Spawner, TransitionId,
+    FailureKind, Firing, FiringFailed, FiringId, FiringTask, KeyRefused, Launch, Net, NetError,
+    NetId, SpawnRefused, Spawner, TransitionId,
 };
 
 use crate::mirror::NetRes;
@@ -677,14 +677,51 @@ fn stopping(firing: &Firing) -> Option<FiringFailed> {
 /// as a press refused does. The note, and Repeat Fire's stop, wait until the
 /// failure is drawn, once the tokens its firing took are in
 /// ([`HeldFailures`]); Activate stops at once.
+///
+/// What the catch-up itself meets is said on the status line as a launch
+/// refused is, and stops the mode, as it stops the library's runs: a try due
+/// that the system gives no thread or that no executor takes, which stays
+/// due and is asked for again in every frame, and said once while it is
+/// refused in the same words; a key of a token that failed as a landing
+/// changed a net the token carries, the landing standing; and a panic of
+/// the net's own code, an observer's say ([`without_panic`]). What landed
+/// beside it is in the event log, and the viewer's own firings say their
+/// own ends.
 pub(crate) fn catch_up(
     mut mode: ResMut<RunMode>,
     mut net: ResMut<NetRes>,
     mut launches: ResMut<Launches>,
     mut held: ResMut<HeldFailures>,
+    mut notes: ResMut<OuterNotes>,
+    mut refused_last: Local<Option<String>>,
 ) {
     // A failure is already in the event log, where the mirror shows it.
-    let ended = net.0.catch_up_deep();
+    let (ended, met) = match without_panic(|| net.0.catch_up_deep()) {
+        Ok(Ok(ended)) => (ended, None),
+        Ok(Err(error)) => (Vec::new(), Some(Ok(error))),
+        Err(payload) => (Vec::new(), Some(Err(payload))),
+    };
+    let last = refused_last.take();
+    match met {
+        None => {}
+        Some(Ok(error)) => {
+            let words = error.to_string();
+            if *mode != RunMode::Idle || last.as_ref() != Some(&words) {
+                refused(
+                    &mut mode,
+                    &mut notes,
+                    &net.0,
+                    &error,
+                    "a landing met an error",
+                );
+            }
+            *refused_last = Some(words);
+        }
+        Some(Err(payload)) => {
+            let said = crate::said::landing_panicked(payload.as_ref());
+            panicked(&mut mode, &mut notes, &said);
+        }
+    }
     let here = net.0.id();
     let launches = &mut *launches;
     let mut pressed = Vec::new();
@@ -1122,11 +1159,34 @@ const RUN_ACT: &str = "the run's next firing";
 /// own code caught, a guard's, a filter's or a priority function's, which
 /// the library lets go on, as the Rust runner catches it: `Err` with the
 /// runner's words for it, `act` naming the call
-/// ([`panicked`](crate::said::panicked)). The net is left as the library
-/// leaves it.
-fn caught<R>(act: &str, call: impl FnOnce() -> R) -> Result<R, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
-        .map_err(|payload| crate::said::panicked(act, payload.as_ref()))
+/// ([`panicked`](crate::said::panicked)). A key that failed as what the call
+/// landed changed a net its token carries is the call's error
+/// ([`without_panic`]). The net is left as the library leaves it.
+fn caught<T>(
+    act: &str,
+    call: impl FnOnce() -> Result<T, NetError>,
+) -> Result<Result<T, NetError>, String> {
+    without_panic(call).map_err(|payload| crate::said::panicked(act, payload.as_ref()))
+}
+
+/// What a panic goes on with.
+pub(crate) type Payload = Box<dyn std::any::Any + Send>;
+
+/// `call`, a call on a net in process, with a panic that would go on out of
+/// it, and stop the viewer, caught. A key that failed as a net its token
+/// carries changed, by what the call landed say, the library tells by a
+/// panic too, its payload the [`KeyRefused`], the call having done all it
+/// would have done: it is the call's error, [`NetError::KeyRefused`]. Any
+/// other panic is the net's own code's: `Err` with its payload.
+pub(crate) fn without_panic<T>(
+    call: impl FnOnce() -> Result<T, NetError>,
+) -> Result<Result<T, NetError>, Payload> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(came_to) => Ok(came_to),
+        Err(payload) => payload
+            .downcast::<KeyRefused>()
+            .map(|refused| Err(NetError::KeyRefused(refused))),
+    }
 }
 
 /// A launching call that the net's own code panicked in, `said` in the
@@ -1254,6 +1314,7 @@ mod tests {
         world.insert_resource(NetRes(first));
         world.init_resource::<RunMode>();
         world.init_resource::<HeldFailures>();
+        world.init_resource::<OuterNotes>();
         world.init_resource::<Launches>();
         world.resource_mut::<Launches>().own.push(firing);
         world.run_system_once(catch_up).expect("the system runs");
@@ -1407,6 +1468,7 @@ mod tests {
         world.insert_resource(Executor::Blocking);
         world.insert_resource(RunMode::Activate);
         world.init_resource::<HeldFailures>();
+        world.init_resource::<OuterNotes>();
         world.init_resource::<Launches>();
         world.init_resource::<OuterNotes>();
         world

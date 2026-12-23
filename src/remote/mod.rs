@@ -276,7 +276,7 @@ pub enum TokenValue {
 #[non_exhaustive]
 pub struct QueryAnswer {
     /// The version the answer reflects.
-    pub marking_version: u64,
+    pub marking_stamp: u64,
     /// How many tokens matched, over the whole net.
     pub count: usize,
     /// The first `token_limit` of them, in place order then token order.
@@ -856,7 +856,7 @@ impl fmt::Debug for RemoteNet {
             .field("wanted_net", &self.wanted_net)
             .field("pending", &self.pending)
             .field("generation", &self.outer.mirror.generation)
-            .field("marking_version", &self.outer.mirror.marking_version)
+            .field("marking_stamp", &self.outer.mirror.marking_stamp)
             .field("inner", &self.inner.keys().collect::<Vec<_>>())
             .field("shown", &self.shown)
             .field("sync", &self.sync)
@@ -1355,9 +1355,9 @@ impl RemoteNet {
         self.canvas().mirror.generation
     }
 
-    /// The marking version the mirror of the net shown has applied up to.
-    pub fn marking_version(&self) -> u64 {
-        self.canvas().mirror.marking_version
+    /// The marking stamp the mirror of the net shown has applied up to.
+    pub fn marking_stamp(&self) -> u64 {
+        self.canvas().mirror.marking_stamp
     }
 
     /// Whether the net process last said it is running on its own.
@@ -1421,7 +1421,7 @@ impl RemoteNet {
     }
 
     /// A number that moves whenever something the inspector or the status
-    /// line shows changes and the marking version does not: the phase, a
+    /// line shows changes and the marking stamp does not: the phase, a
     /// heartbeat, whether the process is running, a token's value arriving,
     /// an inner view opening, closing or being touched from outside, a
     /// peek's answer.
@@ -1458,7 +1458,7 @@ impl RemoteNet {
 
     /// Asks for the values `key` takes over the whole net shown with
     /// `distinct` (protocol §13.3), unless one is in the air, it was asked
-    /// already at this marking version, or the connection is not live. The
+    /// already at this marking stamp, or the connection is not live. The
     /// answer is read by [`distinct_answer`](RemoteNet::distinct_answer).
     /// It is asked by hand: it goes while the net is busy too, and one a
     /// busy net refused is asked again no sooner than five seconds after,
@@ -1482,7 +1482,7 @@ impl RemoteNet {
         let scope = self.canvas_scope();
         let (now, busy) = (self.now, self.busy);
         let net = self.canvas();
-        let version = net.mirror.marking_version;
+        let version = net.mirror.marking_stamp;
         if net.distinct_fetching.contains(key) || net.distinct_asked.get(key) == Some(&version) {
             return;
         }
@@ -1503,7 +1503,7 @@ impl RemoteNet {
         let Some(net) = self.followed(scope) else {
             return;
         };
-        let (version, generation) = (net.mirror.marking_version, net.mirror.generation);
+        let (version, generation) = (net.mirror.marking_stamp, net.mirror.generation);
         let pending = Pending::Distinct(scope, key.to_string(), generation);
         let params = self.addressed(scope, json!({ "key": key }));
         if self.send_quietly("distinct", params, pending).is_some()
@@ -1733,14 +1733,14 @@ impl RemoteNet {
         if net.is_syncing() {
             return;
         }
-        if state.marking_version > net.mirror.marking_version {
+        if state.marking_stamp > net.mirror.marking_stamp {
             // Over a relay the answer can overtake the stream: it waits for
             // the mirror to reach its version. Every doubt so far came at a
             // version it reflects.
             net.parked = Some(state);
             return;
         }
-        let current = state.marking_version == net.mirror.marking_version;
+        let current = state.marking_stamp == net.mirror.marking_stamp;
         if current && net.mirror.reconcile(&state) {
             self.revision += 1;
         }
@@ -2360,11 +2360,11 @@ impl RemoteNet {
             outcome
                 .as_ref()
                 .ok()
-                .and_then(|result| result.get("marking_version"))
+                .and_then(|result| result.get("marking_stamp"))
                 .and_then(Value::as_u64)
                 .unwrap_or(now)
         };
-        let said_version = said_at(&outcome, self.outer.mirror.marking_version);
+        let said_stamp = said_at(&outcome, self.outer.mirror.marking_stamp);
         // The status says the net is busy from such an answer until the
         // next answer of the net or notification, a heartbeat aside
         // (`ends_busy`). An answer to `set_filter`
@@ -2421,11 +2421,11 @@ impl RemoteNet {
             (Pending::Launch(method), Ok(result)) => {
                 match wire::decode::<wire::FireResult>(&method, result) {
                     Ok(answer) => {
-                        self.answered_running(sent, said_version, answer.running, false);
+                        self.answered_running(sent, said_stamp, answer.running, false);
                         self.outcomes.push(Outcome::Launched {
                             firings: answer.firings,
                             reserved: answer.reserved,
-                            version: answer.marking_version,
+                            version: answer.marking_stamp,
                         });
                     }
                     // Nothing can be learnt from it, and a stepper waiting
@@ -2470,7 +2470,7 @@ impl RemoteNet {
             (Pending::Start, Ok(result)) | (Pending::Stop, Ok(result)) => {
                 debug!("the net process answered: {result}");
                 if let Some(running) = result.get("running").and_then(Value::as_bool) {
-                    self.answered_running(sent, said_version, running, false);
+                    self.answered_running(sent, said_stamp, running, false);
                 }
             }
             // It goes on, and the notifications say when the net runs;
@@ -2631,7 +2631,7 @@ impl RemoteNet {
         // as the one held; otherwise the one held, which a stop heard while
         // the state was read is (`running`).
         let before = self.outer.mirror.running;
-        let (version, said) = (mirror.marking_version, mirror.running);
+        let (version, said) = (mirror.marking_stamp, mirror.running);
         let counts = self.running_counts(sent, version, said, true);
         self.outer.install(mirror);
         // Right as the state was read, unless something heard since it was
@@ -2826,7 +2826,7 @@ impl RemoteNet {
             })
             .collect();
         net.query_answer = Some(QueryAnswer {
-            marking_version: answer.marking_version,
+            marking_stamp: answer.marking_stamp,
             count: answer.count,
             matches,
         });
@@ -2863,8 +2863,8 @@ impl RemoteNet {
             Ok(page) => page,
             Err(error) => return warn!("{error}"),
         };
-        let version = net.mirror.marking_version;
-        match page.marking_version.cmp(&version) {
+        let version = net.mirror.marking_stamp;
+        match page.marking_stamp.cmp(&version) {
             std::cmp::Ordering::Equal => {
                 net.mirror.install_page(place, page);
                 // What the mirror knows of the place moved, which the
@@ -2878,7 +2878,7 @@ impl RemoteNet {
             std::cmp::Ordering::Less => {
                 debug!(
                     "a page read at version {} came after version {version}: asked again",
-                    page.marking_version
+                    page.marking_stamp
                 );
                 self.page(scope, place);
             }
@@ -2914,7 +2914,7 @@ impl RemoteNet {
         if ends_busy(&notification) && self.busy {
             self.end_busy();
         }
-        let said = notification.running().zip(notification.said_version());
+        let said = notification.running().zip(notification.said_stamp());
         let reloaded = matches!(notification, Notification::Reloaded { .. });
         let was_running = self.outer.mirror.running;
         self.waiting_moved |= may_change_waiting(&notification, false);
@@ -2934,7 +2934,7 @@ impl RemoteNet {
         // mirror queues for it.
         self.arriving = None;
         let queued = self.outer.mirror.events.len();
-        let looks = if notification.state_version().is_some() && self.phase == Phase::Live {
+        let looks = if notification.state_stamp().is_some() && self.phase == Phase::Live {
             record::looks_of(&self.outer.mirror, &notification)
         } else {
             Vec::new()
@@ -2961,12 +2961,12 @@ impl RemoteNet {
             Notification::Enabled {
                 transitions,
                 threads,
-                marking_version,
+                marking_stamp,
                 ..
             } => {
                 if self.awaits_state(Scope::Outer) {
                     let held = Held::Enabled {
-                        version: marking_version,
+                        version: marking_stamp,
                         transitions,
                         threads,
                     };
@@ -2981,7 +2981,7 @@ impl RemoteNet {
                 now,
                 rate,
                 next_due,
-                marking_version,
+                marking_stamp,
                 ..
             } => {
                 let told = wire::Clock {
@@ -2994,7 +2994,7 @@ impl RemoteNet {
                 // The state on its way may have been read before it (`held`).
                 if self.awaits_state(Scope::Outer) {
                     let held = Held::Clock {
-                        version: marking_version,
+                        version: marking_stamp,
                         clock,
                     };
                     self.hold(Scope::Outer, held);
@@ -3039,14 +3039,14 @@ impl RemoteNet {
                 between_tries,
                 abandoned,
                 longest,
-                marking_version,
+                marking_stamp,
                 ..
             } => {
                 let beat = Heartbeat::of(
                     (reserved, in_flight, between_tries),
                     abandoned,
                     longest,
-                    marking_version,
+                    marking_stamp,
                 );
                 self.outer.mirror.set_heartbeat(beat);
                 self.revision += 1;
@@ -3138,15 +3138,15 @@ impl RemoteNet {
         self.note_holders(None, &notification);
         let lands = inner::landing(&notification);
         let ports = notification
-            .subnet_versions()
+            .subnet_stamps()
             .is_some()
             .then(|| notification.clone());
         if let Some(told) = &ports
             && self.phase == Phase::Live
             && !self.outer.is_syncing()
             && told
-                .state_version()
-                .is_some_and(|version| version > self.outer.mirror.marking_version)
+                .state_stamp()
+                .is_some_and(|version| version > self.outer.mirror.marking_stamp)
         {
             self.record_outer_told(told);
         }
@@ -3314,11 +3314,11 @@ impl RemoteNet {
         // mirror is at its version, and settles every doubt up to it.
         let mut counted = false;
         if let Some(parked) = net.parked.take() {
-            let version = net.mirror.marking_version;
-            if version == parked.marking_version {
+            let version = net.mirror.marking_stamp;
+            if version == parked.marking_stamp {
                 counted = net.mirror.reconcile(&parked);
                 doubt = false;
-            } else if version < parked.marking_version {
+            } else if version < parked.marking_stamp {
                 net.parked = Some(parked);
                 doubt = false;
             } else {
@@ -3330,11 +3330,11 @@ impl RemoteNet {
         // A page that came ahead of the stream is installed once the mirror
         // is at its version, which covers what this line did to its place;
         // one the mirror passed is asked again.
-        let version = net.mirror.marking_version;
+        let version = net.mirror.marking_stamp;
         let reached: Vec<PlaceId> = net
             .pages_ahead
             .iter()
-            .filter(|(_, page)| page.marking_version <= version)
+            .filter(|(_, page)| page.marking_stamp <= version)
             .map(|(&place, _)| place)
             .collect();
         let mut installed = HashSet::new();
@@ -3344,7 +3344,7 @@ impl RemoteNet {
                 continue;
             };
             net.paging.remove(&place);
-            if page.marking_version == version {
+            if page.marking_stamp == version {
                 net.mirror.install_page(place, page);
                 installed.insert(place);
                 counted = true;
@@ -3984,7 +3984,7 @@ pub(crate) mod testing {
     pub(crate) fn city(aboard: usize) -> Value {
         json!({
             "protocol_version": 4, "runtime": "rust", "net": "transit", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true,
@@ -4026,7 +4026,7 @@ pub(crate) mod testing {
             .collect();
         json!({
             "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
-            "marking_version": 5, "running": false,
+            "marking_stamp": 5, "running": false, "running_stamp": 0,
             "path": cabin_path(), "nested_id": CABIN, "template": "Cabin",
             "topology": {
                 "places": [{"name": "Door", "type_name": null, "serializable": false},
@@ -4053,7 +4053,7 @@ pub(crate) mod testing {
     pub(crate) fn zoo() -> Value {
         json!({
             "protocol_version": 4, "runtime": "rust", "net": "zoo", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Forest", "type_name": "Species", "serializable": true,
@@ -4093,7 +4093,7 @@ pub(crate) mod testing {
         remote.pump();
         answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
         );
         remote.pump();
         answer(&handle, zoo());
@@ -4116,7 +4116,7 @@ pub(crate) mod testing {
         remote.pump();
         answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
         );
         remote.pump();
         answer(&handle, state);
@@ -4163,7 +4163,7 @@ mod tests {
         remote.pump();
         testing::answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
         );
         remote.pump();
         let mut state = testing::city(2);
@@ -4174,7 +4174,7 @@ mod tests {
         handle.take_sent();
         let notify = |method: &str, id: u64, version: u64| {
             let mut params = json!({"place": "Platform@Depot", "id": id.to_string(),
-                                    "marking_version": version, "running": false});
+                                    "marking_stamp": version, "running": false, "running_stamp": 0});
             if method == "added" {
                 params["label"] = json!(format!("\"P{id}\""));
             }
@@ -4194,7 +4194,7 @@ mod tests {
                 .collect();
             let count = tokens.len();
             handle.push(
-                json!({"id": id, "result": {"place": "Platform@Depot", "marking_version": version,
+                json!({"id": id, "result": {"place": "Platform@Depot", "marking_stamp": version,
                                             "count": count, "offset": 0, "limit": 200,
                                             "tokens": tokens, "has_more": false}})
                 .to_string(),
@@ -4269,19 +4269,19 @@ mod tests {
         handle.push(
             json!({"method": "mutated", "params": {"place": "Platform@Depot", "id": "2",
                                                    "label": "\"Daniel\"",
-                                                   "marking_version": 4, "running": false}})
+                                                   "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
         assert!(!remote.is_live(), "the state is still being read");
         assert_eq!(remote.token_value(dan), None, "Dan's value from before");
         let mut state = testing::city(3);
-        state["marking_version"] = json!(4);
+        state["marking_stamp"] = json!(4);
         state["marking"]["places"]["Platform@Depot"]["tokens"][0]["label"] = json!("\"Daniel\"");
         testing::answer(&handle, state);
         remote.pump();
         assert!(remote.is_live());
-        assert_eq!(remote.marking_version(), 4);
+        assert_eq!(remote.marking_stamp(), 4);
         assert_eq!(remote.token_value(dan), None, "Dan's value from before");
     }
 
@@ -4318,7 +4318,7 @@ mod tests {
         handle.push(
             json!({"method": "added", "params": {"place": "Platform@Depot", "id": "3",
                                                  "label": "\"Eve\"",
-                                                 "marking_version": 5, "running": false}})
+                                                 "marking_stamp": 5, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
@@ -4326,13 +4326,13 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].1, "get_state");
         let mut state = testing::city(3);
-        state["marking_version"] = json!(5);
+        state["marking_stamp"] = json!(5);
         state["marking"]["places"]["Platform@Depot"] = json!({"count": 2, "tokens": [
             {"id": "2", "label": "\"Daniel\""}, {"id": "3", "label": "\"Eve\""}]});
         testing::answer(&handle, state);
         remote.pump();
         assert!(remote.is_live());
-        assert_eq!(remote.marking_version(), 5);
+        assert_eq!(remote.marking_stamp(), 5);
         assert_eq!(
             remote.token_value(dan),
             None,
@@ -4394,9 +4394,9 @@ mod tests {
                 "path": testing::cabin_path(), "nested_id": testing::CABIN,
                 "event": {"method": "added", "params": {"place": "Door", "id": "3",
                                                         "label": "\"P3\"",
-                                                        "marking_version": 7,
-                                                        "running": false}},
-                "marking_version": 3, "running": false}})
+                                                        "marking_stamp": 7,
+                                                        "running": false, "running_stamp": 0}},
+                "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
@@ -4407,10 +4407,10 @@ mod tests {
             ("get_state", &json!({"nested_id": testing::CABIN}))
         );
         let mut state = testing::cabin(3);
-        state["marking_version"] = json!(7);
+        state["marking_stamp"] = json!(7);
         testing::answer(&handle, state);
         remote.pump();
-        assert_eq!(remote.marking_version(), 7);
+        assert_eq!(remote.marking_stamp(), 7);
         assert_eq!(
             remote.token_value(p1),
             None,
@@ -4428,7 +4428,7 @@ mod tests {
         remote.pump();
         testing::answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
         );
         remote.pump();
         testing::answer(&handle, state);
@@ -4474,7 +4474,7 @@ mod tests {
         handle.push(
             json!({"method": "mutated", "params": {"place": "Platform@Depot", "id": "2",
                                                    "label": "\"Daniel\"",
-                                                   "marking_version": 4, "running": false}})
+                                                   "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         answer(&first, "Dan");
@@ -4519,9 +4519,9 @@ mod tests {
                 "path": testing::cabin_path(), "nested_id": testing::CABIN,
                 "event": {"method": "added", "params": {"place": "Door", "id": "9",
                                                         "label": "\"P9\"",
-                                                        "marking_version": 6,
-                                                        "running": false}},
-                "marking_version": 3, "running": false}})
+                                                        "marking_stamp": 6,
+                                                        "running": false, "running_stamp": 0}},
+                "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         answer(&first, 3);
@@ -4570,7 +4570,7 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0].1, "get_state");
         let mut state = testing::city(3);
-        state["marking_version"] = json!(4);
+        state["marking_stamp"] = json!(4);
         state["marking"]["places"]["Platform@Depot"]["tokens"][0]["label"] = json!("\"Daniel\"");
         handle.push(json!({"id": sent[0].0, "result": state}).to_string());
         answer(&first, "Dan");
@@ -4624,9 +4624,9 @@ mod tests {
                     "path": path, "nested_id": testing::CABIN,
                     "event": {"method": "added", "params": {"place": "Door", "id": "9",
                                                             "label": "\"P9\"",
-                                                            "marking_version": 6,
-                                                            "running": false}},
-                    "marking_version": 3, "running": false}})
+                                                            "marking_stamp": 6,
+                                                            "running": false, "running_stamp": 0}},
+                    "marking_stamp": 3, "running": false, "running_stamp": 0}})
                 .to_string(),
             );
             remote.pump();
@@ -4677,26 +4677,26 @@ mod tests {
                    "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
                                "does": "take"},
                               {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
-                   "marking_version": 4, "running": false}),
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         tell(
             "nested",
             json!({"path": testing::cabin_path(), "nested_id": testing::CABIN,
                    "event": {"method": "added", "params": {"place": "Door", "id": "4",
                                                            "label": "\"Dan\"", "firing": 1,
-                                                           "marking_version": 6,
-                                                           "running": false}},
-                   "marking_version": 4, "running": false}),
+                                                           "marking_stamp": 6,
+                                                           "running": false, "running_stamp": 0}},
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         tell(
             "landed",
             json!({"firing": 1, "transition": "Board Depot",
                    "produced": [{"arc": "vehicle", "place": "Depot", "id": "1",
                                  "label": "Vehicle { name: \"Bus 1\" }"}],
-                   "duration_ms": 0.1, "marking_version": 5, "running": false}),
+                   "duration_ms": 0.1, "marking_stamp": 5, "running": false, "running_stamp": 0}),
         );
         remote.pump();
-        assert_eq!(remote.marking_version(), 5);
+        assert_eq!(remote.marking_stamp(), 5);
         assert_eq!(
             remote.outer.mirror.inner_count(depot, bus),
             Some(4),
@@ -4753,7 +4753,7 @@ mod tests {
                    "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
                                "does": "take"},
                               {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
-                   "marking_version": 4, "running": false}),
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         for id in &reads {
             handle.push(
@@ -4771,10 +4771,10 @@ mod tests {
                    "error": "the doors stuck",
                    "put_back": [{"arc": "passenger", "place": "Platform@Depot", "id": "2"},
                                 {"arc": "vehicle", "place": "Depot", "id": "1"}],
-                   "marking_version": 5, "running": false}),
+                   "marking_stamp": 5, "running": false, "running_stamp": 0}),
         );
         remote.pump();
-        assert_eq!(remote.marking_version(), 5);
+        assert_eq!(remote.marking_stamp(), 5);
         assert!(
             !remote.outer.token_unfetchable(dan),
             "Dan's failure from his flight"
@@ -4818,7 +4818,7 @@ mod tests {
                    "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
                                "does": "take"},
                               {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
-                   "marking_version": 4, "running": false}),
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         remote.fetch_token(bus);
@@ -4835,7 +4835,7 @@ mod tests {
             json!({"firing": 1, "transition": "Board Depot",
                    "produced": [{"arc": "vehicle", "place": "Depot", "id": "1",
                                  "label": "Vehicle { name: \"Bus 1\" }"}],
-                   "duration_ms": 0.1, "marking_version": 5, "running": false}),
+                   "duration_ms": 0.1, "marking_stamp": 5, "running": false, "running_stamp": 0}),
         );
         remote.pump();
         assert!(!remote.outer.token_unfetchable(bus));
@@ -4869,7 +4869,7 @@ mod tests {
                    "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
                                "does": "take"},
                               {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
-                   "marking_version": 4, "running": false}),
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         tell(
             "failed",
@@ -4877,7 +4877,7 @@ mod tests {
                    "error": "the doors stuck",
                    "put_back": [{"arc": "passenger", "place": "Platform@Depot", "id": "2"},
                                 {"arc": "vehicle", "place": "Depot", "id": "1"}],
-                   "marking_version": 5, "running": false}),
+                   "marking_stamp": 5, "running": false, "running_stamp": 0}),
         );
         handle.push(
             json!({"id": first, "error": {"code": "unknown_token",
@@ -4919,11 +4919,11 @@ mod tests {
         handle.push(
             json!({"method": "mutated", "params": {"place": "Depot", "id": "1",
                                                    "label": "Vehicle { name: \"Bus 2\" }",
-                                                   "marking_version": 4, "running": false}})
+                                                   "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
-        assert_eq!(remote.marking_version(), 4);
+        assert_eq!(remote.marking_stamp(), 4);
         assert_eq!(
             remote.outer.mirror.inner_nets(depot, bus),
             None,
@@ -4984,9 +4984,9 @@ mod tests {
                 "path": path, "nested_id": "9",
                 "event": {"method": "added", "params": {"place": "Hold", "id": "1",
                                                         "label": "\"a coat\"",
-                                                        "marking_version": 2,
-                                                        "running": false}},
-                "marking_version": 3, "running": false}})
+                                                        "marking_stamp": 2,
+                                                        "running": false, "running_stamp": 0}},
+                "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
@@ -5011,7 +5011,7 @@ mod tests {
         handle.push(
             json!({"method": "added", "params": {"place": "Depot", "id": "5",
                                                  "label": "Vehicle { name: \"Coach\" }",
-                                                 "marking_version": 4, "running": false}})
+                                                 "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
@@ -5032,9 +5032,9 @@ mod tests {
                 "path": [{"place": "Depot", "token": "5", "net": "cabin"}], "nested_id": "20",
                 "event": {"method": "added", "params": {"place": "Door", "id": "1",
                                                         "label": "\"P1\"",
-                                                        "marking_version": 2,
-                                                        "running": false}},
-                "marking_version": 4, "running": false}})
+                                                        "marking_stamp": 2,
+                                                        "running": false, "running_stamp": 0}},
+                "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         answer(&first, 0);
@@ -5066,7 +5066,7 @@ mod tests {
         mammals.toggle("class", "Mammal".into());
         remote.project(Some(&mammals.effective()));
         let mut state = testing::zoo();
-        state["marking_version"] = json!(4);
+        state["marking_stamp"] = json!(4);
         state["marking"]["places"]["Forest"] = json!({
             "count": 2, "matching": 1,
             "tokens": [{"id": "1", "label": "Fox", "keys": {"class": "Mammal", "species": "Fox"}}]
@@ -5104,20 +5104,21 @@ mod tests {
         };
         tell(
             "removed",
-            json!({"place": "Forest", "id": "1", "marking_version": 5, "running": false}),
+            json!({"place": "Forest", "id": "1", "marking_stamp": 5, "running": false, "running_stamp": 0}),
         );
         tell(
             "hidden",
-            json!({"kind": "mutated", "place": "Forest", "marking_version": 6, "running": false}),
+            json!({"kind": "mutated", "place": "Forest", "marking_stamp": 6,
+                   "running": false, "running_stamp": 0}),
         );
         tell(
             "added",
             json!({"place": "Forest", "id": "1", "label": "Arctic Fox",
                    "keys": {"class": "Mammal", "species": "Arctic Fox"},
-                   "marking_version": 7, "running": false}),
+                   "marking_stamp": 7, "running": false, "running_stamp": 0}),
         );
         remote.pump();
-        assert_eq!(remote.marking_version(), 7);
+        assert_eq!(remote.marking_stamp(), 7);
         assert_eq!(remote.token_value(fox), None, "the fox from before it left");
         handle.take_sent();
         remote.fetch_token(fox);
@@ -5421,7 +5422,7 @@ mod tests {
         let (mut remote, handle) = testing::live_city(1);
         let returned = |firing: u64, error: Option<&str>, version: u64| {
             let mut params = json!({"firing": firing, "transition": "Board Depot",
-                                    "marking_version": version, "running": false});
+                                    "marking_stamp": version, "running": false, "running_stamp": 0});
             if let Some(error) = error {
                 params["error"] = json!(error);
             }
@@ -5429,7 +5430,7 @@ mod tests {
         };
         let nested = |path: Value, event: Value| {
             json!({"method": "nested", "params": {"path": path, "nested_id": "c7",
-                   "event": event, "marking_version": 3, "running": false}})
+                   "event": event, "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string()
         };
         handle.push(returned(3, Some("panicked: a"), 4).to_string());

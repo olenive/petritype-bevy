@@ -182,7 +182,7 @@ test("7. started read-only, no key and no click on the bar sends anything that c
     {
       sent: sent.length,
       changed: changed.map((entry) => `${entry.method} ${entry.path}`),
-      versions: [before.marking_version, after.marking_version],
+      versions: [before.marking_stamp, after.marking_stamp],
       generations: [before.generation, after.generation],
       status: await viewer.status(),
       errors: viewer.errors().map((message) => message.text),
@@ -192,7 +192,7 @@ test("7. started read-only, no key and no click on the bar sends anything that c
     ids,
   );
   expect(changed).toEqual([]);
-  expect(after.marking_version).toBe(before.marking_version);
+  expect(after.marking_stamp).toBe(before.marking_stamp);
   expect(after.generation).toBe(before.generation);
   expect(viewer.errors()).toEqual([]);
 });

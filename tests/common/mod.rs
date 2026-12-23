@@ -594,13 +594,15 @@ fn handshake(
     notify(
         handle,
         "load_progress",
-        json!({"step": "build", "message": "building", "marking_version": 0, "running": false}),
+        json!({"step": "build", "message": "building", "marking_stamp": 0,
+               "running": false, "running_stamp": 0}),
     );
     let generation = load["generation"].clone();
     notify(
         handle,
         "reloaded",
-        json!({"generation": generation, "reason": "load", "marking_version": 0, "running": false}),
+        json!({"generation": generation, "reason": "load", "marking_stamp": 0,
+               "running": false, "running_stamp": 0}),
     );
     respond(handle, &id, load);
     update(app);
@@ -624,7 +626,7 @@ pub fn python_describe() -> Value {
 }
 
 pub fn python_load(generation: u64) -> Value {
-    json!({"status": "loaded", "generation": generation, "marking_version": 0})
+    json!({"status": "loaded", "generation": generation, "marking_stamp": 0})
 }
 
 /// A Python parcel's label.
@@ -682,8 +684,8 @@ pub fn python_state_with(
         "runtime": "python",
         "net": "parcel-distribution",
         "generation": generation,
-        "marking_version": version,
-        "running": false,
+        "marking_stamp": version,
+        "running": false, "running_stamp": 0,
         "topology": {
             "places": [
                 {"name": "Receiving", "type_name": "Parcel", "serializable": true, "port": true},
@@ -791,8 +793,8 @@ pub fn sort_launched(version: u64, firing: u64, taken: u64) -> Value {
         "launched_at": "2026-12-08T10:00:00.000Z",
         "tokens": [{"arc": "parcel", "place": "Receiving", "id": taken.to_string(),
                     "does": "take"}],
-        "marking_version": version,
-        "running": false,
+        "marking_stamp": version,
+        "running": false, "running_stamp": 0,
     })
 }
 
@@ -805,8 +807,8 @@ pub fn sort_landed(version: u64, firing: u64, made: u64, taken: u64) -> Value {
         "produced": [{"arc": "parcel", "place": "Sorting", "id": made.to_string(),
                       "label": parcel(taken), "fill": "#4f8fd9"}],
         "duration_ms": 1.25,
-        "marking_version": version,
-        "running": false,
+        "marking_stamp": version,
+        "running": false, "running_stamp": 0,
     })
 }
 

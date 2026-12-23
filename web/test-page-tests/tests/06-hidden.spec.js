@@ -44,7 +44,7 @@ test.describe("on the traffic light, running", () => {
     // The viewer catches up with the running net.
     await expect
       .poll(
-        async () => (await viewer.facts()).marking_version >= (await standIn.state()).marking_version - 3,
+        async () => (await viewer.facts()).marking_version >= (await standIn.state()).marking_stamp - 3,
         { timeout: 10000 },
       )
       .toBe(true);
@@ -72,7 +72,7 @@ test.describe("on the traffic light, running", () => {
     await viewer.untilStatus("live");
     await expect
       .poll(
-        async () => (await viewer.facts()).marking_version >= (await standIn.state()).marking_version - 3,
+        async () => (await viewer.facts()).marking_version >= (await standIn.state()).marking_stamp - 3,
         { timeout: 10000 },
       )
       .toBe(true);

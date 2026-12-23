@@ -20,7 +20,7 @@
 //! - **State notifications** of the net (`launched`, `landed`,
 //!   `failed`, `added`, `removed`, `mutated`, `hidden`,
 //!   `switched`, `param_changed`), its own or a `nested` one unwrapped for an
-//!   inner view: kept, and applied by their marking version.
+//!   inner view: kept, and applied by their marking stamp.
 //! - **Changes of its ports another net told** (a subnet's view told by the
 //!   net around it, or that net told by the subnet), at the version given
 //!   for this net: kept, and applied by that version.
@@ -78,7 +78,7 @@ pub(crate) const HELD_EVENTS: usize = 10_000;
 /// One thing kept for a net while its whole state is on its way.
 #[derive(Debug, Clone)]
 pub(crate) enum Held {
-    /// A state notification of the net, applied by its marking version;
+    /// A state notification of the net, applied by its marking stamp;
     /// boxed, as the largest by far.
     Event(Box<Notification>),
     /// Changes of its ports the net on the other side told, at the version
@@ -203,15 +203,15 @@ impl RemoteNet {
         self.arriving = None;
         let queued = self.outer.mirror.events.len();
         let live = self.phase == Phase::Live;
-        let looks = if live && notification.state_version().is_some() {
+        let looks = if live && notification.state_stamp().is_some() {
             record::looks_of(&self.outer.mirror, &notification)
         } else {
             Vec::new()
         };
         let ahead = notification
-            .state_version()
-            .is_some_and(|version| version > self.outer.mirror.marking_version);
-        if live && ahead && notification.subnet_versions().is_some() {
+            .state_stamp()
+            .is_some_and(|version| version > self.outer.mirror.marking_stamp);
+        if live && ahead && notification.subnet_stamps().is_some() {
             self.record_outer_told(&notification);
         }
         self.apply_with(Scope::Outer, |mirror| mirror.apply(notification));
@@ -278,7 +278,8 @@ mod tests {
     fn arrives(id: u64, version: u64) -> String {
         json!({"method": "added", "params": {"place": "Platform@Depot", "id": id.to_string(),
                                                "label": format!("\"P{id}\""),
-                                               "marking_version": version, "running": false}})
+                                               "marking_stamp": version,
+                                               "running": false, "running_stamp": 0}})
         .to_string()
     }
 
@@ -287,7 +288,7 @@ mod tests {
     fn transit(generation: u64, version: u64, passengers: &[u64]) -> Value {
         let mut state = city(2);
         state["generation"] = json!(generation);
-        state["marking_version"] = json!(version);
+        state["marking_stamp"] = json!(version);
         let platform = &mut state["marking"]["places"]["Platform@Depot"];
         for &id in passengers {
             platform["tokens"]
@@ -338,7 +339,7 @@ mod tests {
         respond(&handle, &id, transit(1, 5, &[9, 10]));
         remote.pump();
         assert_eq!(remote.phase(), &Phase::Live);
-        assert_eq!(remote.outer.mirror.marking_version, 5);
+        assert_eq!(remote.outer.mirror.marking_stamp, 5);
         assert_eq!(platform(&remote), [2, 9, 10], "each passenger once");
         assert!(remote.outer.held.is_empty());
         assert!(handle.sent_requests().is_empty(), "nothing asked again");
@@ -360,13 +361,13 @@ mod tests {
                    "params": {"transitions": {"Board Depot": {"enabling_degree": 0,
                                                               "waiting_for_free_token": false,
                                                               "firable": false, "waiting_for_thread": false}},
-                              "marking_version": 5, "running": false}})
+                              "marking_stamp": 5, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         respond(&handle, &id, transit(1, 4, &[9]));
         remote.pump();
         assert_eq!(remote.phase(), &Phase::Live);
-        assert_eq!(remote.outer.mirror.marking_version, 5);
+        assert_eq!(remote.outer.mirror.marking_stamp, 5);
         assert_eq!(platform(&remote), [2, 9, 10]);
         assert!(
             remote.outer.mirror.enabled().is_empty(),
@@ -412,7 +413,8 @@ mod tests {
         };
         let clock = |now: &str, version: u64| {
             json!({"method": "clock",
-                   "params": {"now": now, "rate": 0.0, "marking_version": version, "running": false}})
+                   "params": {"now": now, "rate": 0.0, "marking_stamp": version,
+                              "running": false, "running_stamp": 0}})
             .to_string()
         };
         let reading =
@@ -437,7 +439,7 @@ mod tests {
         handle.push(clock(ten_past, 3));
         handle.push(arrives(9, 4));
         let mut later = on_clock("2027-01-15T08:00:20.000Z");
-        later["marking_version"] = json!(4);
+        later["marking_stamp"] = json!(4);
         respond(&handle, &id, later);
         remote.pump();
         assert_eq!(
@@ -458,7 +460,7 @@ mod tests {
         let again = read_sent(&handle, json!({}));
         respond(&handle, &again, transit(1, 5, &[9, 10]));
         remote.pump();
-        assert_eq!(remote.outer.mirror.marking_version, 5);
+        assert_eq!(remote.outer.mirror.marking_stamp, 5);
         assert_eq!(platform(&remote), [2, 9, 10]);
     }
 
@@ -468,7 +470,8 @@ mod tests {
         let id = gap(&mut remote, &handle);
         let switched = |version: u64| {
             json!({"method": "switched", "params": {"transition": "Board Depot", "switched_on": true,
-                                                     "marking_version": version, "running": false}})
+                                                     "marking_stamp": version,
+                                                     "running": false, "running_stamp": 0}})
             .to_string()
         };
         for n in 0..=HELD_EVENTS as u64 {
@@ -490,7 +493,7 @@ mod tests {
         respond(&handle, &again, transit(1, last, &[]));
         remote.pump();
         assert_eq!(remote.phase(), &Phase::Live);
-        assert_eq!(remote.outer.mirror.marking_version, last);
+        assert_eq!(remote.outer.mirror.marking_stamp, last);
         assert!(handle.sent_requests().is_empty());
     }
 
@@ -504,7 +507,8 @@ mod tests {
         handle.push(arrives(9, 4));
         handle.push(
             json!({"method": "reloaded",
-                   "params": {"generation": 2, "reason": "reset", "marking_version": 4, "running": false}})
+                   "params": {"generation": 2, "reason": "reset", "marking_stamp": 4,
+                              "running": false, "running_stamp": 0}})
             .to_string(),
         );
         handle.push(arrives(20, 5));
@@ -517,7 +521,7 @@ mod tests {
         remote.pump();
         assert_eq!(remote.phase(), &Phase::Live);
         assert_eq!(remote.outer.mirror.generation, 2);
-        assert_eq!(remote.outer.mirror.marking_version, 5);
+        assert_eq!(remote.outer.mirror.marking_stamp, 5);
         assert_eq!(
             platform(&remote),
             [2, 20],
@@ -537,24 +541,20 @@ mod tests {
             json!({"method": "nested", "params": {
                 "path": cabin_path(), "nested_id": CABIN,
                 "event": {"method": "added", "params": {"place": "Door", "id": id.to_string(),
-                                                        "label": "\"Q\"", "marking_version": version,
-                                                        "running": false}},
-                "marking_version": 3, "running": false}})
+                                                        "label": "\"Q\"", "marking_stamp": version,
+                                                        "running": false, "running_stamp": 0}},
+                "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string()
         };
         handle.push(nested(2, 5));
         handle.push(nested(3, 6));
         respond(&handle, &id, {
             let mut state = cabin(2);
-            state["marking_version"] = json!(5);
+            state["marking_stamp"] = json!(5);
             state
         });
         remote.pump();
-        assert_eq!(
-            remote.marking_version(),
-            6,
-            "the cabin's newer event applied"
-        );
+        assert_eq!(remote.marking_stamp(), 6, "the cabin's newer event applied");
         let door: Vec<u64> = remote
             .canvas_net()
             .and_then(|view| remote.inner.get(&view))
@@ -608,7 +608,7 @@ mod tests {
                                                           "waiting_for_free_token": false,
                                                           "firable": firable,
                                                           "waiting_for_thread": false}},
-                          "marking_version": version, "running": false}})
+                          "marking_stamp": version, "running": false, "running_stamp": 0}})
         .to_string()
     }
 
@@ -617,7 +617,7 @@ mod tests {
 
         #[test]
         fn held_replay_matches_contiguous_events_and_short_circuits_on_gap(
-            state_version in 3u64..=10,
+            state_stamp in 3u64..=10,
             steps in prop::collection::vec(held_step_strategy(), 0..=25),
         ) {
             let (mut remote, handle) = live_on(transit(1, 3, &[]));
@@ -625,14 +625,14 @@ mod tests {
             let req_id = gap(&mut remote, &handle);
             prop_assert!(remote.awaits_state(Scope::Outer));
 
-            let mut cursor = state_version;
+            let mut cursor = state_stamp;
             let mut resolved = Vec::with_capacity(steps.len());
             for (idx, step) in steps.into_iter().enumerate() {
                 let token_id = 100 + idx as u64;
                 match step {
                     HeldStep::Added(kind) => {
                         let version = match kind {
-                            VersionKind::Stale(back) => state_version.saturating_sub(back),
+                            VersionKind::Stale(back) => state_stamp.saturating_sub(back),
                             VersionKind::Next => {
                                 cursor += 1;
                                 cursor
@@ -648,7 +648,7 @@ mod tests {
                         firable,
                     } => {
                         let version = match kind {
-                            VersionKind::Stale(back) => state_version.saturating_sub(back),
+                            VersionKind::Stale(back) => state_stamp.saturating_sub(back),
                             VersionKind::Next => cursor + 1,
                             VersionKind::SameAsCur => cursor,
                             VersionKind::Gap(extra) => cursor + 2 + extra,
@@ -666,11 +666,11 @@ mod tests {
             prop_assert_eq!(remote.outer.held.len(), resolved.len());
             prop_assert!(arrivals(&remote).is_empty());
 
-            // Answer `get_state` at `state_version` and replay.
-            respond(&handle, &req_id, transit(1, state_version, &[]));
+            // Answer `get_state` at `state_stamp` and replay.
+            respond(&handle, &req_id, transit(1, state_stamp, &[]));
             remote.pump();
 
-            let mut expected_version = state_version;
+            let mut expected_stamp = state_stamp;
             let mut expected_tokens = vec![2u64];
             let mut expected_enabled = true;
             let mut expected_arrivals: Vec<usize> = Vec::new();
@@ -682,18 +682,18 @@ mod tests {
                 }
                 match item {
                     ResolvedStep::Added { token_id, version } => {
-                        if version == expected_version + 1 {
-                            expected_version = version;
+                        if version == expected_stamp + 1 {
+                            expected_stamp = version;
                             expected_tokens.push(token_id);
                             expected_arrivals.push(1);
-                        } else if version > expected_version + 1 {
+                        } else if version > expected_stamp + 1 {
                             hit_gap = true;
                         }
                     }
                     // An enabled set moves no version: one at the state's
                     // may be newer than the state, an advance's say.
                     ResolvedStep::Enabled { version, firable } => {
-                        if version >= state_version {
+                        if version >= state_stamp {
                             expected_enabled = firable;
                         }
                     }
@@ -701,7 +701,7 @@ mod tests {
             }
 
             prop_assert!(remote.outer.held.len() <= HELD_EVENTS);
-            prop_assert_eq!(remote.outer.mirror.marking_version, expected_version);
+            prop_assert_eq!(remote.outer.mirror.marking_stamp, expected_stamp);
             prop_assert_eq!(platform(&remote), expected_tokens);
             prop_assert_eq!(!remote.outer.mirror.enabled().is_empty(), expected_enabled);
             prop_assert_eq!(arrivals(&remote), expected_arrivals);

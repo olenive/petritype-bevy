@@ -266,7 +266,7 @@ mod tests {
             .collect();
         json!({
             "protocol_version": 4, "runtime": "rust", "net": "garage", "generation": 1,
-            "marking_version": 3, "running": false,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true,
@@ -292,7 +292,7 @@ mod tests {
     fn cabin(n: usize) -> Value {
         json!({
             "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
-            "marking_version": 5, "running": false,
+            "marking_stamp": 5, "running": false, "running_stamp": 0,
             "path": cabin_path(n), "nested_id": cabin_id(n), "template": "Cabin",
             "topology": {
                 "places": [place("Door"), place("Seats")],
@@ -316,9 +316,9 @@ mod tests {
         json!({"method": "nested", "params": {
             "path": cabin_path(n), "nested_id": cabin_id(n),
             "event": {"method": "added", "params": {"place": "Seats", "id": format!("{}", 10 + version),
-                                                    "label": "\"Q\"", "marking_version": version,
-                                                    "running": false}},
-            "marking_version": 3, "running": false}})
+                                                    "label": "\"Q\"", "marking_stamp": version,
+                                                    "running": false, "running_stamp": 0}},
+            "marking_stamp": 3, "running": false, "running_stamp": 0}})
         .to_string()
     }
 
@@ -601,7 +601,7 @@ mod tests {
                             "params": {"transitions": {"Leave": {"enabling_degree": 1,
                                                                  "waiting_for_free_token": false,
                                                                  "firable": true, "waiting_for_thread": false}},
-                                       "marking_version": 3, "running": false}})
+                                       "marking_stamp": 3, "running": false, "running_stamp": 0}})
                 .to_string(),
             );
         });
@@ -621,7 +621,7 @@ mod tests {
     /// transition of the firing that has run longest, or none in flight.
     fn heartbeat(transition: Option<&str>) -> String {
         let mut params = json!({"reserved": 0, "in_flight": u64::from(transition.is_some()), "between_tries": 0, "abandoned": 0,
-                                "marking_version": 3, "running": false});
+                                "marking_stamp": 3, "running": false, "running_stamp": 0});
         if let Some(transition) = transition {
             params["longest"] = json!({"firing": 1, "transition": transition,
                                        "launched_at": "2026-11-25T10:00:00.000Z"});
@@ -667,8 +667,8 @@ mod tests {
         };
         let wrapped = |event: Value| {
             json!({"method": "nested", "params": {"path": cabin_path(1), "nested_id": cabin_id(1),
-                                                  "event": event, "marking_version": 3,
-                                                  "running": false}})
+                                                  "event": event, "marking_stamp": 3,
+                                                  "running": false, "running_stamp": 0}})
             .to_string()
         };
         let beat: Value = serde_json::from_str(&heartbeat(Some("Sit"))).expect("JSON");
@@ -683,7 +683,7 @@ mod tests {
                             "params": {"transitions": {"Leave": {"enabling_degree": 1,
                                                                  "waiting_for_free_token": false,
                                                                  "firable": true, "waiting_for_thread": false}},
-                                       "marking_version": 3, "running": false}})
+                                       "marking_stamp": 3, "running": false, "running_stamp": 0}})
                 .to_string(),
             );
         });
@@ -832,7 +832,7 @@ mod tests {
                             "params": {"transitions": {"Leave": {"enabling_degree": 0,
                                                                  "waiting_for_free_token": false,
                                                                  "firable": false, "waiting_for_thread": false}},
-                                       "marking_version": 3, "running": false}})
+                                       "marking_stamp": 3, "running": false, "running_stamp": 0}})
                 .to_string(),
             );
         });
@@ -900,7 +900,7 @@ mod tests {
                "params": {"transitions": {"Leave": {"enabling_degree": 1,
                                                     "waiting_for_free_token": false,
                                                     "firable": true, "waiting_for_thread": false}},
-                          "marking_version": 3, "running": false}})
+                          "marking_stamp": 3, "running": false, "running_stamp": 0}})
         .to_string()
     }
 
@@ -1012,7 +1012,7 @@ mod tests {
                         let id = step_again(&mut rig);
                         rig.answer(
                             &id,
-                            json!({"firings": [], "marking_version": 3, "running": false}),
+                            json!({"firings": [], "marking_stamp": 3, "running": false, "running_stamp": 0}),
                         );
                         rig.frame(Duration::from_millis(16));
                         rig.sent();

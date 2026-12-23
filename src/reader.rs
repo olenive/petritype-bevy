@@ -18,11 +18,11 @@ use bevy::prelude::*;
 use petritype::control::{Action, ControlKind, Node, Pressed, Value};
 use petritype::style::{PlaceStyle, Rgb};
 use petritype::{
-    ArcInfo, ArcKey, ArcKind, Comparison, Count, Counts, Does, Event, FailureKind, Filter,
-    FiringId, GuardInfo, Holder, InputToken, KeyKind, KeyValue, Keys, Net, NetError, NetId,
-    NotEnabledReason, Operand, OutputCount, PlaceId, PlaceInfo, PlacedToken, PressError,
-    PriorityInfo, Query, Reach, Removal, SelectionFailed, SelectionFault, Stepping, TokenId,
-    TransitionId, TransitionInfo, TransitionStatus,
+    ArcInfo, ArcKey, ArcKind, Command, Comparison, Count, Counts, Does, Event, FailureKind, Filter,
+    FiringId, GuardInfo, Holder, InputToken, KeyKind, KeyRefused, KeyValue, Keys, Launch, Net,
+    NetError, NetId, NotEnabledReason, Operand, OutputCount, PlaceId, PlaceInfo, PlacedToken,
+    PressError, PriorityInfo, Query, Reach, Removal, SelectionFailed, SelectionFault, Stepping,
+    TokenId, TransitionId, TransitionInfo, TransitionStatus,
 };
 use petritype_layout::{LayoutPlace, LayoutTransition, PlaceKind};
 use serde_json::json;
@@ -32,7 +32,7 @@ use crate::local_views::LocalViews;
 use crate::marked::Marked;
 use crate::mirror::NetRes;
 use crate::remote::{Followed, InnerViewId, Outcome, PathStep, RemoteNet, TokenValue, WireHolder};
-use crate::run::{Executor, Launches};
+use crate::run::{Executor, Launches, without_panic};
 use crate::view::{InputArc, InputDoes};
 use crate::waiting::{NetWaits, Outranker};
 
@@ -688,6 +688,8 @@ pub(crate) fn net_code(error: &NetError) -> &'static str {
         NetError::EncapsulatedNet { .. } => "encapsulated_net",
         NetError::PlaceFull { .. } => "place_full",
         NetError::BelowMinimum { .. } => "below_minimum",
+        // A token at rest, whose nets a change made: the change stands.
+        NetError::KeyRefused(refused) if refused.token.is_some() => "key_failed",
         NetError::KeyRefused(_)
         | NetError::ReachWithoutMost { .. }
         | NetError::NetsShareName { .. } => "invalid_token",
@@ -1543,11 +1545,11 @@ impl<'a> NetView<'a> {
 
     /// A number that moves whenever the marking or a switch does: the
     /// net's `state_counter` for a net in process, the protocol's
-    /// `marking_version` for a remote one.
+    /// `marking_stamp` for a remote one.
     pub fn version(&self) -> u64 {
         match self.source {
             Source::Local(net) => net.state_counter(),
-            Source::Mirror { net, .. } => net.mirror.marking_version,
+            Source::Mirror { net, .. } => net.mirror.marking_stamp,
         }
     }
 
@@ -1566,7 +1568,7 @@ impl<'a> NetView<'a> {
         match self.source {
             Source::Local(net) => (net.state_counter(), 0, passed, refused),
             Source::Mirror { net, .. } => (
-                net.mirror.marking_version,
+                net.mirror.marking_stamp,
                 net.mirror.enabled_stamp,
                 passed,
                 refused,
@@ -3271,6 +3273,55 @@ fn mirror_firable(net: &Followed, transition: TransitionId, reading: LaunchTime)
     })
 }
 
+/// Presses the control `control` of `net`, a net in process, with `value`
+/// ([`Net::press`]): what it came to, or the answer to a press in which the
+/// net's own code panicked, which the library lets go on: caught, and
+/// answered as the Rust runner answers it. The control is asked, then its
+/// command applied, each caught apart, so that a panic of the control's own
+/// function is told from one its fire, launch or cancel meets, a guard's
+/// say. A key that failed as what the press landed changed a net its token
+/// carries is answered `key_failed`, what the press did standing. Both are
+/// boxed, being larger than a result should be.
+fn press_local(
+    net: &mut Net,
+    control: &str,
+    value: Value,
+) -> Result<Result<Pressed, Box<PressError>>, Box<PressAnswer>> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let panicked = |payload: &(dyn std::any::Any + Send)| {
+        let said = crate::said::press_panicked(control, payload);
+        Box::new(PressAnswer::refused(control, "internal", said))
+    };
+    let command = match catch_unwind(AssertUnwindSafe(|| {
+        net.press_asked(control, value).map_err(Box::new)
+    })) {
+        Ok(Ok(command)) => command,
+        Ok(Err(refused)) => return Ok(Err(refused)),
+        Err(payload) => return Err(panicked(payload.as_ref())),
+    };
+    let launches = matches!(
+        command,
+        Some(Command::Fire { .. } | Command::Launch { .. } | Command::Cancel { .. })
+    );
+    let applied = catch_unwind(AssertUnwindSafe(|| {
+        net.press_applied(control, command, Launch::default())
+            .map_err(Box::new)
+    }));
+    applied.map_err(|payload| match payload.downcast::<KeyRefused>() {
+        Ok(refused) => {
+            let error = NetError::KeyRefused(refused);
+            let said = crate::said::refusal(net, net, &error);
+            Box::new(PressAnswer::refused(control, net_code(&error), said))
+        }
+        Err(payload) if launches => {
+            let act = crate::said::press_act(control);
+            let said = crate::said::panicked(&act, payload.as_ref());
+            Box::new(PressAnswer::refused(control, "net_function_failed", said))
+        }
+        Err(payload) => panicked(payload.as_ref()),
+    })
+}
+
 /// What a net in process waits for, the library's answer
 /// ([`Net::waiting`]), or `None` where a guard or a filter the answer asks
 /// fails: the failure goes no further, as the Rust runner reads it, and the
@@ -3590,10 +3641,11 @@ impl NetEvents<'_> {
     /// status line says so with the control's label once the net has landed
     /// it. A fire control whose firing was reserved waits for nothing: the
     /// firing waits for its launch, and what launches it keeps it. A press
-    /// in which the net's own code panics, the control's function or the
-    /// guard of the transition it fires, is answered `internal` in the
-    /// words the Rust runner answers it with, the net left as the library
-    /// leaves it.
+    /// in which the net's own code panics is answered in the words the Rust
+    /// runner answers it with, the net left as the library leaves it:
+    /// `internal` for the control's function, `net_function_failed` for what
+    /// a fire, a launch or a cancel it asks for meets, a guard say
+    /// ([`press_local`]).
     /// For a remote net it sends `press {control, value?}` (no `value` for
     /// [`Value::None`], a button's) and returns `None`: the answer comes
     /// with a later pump, and [`press_answers`](NetEvents::press_answers)
@@ -3606,18 +3658,9 @@ impl NetEvents<'_> {
     pub fn press(&mut self, control: &str, value: Value) -> Option<PressAnswer> {
         match (self.local.as_mut(), self.remote.as_mut()) {
             (Some(local), None) => {
-                // The net's own code may panic, a guard's of the transition
-                // a press fires say, which the library lets go on: caught,
-                // and answered as the Rust runner answers it. The refusal is
-                // boxed while caught, being larger than a result should be.
-                let pressed = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    local.0.press(control, value).map_err(Box::new)
-                })) {
+                let pressed = match press_local(&mut local.0, control, value) {
                     Ok(pressed) => pressed.map_err(|error| *error),
-                    Err(payload) => {
-                        let said = crate::said::press_panicked(control, payload.as_ref());
-                        return Some(PressAnswer::refused(control, "internal", said));
-                    }
+                    Err(answer) => return Some(*answer),
                 };
                 let mut answer = PressAnswer::of_local(&local.0, control, &pressed);
                 if let Ok(Pressed::Fired(firing) | Pressed::Launched(firing)) = &pressed
@@ -3626,11 +3669,19 @@ impl NetEvents<'_> {
                     // A wait refused, for an async function that only this
                     // thread could run, leaves the firing to land at a
                     // later frame's catch-up, and the answer says why.
-                    if self.executor.as_deref() == Some(&Executor::Blocking)
-                        && let Err(error) = local.0.wait(std::slice::from_ref(firing))
-                    {
-                        info!("{error}");
-                        answer.reason = Some(crate::said::refusal(&local.0, &local.0, &error));
+                    if self.executor.as_deref() == Some(&Executor::Blocking) {
+                        let waited = without_panic(|| local.0.wait(std::slice::from_ref(firing)));
+                        let reason = match waited {
+                            Ok(Ok(_)) => None,
+                            Ok(Err(error)) => {
+                                Some(crate::said::refusal(&local.0, &local.0, &error))
+                            }
+                            Err(payload) => Some(crate::said::landing_panicked(payload.as_ref())),
+                        };
+                        if let Some(reason) = reason {
+                            info!("{reason}");
+                            answer.reason = Some(reason);
+                        }
                     }
                     if let Some(launches) = self.launches.as_mut() {
                         launches.pressed(control, firing.clone());
@@ -3722,7 +3773,7 @@ impl NetEvents<'_> {
                 let mut launch_in =
                     |net: &mut Net| net.launch_with(transition, Value::None, launch);
                 let launched = match within {
-                    None => launch_in(&mut local.0),
+                    None => without_panic(|| launch_in(&mut local.0)),
                     Some(view) => {
                         let views = self.views.as_deref().filter(|views| !views.is_kept(view));
                         let path = views
@@ -3732,11 +3783,14 @@ impl NetEvents<'_> {
                         let held = path.is_none()
                             && views.is_some_and(|views| views.resolve(&local.0, view).is_some());
                         let reached = path.map(|path| {
-                            crate::local_views::reach(&mut local.0, &path, &mut launch_in)
+                            without_panic(|| {
+                                crate::local_views::reach(&mut local.0, &path, &mut launch_in)
+                            })
                         });
                         match reached {
-                            Some(Ok(Some(launched))) => launched,
-                            Some(Err(error)) => Err(error),
+                            Some(Ok(Ok(Some(launched)))) => Ok(launched),
+                            Some(Ok(Err(error))) => Ok(Err(error)),
+                            Some(Err(payload)) => Err(payload),
                             None if held => {
                                 return Some(refused(
                                     "held_by_firing",
@@ -3745,13 +3799,23 @@ impl NetEvents<'_> {
                                         .to_string(),
                                 ));
                             }
-                            None | Some(Ok(None)) => {
+                            None | Some(Ok(Ok(None))) => {
                                 return Some(refused(
                                     "unknown_net",
                                     "the net this view shows is no longer in the net".to_string(),
                                 ));
                             }
                         }
+                    }
+                };
+                let launched = match launched {
+                    Ok(launched) => launched,
+                    // The net's own code panicked, a parameter's copy say.
+                    Err(payload) => {
+                        return Some(refused(
+                            "net_function_failed",
+                            crate::said::panicked("a launch", payload.as_ref()),
+                        ));
                     }
                 };
                 match launched {
@@ -4273,7 +4337,7 @@ mod tests {
         gate.open();
         home.recv_timeout(Duration::from_secs(20))
             .expect("the function returns");
-        net.catch_up();
+        net.catch_up().expect("nothing is due");
         assert!(
             NetView::of_local(&net).abandoned().is_empty(),
             "it returned"

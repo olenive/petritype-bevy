@@ -44,7 +44,7 @@ test("1. goes live, draws the places and tokens the state lists, with a clean co
   const testPage = await viewer.testPage();
   const findings = {
     firstNetMs: Math.round(firstNet),
-    state: { net: state.net, runtime: state.runtime, generation: state.generation, marking_version: state.marking_version, running: state.running, counts },
+    state: { net: state.net, runtime: state.runtime, generation: state.generation, marking_stamp: state.marking_stamp, running: state.running, counts },
     facts,
     drawn: {
       places: drawing.places.map((place) => place.tokens.length),
@@ -57,7 +57,7 @@ test("1. goes live, draws the places and tokens the state lists, with a clean co
   keepFindings("1-live", browserName, findings, network, from, ids);
 
   expect(facts.places, "every place and port drawn").toBe(placesDrawn(state));
-  expect(facts.marking_version).toBe(state.marking_version);
+  expect(facts.marking_version).toBe(state.marking_stamp);
   expect(facts.generation).toBe(state.generation);
   expect(facts.running).toBe(state.running);
   // Read from the pixels, in the order the layout ranks them: the plain
@@ -100,14 +100,14 @@ test("2. a Step by the viewer's key moves the marking on the server, and the vie
     .toBe(1);
   const step = asked(network, mark, /^POST \S+\/execution\/step$/)[0];
   const after = (await read(context, "/execution/state", netId)).body;
-  await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 }).toBe(after.marking_version);
+  await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 }).toBe(after.marking_stamp);
   await viewer.untilStatus("live");
   const drawnAfter = await canvas.drawing(1500);
   await shootCanvas(page, `step-${browserName}`);
   const findings = {
     stepStatus: step.status,
     stepMs: step.answeredAt - step.at,
-    versions: [before.marking_version, after.marking_version],
+    versions: [before.marking_stamp, after.marking_stamp],
     tokensBefore: drawnBefore.places.map((place) => place.tokens.length),
     tokensAfter: drawnAfter.places.map((place) => place.tokens.length),
     status: await viewer.status(),
@@ -124,7 +124,7 @@ test("2. a Step by the viewer's key moves the marking on the server, and the vie
   keepFindings("2-step", browserName, findings, network, from, ids);
 
   expect(step.status).toBe(200);
-  expect(after.marking_version).toBeGreaterThan(before.marking_version);
+  expect(after.marking_stamp).toBeGreaterThan(before.marking_stamp);
   expect(viewer.errors()).toEqual([]);
 });
 
@@ -161,7 +161,7 @@ test("4. Start by the Activate button runs the net to its end, the viewer follow
   await expect.poll(async () => (await viewer.facts()).running, { timeout: 30000 }).toBe(false);
   await wait(1500);
   const rest = (await read(context, "/execution/state", netId)).body;
-  await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 }).toBe(rest.marking_version);
+  await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 }).toBe(rest.marking_stamp);
   const ended = await viewer.facts();
   await shootCanvas(page, `stopped-${browserName}`);
 
@@ -173,7 +173,7 @@ test("4. Start by the Activate button runs the net to its end, the viewer follow
   await wait(1500);
   const again = (await read(context, "/execution/state", netId)).body;
   await expect.poll(async () => (await viewer.facts()).running, { timeout: 30000 }).toBe(false);
-  await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 }).toBe(again.marking_version);
+  await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 }).toBe(again.marking_stamp);
   const stops = asked(network, startMark, /^POST \S+\/execution\/stop$/);
 
   // Reset by `R`: a new generation, back to the start, which the viewer follows.
@@ -198,9 +198,9 @@ test("4. Start by the Activate button runs the net to its end, the viewer follow
       ended: { running: ended.running, marking_version: ended.marking_version },
       startAgain: startAgain?.status,
       stopsSent: stops.length,
-      afterAgain: { running: again.running, marking_version: again.marking_version },
+      afterAgain: { running: again.running, marking_stamp: again.marking_stamp },
       reset: resetAsk?.status,
-      versions: { before: before.marking_version, rest: rest.marking_version, reset: reset.marking_version },
+      versions: { before: before.marking_stamp, rest: rest.marking_stamp, reset: reset.marking_stamp },
       generations: { before: before.generation, reset: reset.generation, viewer: facts.generation },
       status: facts.status,
       errors: viewer.errors().map((message) => message.text),
@@ -217,6 +217,6 @@ test("4. Start by the Activate button runs the net to its end, the viewer follow
   expect(again.running).toBe(false);
   expect(resetAsk?.status).toBe(200);
   expect(reset.generation).toBeGreaterThan(before.generation);
-  expect(facts.marking_version).toBe(reset.marking_version);
+  expect(facts.marking_version).toBe(reset.marking_stamp);
   expect(viewer.errors()).toEqual([]);
 });

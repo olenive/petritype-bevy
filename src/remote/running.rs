@@ -13,10 +13,10 @@
 //!
 //! - A notification's `running` is always believed: the stream's order is
 //!   the order the worker wrote it in. It is the latest word, and where it
-//!   stands is noted: its marking version, and its place on the
+//!   stands is noted: its marking stamp, and its place on the
 //!   connection's sequence of lines heard and requests sent.
 //! - An answer's or a state's `running` counts only when it is at least as
-//!   new as the word the viewer holds. A higher marking version is newer
+//!   new as the word the viewer holds. A higher marking stamp is newer
 //!   and a lower one older. At the same version, a word held from before
 //!   its request was sent is older; one heard on the stream since is not
 //!   older when it says stopped, so the answer counts only if it says
@@ -62,7 +62,7 @@ pub(crate) struct RunningWord {
     /// Its place on the connection's sequence: when it was heard, for a
     /// notification; when its request was sent, for an answer or a state.
     seq: u64,
-    /// The marking version it was said at.
+    /// The marking stamp it was said at.
     version: u64,
     /// Whether the stream said it, rather than an answer or a state.
     heard: bool,
@@ -217,7 +217,7 @@ mod tests {
         remote.pump();
         answer(
             &handle,
-            json!({"status": "loaded", "generation": 1, "marking_version": 3}),
+            json!({"status": "loaded", "generation": 1, "marking_stamp": 3}),
         );
         remote.pump();
         answer(&handle, state);
@@ -231,7 +231,7 @@ mod tests {
     fn transit(generation: u64, version: u64, running: bool) -> Value {
         let mut state = city(2);
         state["generation"] = json!(generation);
-        state["marking_version"] = json!(version);
+        state["marking_stamp"] = json!(version);
         state["running"] = json!(running);
         state
     }
@@ -241,25 +241,26 @@ mod tests {
     }
 
     fn started(version: u64) -> Value {
-        json!({"status": "started", "marking_version": version, "running": true})
+        json!({"status": "started", "marking_stamp": version, "running": true, "running_stamp": 1})
     }
 
     fn stopped(version: u64) -> Value {
-        json!({"status": "stopped", "marking_version": version, "running": false})
+        json!({"status": "stopped", "marking_stamp": version, "running": false, "running_stamp": 0})
     }
 
     /// The run's end: nothing more to fire, at `version`.
     fn ran_dry(version: u64) -> String {
         json!({"method": "execution_stopped",
-               "params": {"reason": "no_enabled_transitions", "marking_version": version, "running": false}})
+               "params": {"reason": "no_enabled_transitions", "marking_stamp": version,
+                          "running": false, "running_stamp": 0}})
         .to_string()
     }
 
     /// A passenger arriving on the platform while the net runs, at `version`.
     fn arrives(id: u64, version: u64) -> String {
         json!({"method": "added", "params": {"place": "Platform@Depot", "id": id.to_string(),
-                                               "label": "\"P\"", "marking_version": version,
-                                               "running": true}})
+                                               "label": "\"P\"", "marking_stamp": version,
+                                               "running": true, "running_stamp": 1}})
         .to_string()
     }
 
@@ -445,7 +446,8 @@ mod tests {
         let early = ask(&mut remote, &handle, "start");
         handle.push(
             json!({"method": "reloaded",
-                   "params": {"generation": 2, "reason": "reset", "marking_version": 3, "running": false}})
+                   "params": {"generation": 2, "reason": "reset", "marking_stamp": 3,
+                              "running": false, "running_stamp": 0}})
             .to_string(),
         );
         remote.pump();
@@ -471,7 +473,8 @@ mod tests {
         let early = ask(&mut remote, &handle, "start");
         handle.push(
             json!({"method": "reloaded",
-                   "params": {"generation": 2, "reason": "reset", "marking_version": 0, "running": false}})
+                   "params": {"generation": 2, "reason": "reset", "marking_stamp": 0,
+                              "running": false, "running_stamp": 0}})
             .to_string(),
         );
         respond(&handle, &early, started(40));
@@ -571,7 +574,7 @@ mod tests {
 
     fn idle_running(version: u64) -> String {
         json!({"method": "idle",
-               "params": {"idle_since": null, "marking_version": version, "running": true}})
+               "params": {"idle_since": null, "marking_stamp": version, "running": true, "running_stamp": 1}})
         .to_string()
     }
 
@@ -754,7 +757,8 @@ mod tests {
                         handle.push(
                             json!({"method": "reloaded",
                                    "params": {"generation": generation, "reason": "reset",
-                                              "marking_version": version, "running": false}})
+                                              "marking_stamp": version,
+                                              "running": false, "running_stamp": 0}})
                             .to_string(),
                         );
                         remote.pump();

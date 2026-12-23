@@ -152,7 +152,7 @@ fn wildlife_state(version: u64, listed: usize, group: fn(&str) -> Option<&'stati
     }
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "wildlife", "generation": 1,
-        "marking_version": version, "running": false,
+        "marking_stamp": version, "running": false, "running_stamp": 0,
         "topology": topology,
         "transitions": {},
         "marking": {"places": marking},
@@ -312,7 +312,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
         "launched",
         json!({"firing": 1, "transition": "Migrate",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "species", "place": "Forest", "id": "0", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
@@ -321,7 +321,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
                "produced": [{"arc": "migrating", "place": "Migrating", "id": "9",
                              "label": label("Robin"),
                              "keys": keys_json("Robin", "Bird", "Insectivore")}],
-               "duration_ms": 0.1, "marking_version": 2, "running": false}),
+               "duration_ms": 0.1, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -335,7 +335,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
         "added",
         json!({"place": "Reef", "id": "10", "label": label("Shark"),
                "keys": {"species": "Shark", "class": "Fish", "diet": "Carnivore", "teeth": [1, 2]},
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let shark = keys_of(&mut app, REEF, 10).expect("the shark has keys");
@@ -347,7 +347,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
         "mutated",
         json!({"place": "Reef", "id": "10", "label": label("Great White"),
                "keys": {"species": "Great White", "class": "Fish", "diet": "Carnivore"},
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -367,7 +367,8 @@ fn hidden_moves_the_version_and_the_count_and_nothing_else() {
         notify(
             &handle,
             "hidden",
-            json!({"kind": kind, "place": "Forest", "marking_version": version, "running": false}),
+            json!({"kind": kind, "place": "Forest", "marking_stamp": version,
+                   "running": false, "running_stamp": 0}),
         );
     }
     update(&mut app);
@@ -384,7 +385,7 @@ fn hidden_moves_the_version_and_the_count_and_nothing_else() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Forest", "id": "1", "marking_version": 5, "running": false}),
+        json!({"place": "Forest", "id": "1", "marking_stamp": 5, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.count(FOREST)), 2);
@@ -517,13 +518,15 @@ fn tokens_that_arrive_or_change_are_judged_as_they_come() {
         &handle,
         "added",
         json!({"place": "Forest", "id": "10", "label": label("Owl"),
-               "keys": keys_json("Owl", "Bird", "Carnivore"), "marking_version": 1, "running": false}),
+               "keys": keys_json("Owl", "Bird", "Carnivore"), "marking_stamp": 1,
+               "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "added",
         json!({"place": "Forest", "id": "11", "label": label("Trout"),
-               "keys": keys_json("Trout", "Fish", "Carnivore"), "marking_version": 2, "running": false}),
+               "keys": keys_json("Trout", "Fish", "Carnivore"), "marking_stamp": 2,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(drawn(&mut app).contains(&(FOREST, "Owl".into())));
@@ -535,7 +538,7 @@ fn tokens_that_arrive_or_change_are_judged_as_they_come() {
         &handle,
         "mutated",
         json!({"place": "Wetland", "id": "3", "keys": keys_json("Heron", "Reptile", "Carnivore"),
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(!drawn(&mut app).contains(&(WETLAND, "Heron".into())));
@@ -545,7 +548,7 @@ fn tokens_that_arrive_or_change_are_judged_as_they_come() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Forest", "id": "11", "marking_version": 4, "running": false}),
+        json!({"place": "Forest", "id": "11", "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(app.world().resource::<HiddenTokens>().total(), 7);
@@ -667,7 +670,7 @@ fn a_hidden_token_cannot_be_selected_and_one_that_becomes_hidden_is_deselected()
     notify(
         &handle,
         "removed",
-        json!({"place": "Forest", "id": "0", "marking_version": 1, "running": false}),
+        json!({"place": "Forest", "id": "0", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(*app.world().resource::<Selection>(), robin);
@@ -716,7 +719,7 @@ fn distinct_comes_from_the_mirror_and_from_the_process_when_it_knows_less() {
     respond(
         &handle,
         &asked[2].0,
-        json!({"marking_version": 0, "key": "diet",
+        json!({"marking_stamp": 0, "key": "diet",
                "values": ["Insectivore", "Omnivore", "Carnivore", "Herbivore"]}),
     );
     update(&mut app);
@@ -740,7 +743,8 @@ fn distinct_comes_from_the_mirror_and_from_the_process_when_it_knows_less() {
         &handle,
         "added",
         json!({"place": "Reef", "id": "20", "label": label("Coral"),
-               "keys": keys_json("Coral", "Fish", "Filter feeder"), "marking_version": 1, "running": false}),
+               "keys": keys_json("Coral", "Fish", "Filter feeder"), "marking_stamp": 1,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -778,7 +782,7 @@ fn a_query_is_sent_with_names_and_read_in_ids() {
     respond(
         &handle,
         &id,
-        json!({"marking_version": 0, "count": 3, "matches": [
+        json!({"marking_stamp": 0, "count": 3, "matches": [
             {"place": "Forest", "token": species_token(1),
              "json": {"name": "Fox", "class": "Mammal"}},
             {"place": "Tundra", "token": species_token(7)},
@@ -1168,7 +1172,7 @@ fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
     notify(
         &handle,
         "hidden",
-        json!({"kind": "added", "place": "Forest", "marking_version": 1, "running": false}),
+        json!({"kind": "added", "place": "Forest", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.version()), 1);
@@ -1184,7 +1188,7 @@ fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Forest", "id": "1", "marking_version": 2, "running": false}),
+        json!({"place": "Forest", "id": "1", "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let requests = take_requests(&handle);
@@ -1207,14 +1211,14 @@ fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
     notify(
         &handle,
         "launched",
-        json!({"firing": 1, "transition": "Migrate", "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [], "marking_version": 3,
-               "running": true}),
+        json!({"firing": 1, "transition": "Migrate", "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [], "marking_stamp": 3,
+               "running": true, "running_stamp": 1}),
     );
     notify(
         &handle,
         "landed",
         json!({"firing": 1, "transition": "Migrate", "produced": [], "duration_ms": 0.1,
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let requests = take_requests(&handle);

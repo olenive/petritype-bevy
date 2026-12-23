@@ -104,7 +104,7 @@ const ENDED: &str = "the transport has ended";
 /// response (protocol §3), and the mirror and the stepper depend on it
 /// (DESIGN §5). Over HTTP the answer can overtake the stream, so the answer
 /// to `step`, `start`, `stop`, `reset`, `inject`, `switch_on` or
-/// `switch_off` is held back when its `marking_version` is above two
+/// `switch_off` is held back when its `marking_stamp` is above two
 /// baselines: the version of the net's latest event on the stream, and the
 /// version of the latest answer handed over that carried one (a
 /// `get_state` answer among them). Versions are per net (protocol §12.3),

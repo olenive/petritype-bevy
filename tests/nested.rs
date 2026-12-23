@@ -76,7 +76,7 @@ fn city(aboard: usize, waiting: usize) -> Value {
         .collect();
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "transit", "generation": 1,
-        "marking_version": OUTER, "running": false,
+        "marking_stamp": OUTER, "running": false, "running_stamp": 0,
         "topology": {
             "places": [
                 {"name": "Depot", "type_name": "transit::Vehicle", "serializable": true,
@@ -131,7 +131,7 @@ fn cabin(door: u64) -> Value {
         .collect();
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
-        "marking_version": INNER, "running": false,
+        "marking_stamp": INNER, "running": false, "running_stamp": 0,
         "path": path("Depot", BUS), "nested_id": CABIN, "template": "Cabin",
         "topology": {
             "places": [
@@ -192,7 +192,7 @@ fn nested(handle: &ScriptedHandle, nested_id: &str, path: &Value, method: &str, 
         "nested",
         json!({"path": path, "nested_id": nested_id,
                "event": {"method": method, "params": params},
-               "marking_version": OUTER, "running": false}),
+               "marking_stamp": OUTER, "running": false, "running_stamp": 0}),
     );
 }
 
@@ -203,7 +203,7 @@ fn sit_launched(firing: u64, passenger: &str, version: u64) -> (&'static str, Va
         "launched",
         json!({"firing": firing, "transition": "Sit",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": passenger, "does": "take"}],
-               "marking_version": version, "running": false}),
+               "marking_stamp": version, "running": false, "running_stamp": 0}),
     )
 }
 
@@ -214,7 +214,7 @@ fn sit_landed(firing: u64, seated: &str, label: &str, version: u64) -> (&'static
         "landed",
         json!({"firing": firing, "transition": "Sit",
                "produced": [{"arc": "seats", "place": "Seats", "id": seated, "label": label}],
-               "duration_ms": 0.1, "marking_version": version, "running": false}),
+               "duration_ms": 0.1, "marking_stamp": version, "running": false, "running_stamp": 0}),
     )
 }
 
@@ -313,7 +313,8 @@ fn a_token_that_holds_nets_carries_the_count_of_the_tokens_inside() {
 fn a_nested_event_moves_the_count_and_not_the_version() {
     let (mut app, handle) = live_city(2, 3);
     let epoch_before = epoch(&app);
-    let inner = |version: u64| json!({"marking_version": version, "running": false});
+    let inner =
+        |version: u64| json!({"marking_stamp": version, "running": false, "running_stamp": 0});
     let p = path("Depot", BUS);
 
     // `Board Depot` as the runner writes it: the passenger and the bus
@@ -325,7 +326,7 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
         json!({"firing": 1, "transition": "Board Depot",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2", "does": "take"},
                           {"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
-               "marking_version": OUTER + 1, "running": false}),
+               "marking_stamp": OUTER + 1, "running": false, "running_stamp": 0}),
     );
     let mut added = inner(1);
     added["place"] = json!("Door");
@@ -337,7 +338,7 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
         "landed",
         json!({"firing": 1, "transition": "Board Depot",
                "produced": [{"arc": "vehicle", "place": "Depot", "id": "1", "label": bus_label()}],
-               "duration_ms": 0.1, "marking_version": OUTER + 2, "running": false}),
+               "duration_ms": 0.1, "marking_stamp": OUTER + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(count_inside(&mut app, token(BUS)), Some(3));
@@ -393,7 +394,7 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
         "enabled",
         json!({"transitions": {"Sit": {"enabling_degree": 0, "waiting_for_free_token": false,
                                        "firable": false, "waiting_for_thread": false}},
-               "marking_version": 7, "running": false}),
+               "marking_stamp": 7, "running": false, "running_stamp": 0}),
     );
     let mut elsewhere = inner(1);
     elsewhere["place"] = json!("Door");
@@ -420,7 +421,7 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
         "launched",
         json!({"firing": 1, "transition": "Depart Depot",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
-               "marking_version": OUTER + 1, "running": false}),
+               "marking_stamp": OUTER + 1, "running": false, "running_stamp": 0}),
     );
     nested(
         &handle,
@@ -428,7 +429,7 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
         &path("In Transit", 9),
         "added",
         json!({"place": "Announcements", "id": "7", "label": "\"Leaving Depot\"",
-               "marking_version": INNER + 1, "running": false}),
+               "marking_stamp": INNER + 1, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
@@ -436,7 +437,7 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
         json!({"firing": 1, "transition": "Depart Depot",
                "produced": [{"arc": "in_transit", "place": "In Transit", "id": "9",
                              "label": bus_label()}],
-               "duration_ms": 0.2, "marking_version": OUTER + 2, "running": false}),
+               "duration_ms": 0.2, "marking_stamp": OUTER + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -455,7 +456,7 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
         &path("In Transit", 9),
         "added",
         json!({"place": "Announcements", "id": "8", "label": "\"Next: Central\"",
-               "marking_version": INNER + 2, "running": false}),
+               "marking_stamp": INNER + 2, "running": false, "running_stamp": 0}),
     );
     respond(
         &handle,
@@ -471,8 +472,8 @@ fn a_token_put_into_a_nested_place_is_read_for_its_nets() {
         CABIN,
         &path("In Transit", 9),
         "removed",
-        json!({"place": "Announcements", "id": "8", "marking_version": INNER + 3,
-               "running": false}),
+        json!({"place": "Announcements", "id": "8", "marking_stamp": INNER + 3,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(count_inside(&mut app, token(9)), Some(3));
@@ -498,14 +499,14 @@ fn a_token_a_failed_firing_puts_back_is_not_read_again() {
         "launched",
         json!({"firing": 1, "transition": "Depart Depot",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "vehicle", "place": "Depot", "id": "1", "does": "take"}],
-               "marking_version": OUTER + 1, "running": false}),
+               "marking_stamp": OUTER + 1, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "failed",
         json!({"firing": 1, "transition": "Depart Depot", "kind": "transition_function", "error": "no",
                "put_back": [{"arc": "vehicle", "place": "Depot", "id": "1"}],
-               "marking_version": OUTER + 2, "running": false}),
+               "marking_stamp": OUTER + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(count_inside(&mut app, token(BUS)), before, "as it was");
@@ -539,13 +540,13 @@ fn descend_reads_the_inner_net_by_its_nested_id_and_rebuilds_the_view() {
         &handle,
         "launched",
         json!({"firing": 1, "transition": "Board Depot", "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [],
-               "marking_version": OUTER + 1, "running": false}),
+               "marking_stamp": OUTER + 1, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "landed",
         json!({"firing": 1, "transition": "Board Depot", "produced": [],
-               "duration_ms": 0.1, "marking_version": OUTER + 2, "running": false}),
+               "duration_ms": 0.1, "marking_stamp": OUTER + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(epoch(&app), outer_epoch);
@@ -766,14 +767,14 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
         json!({"firing": 1, "transition": "Board Depot",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Platform@Depot", "id": "2",
                            "does": "take"}],
-               "marking_version": OUTER + 1, "running": false}),
+               "marking_stamp": OUTER + 1, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "enabled",
         json!({"transitions": {"Board Depot": {"enabling_degree": 1,
                                                "waiting_for_free_token": false, "firable": true, "waiting_for_thread": false}},
-               "marking_version": OUTER + 1, "running": false}),
+               "marking_stamp": OUTER + 1, "running": false, "running_stamp": 0}),
     );
     // Another cabin's: ignored.
     for (method, params) in [
@@ -797,7 +798,7 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
         "enabled",
         json!({"transitions": {"Sit": {"enabling_degree": 1, "waiting_for_free_token": false,
                                        "firable": true, "waiting_for_thread": false}},
-               "marking_version": INNER + 2, "running": false}),
+               "marking_stamp": INNER + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(tokens_of(&mut app, DOOR), [token(2), token(3)]);
@@ -871,7 +872,7 @@ fn a_gap_in_the_inner_version_reads_the_inner_net_again() {
     let (id, params) = one_request(&handle, "get_state");
     assert_eq!(params, json!({"nested_id": CABIN}));
     let mut fresh = cabin(2);
-    fresh["marking_version"] = json!(INNER + 2);
+    fresh["marking_stamp"] = json!(INNER + 2);
     respond(&handle, &id, fresh);
     update(&mut app);
     assert_eq!(phase(&app), Phase::Live);
@@ -896,7 +897,7 @@ fn a_place_of_the_inner_net_is_paged_with_its_nested_id() {
         "launched",
         json!({"firing": 1, "transition": "Sit",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": "4", "does": "take"}],
-               "marking_version": INNER + 1, "running": false}),
+               "marking_stamp": INNER + 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (_, params) = one_request(&handle, "get_place_tokens");
@@ -969,7 +970,8 @@ fn an_inner_net_that_is_gone_sends_the_view_back_up() {
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": OUTER, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": OUTER,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(remote(&app).address().is_none());
@@ -1017,7 +1019,7 @@ fn fire_and_reset_while_descended_still_go_to_the_outer_net() {
                             "nested_id": CABIN, "status": "landed",
                             "produced": [{"arc": "seats", "place": "Seats", "id": "4",
                                           "label": "\"P1\""}]}],
-               "marking_version": OUTER, "running": false}),
+               "marking_stamp": OUTER, "running": false, "running_stamp": 0}),
     );
     for _ in 0..4 {
         update(&mut app);
@@ -1126,7 +1128,7 @@ fn a_projected_inner_net_is_cleared_by_its_nested_id_when_the_canvas_leaves_it()
         .map(|(_, method, params)| (method.as_str(), params))
         .collect();
     assert_eq!(sent, [("set_filter", &json!({"nested_id": CABIN}))]);
-    respond(&handle, &requests[0].0, json!({"marking_version": INNER}));
+    respond(&handle, &requests[0].0, json!({"marking_stamp": INNER}));
     update(&mut app);
     assert!(!remote(&app).is_projected());
 
@@ -1235,7 +1237,7 @@ fn deck(door: u64) -> Value {
         .collect();
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "deck", "generation": 1,
-        "marking_version": DECK_VERSION, "running": false,
+        "marking_stamp": DECK_VERSION, "running": false, "running_stamp": 0,
         "path": deck_path(), "nested_id": DECK, "template": "Deck",
         "topology": {
             "places": [
@@ -1329,7 +1331,7 @@ fn nested_of(place: PlaceId) -> &'static str {
 }
 
 /// The version of an inner view's net.
-fn inner_version(app: &App, view: InnerViewId) -> Option<u64> {
+fn inner_stamp(app: &App, view: InnerViewId) -> Option<u64> {
     remote(app).inner_net_view(view).map(|net| net.version())
 }
 
@@ -1393,7 +1395,7 @@ fn board(handle: &ScriptedHandle, firing: u64, outer: u64, inner: u64, passenger
                            "id": passenger.to_string(), "does": "take"},
                           {"arc": "vehicle", "place": "Depot", "id": BUS.to_string(),
                            "does": "take"}],
-               "marking_version": outer + 1, "running": false}),
+               "marking_stamp": outer + 1, "running": false, "running_stamp": 0}),
     );
     held(handle, "Depot", Some((firing, "Board Depot")), inner);
     nested(
@@ -1402,7 +1404,7 @@ fn board(handle: &ScriptedHandle, firing: u64, outer: u64, inner: u64, passenger
         &path("Depot", BUS),
         "added",
         json!({"place": "Door", "id": "50", "label": "\"Dan\"", "firing": firing,
-               "marking_version": inner + 1, "running": false}),
+               "marking_stamp": inner + 1, "running": false, "running_stamp": 0}),
     );
     notify(
         handle,
@@ -1410,7 +1412,7 @@ fn board(handle: &ScriptedHandle, firing: u64, outer: u64, inner: u64, passenger
         json!({"firing": firing, "transition": "Board Depot",
                "produced": [{"arc": "vehicle", "place": "Depot", "id": BUS.to_string(),
                              "label": bus_label()}],
-               "duration_ms": 0.1, "marking_version": outer + 2, "running": false}),
+               "duration_ms": 0.1, "marking_stamp": outer + 2, "running": false, "running_stamp": 0}),
     );
     held(handle, "Depot", None, inner + 2);
 }
@@ -1427,7 +1429,7 @@ fn held(handle: &ScriptedHandle, place: &str, holder: Option<(u64, &str)>, versi
         CABIN,
         &path(place, BUS),
         "held",
-        json!({"held_by": held_by, "marking_version": version, "running": false}),
+        json!({"held_by": held_by, "marking_stamp": version, "running": false, "running_stamp": 0}),
     );
 }
 
@@ -1455,7 +1457,7 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
         "launched",
         json!({"firing": 1, "transition": "Go Below",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": "1", "does": "take"}],
-               "marking_version": DECK_VERSION + 1, "running": false}),
+               "marking_stamp": DECK_VERSION + 1, "running": false, "running_stamp": 0}),
     );
     nested(
         &handle,
@@ -1465,12 +1467,12 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
         json!({"firing": 1, "transition": "Go Below",
                "produced": [{"arc": "lower_deck", "place": "Lower Deck", "id": "4",
                              "label": "\"F1\""}],
-               "duration_ms": 0.1, "marking_version": DECK_VERSION + 2, "running": false}),
+               "duration_ms": 0.1, "marking_stamp": DECK_VERSION + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.version()), OUTER + 2);
-    assert_eq!(inner_version(&app, cabin_view), Some(INNER + 3));
-    assert_eq!(inner_version(&app, deck_view), Some(DECK_VERSION + 2));
+    assert_eq!(inner_stamp(&app, cabin_view), Some(INNER + 3));
+    assert_eq!(inner_stamp(&app, deck_view), Some(DECK_VERSION + 2));
     assert!(view_tokens(&app, cabin_view).contains(&token(50)));
     assert!(view_tokens(&app, deck_view).contains(&token(4)));
     assert!(!view_tokens(&app, deck_view).contains(&token(1)));
@@ -1491,7 +1493,7 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
         &deck_path(),
         "added",
         json!({"place": "Door", "id": "8", "label": "\"F8\"",
-               "marking_version": DECK_VERSION + 5, "running": false}),
+               "marking_stamp": DECK_VERSION + 5, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, params) = one_request(&handle, "get_state");
@@ -1501,10 +1503,10 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
         Some(InnerStatus::Live)
     );
     let mut fresh = deck(1);
-    fresh["marking_version"] = json!(DECK_VERSION + 5);
+    fresh["marking_stamp"] = json!(DECK_VERSION + 5);
     respond(&handle, &id, fresh);
     update(&mut app);
-    assert_eq!(inner_version(&app, deck_view), Some(DECK_VERSION + 5));
+    assert_eq!(inner_stamp(&app, deck_view), Some(DECK_VERSION + 5));
     assert_eq!(epoch(&app), outer_epoch);
 
     // A second open of the cabin holds the view already open: no request,
@@ -1576,7 +1578,7 @@ fn an_inner_view_closes_when_its_net_is_gone_and_its_panel_and_window_fall_back(
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": 0, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -1597,8 +1599,8 @@ fn an_inner_view_closes_when_its_net_is_gone_and_its_panel_and_window_fall_back(
     notify(
         &handle,
         "removed",
-        json!({"place": "Depot", "id": BUS.to_string(), "marking_version": OUTER + 1,
-               "running": false}),
+        json!({"place": "Depot", "id": BUS.to_string(), "marking_stamp": OUTER + 1,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     update(&mut app);
@@ -1626,7 +1628,7 @@ fn an_inner_view_closes_when_its_net_is_gone_and_its_panel_and_window_fall_back(
         json!({"firing": 1, "transition": "Depart Depot",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "vehicle", "place": "Depot", "id": BUS.to_string(),
                            "does": "take"}],
-               "marking_version": OUTER + 1, "running": false}),
+               "marking_stamp": OUTER + 1, "running": false, "running_stamp": 0}),
     );
     held(&handle, "Depot", Some((1, "Depart Depot")), INNER + 1);
     update(&mut app);
@@ -1635,7 +1637,7 @@ fn an_inner_view_closes_when_its_net_is_gone_and_its_panel_and_window_fall_back(
         &handle,
         "landed",
         json!({"firing": 1, "transition": "Depart Depot", "produced": [], "duration_ms": 0.2,
-               "marking_version": OUTER + 2, "running": false}),
+               "marking_stamp": OUTER + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, params) = one_request(&handle, "get_state");
@@ -1660,7 +1662,7 @@ fn a_token_taken_and_put_back_keeps_its_view() {
         json!({"firing": 1, "transition": "Depart Depot",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "vehicle", "place": "Depot", "id": BUS.to_string(),
                            "does": "take"}],
-               "marking_version": OUTER + 1, "running": false}),
+               "marking_stamp": OUTER + 1, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
@@ -1668,7 +1670,7 @@ fn a_token_taken_and_put_back_keeps_its_view() {
         json!({"firing": 1, "transition": "Depart Depot",
                "produced": [{"arc": "in_transit", "place": "In Transit", "id": "9",
                              "label": bus_label()}],
-               "duration_ms": 0.2, "marking_version": OUTER + 2, "running": false}),
+               "duration_ms": 0.2, "marking_stamp": OUTER + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let requests = take_requests(&handle);
@@ -1725,7 +1727,7 @@ fn a_transition_in_a_pane_is_drawn_enabled_while_it_is_firable() {
         "enabled",
         json!({"transitions": {"Sit": {"enabling_degree": 1, "waiting_for_free_token": false,
                                        "firable": false, "waiting_for_thread": false}},
-               "marking_version": INNER, "running": false}),
+               "marking_stamp": INNER, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(drawn(&app), Some(TransitionState::Waiting), "held back");
@@ -1897,7 +1899,7 @@ fn a_peek_is_read_once_and_again_only_when_its_net_moves() {
     respond(&handle, &peek_id, cabin(3));
     update(&mut app);
     let peek = remote(&app).peek_answer(CABIN).cloned().expect("answered");
-    assert_eq!(peek.marking_version, INNER);
+    assert_eq!(peek.marking_stamp, INNER);
     assert_eq!(
         peek.places,
         [
@@ -1926,7 +1928,7 @@ fn a_peek_is_read_once_and_again_only_when_its_net_moves() {
             &path("Depot", BUS),
             "added",
             json!({"place": "Door", "id": (version + 10).to_string(), "label": "\"x\"",
-                   "marking_version": version, "running": false}),
+                   "marking_stamp": version, "running": false, "running_stamp": 0}),
         );
         update(&mut app);
     }
@@ -1934,7 +1936,7 @@ fn a_peek_is_read_once_and_again_only_when_its_net_moves() {
     let (id, params) = one_request(&handle, "get_state");
     assert_eq!(params, json!({"nested_id": CABIN, "token_limit": 0}));
     let mut later = cabin(5);
-    later["marking_version"] = json!(INNER + 2);
+    later["marking_stamp"] = json!(INNER + 2);
     respond(&handle, &id, later);
     update(&mut app);
     assert!(remote(&app).peek_is_current(CABIN));
@@ -2000,8 +2002,8 @@ fn the_window_registry_opens_focuses_and_closes_on_gone() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Harbour", "id": FERRY.to_string(), "marking_version": OUTER + 1,
-               "running": false}),
+        json!({"place": "Harbour", "id": FERRY.to_string(), "marking_stamp": OUTER + 1,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     update(&mut app);
@@ -2123,7 +2125,7 @@ fn a_firing_told_at_once_claims_what_it_did_inside_and_an_inject_is_from_outside
         json!({"firings": [{"firing": 1, "transition": "Board Depot", "status": "landed",
                             "produced": [{"arc": "vehicle", "place": "Depot",
                                           "id": BUS.to_string(), "label": bus_label()}]}],
-               "marking_version": OUTER + 2, "running": false}),
+               "marking_stamp": OUTER + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let touch = remote(&app).outer_touch(view).expect("touched").clone();
@@ -2142,13 +2144,13 @@ fn a_firing_told_at_once_claims_what_it_did_inside_and_an_inject_is_from_outside
         CABIN,
         &path("Depot", BUS),
         "added",
-        json!({"place": "Door", "id": "51", "label": "\"Hal\"", "marking_version": INNER + 4,
-               "running": false}),
+        json!({"place": "Door", "id": "51", "label": "\"Hal\"", "marking_stamp": INNER + 4,
+               "running": false, "running_stamp": 0}),
     );
     respond(
         &handle,
         "998",
-        json!({"status": "injected", "id": "51", "marking_version": INNER + 4}),
+        json!({"status": "injected", "id": "51", "marking_stamp": INNER + 4}),
     );
     update(&mut app);
     let touch = remote(&app).outer_touch(view).expect("touched").clone();
@@ -2814,7 +2816,7 @@ fn luggage(bags: u64) -> Value {
         .collect();
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "luggage", "generation": 1,
-        "marking_version": 2, "running": false,
+        "marking_stamp": 2, "running": false, "running_stamp": 0,
         "path": luggage_path(), "nested_id": LUGGAGE, "template": "Luggage",
         "topology": {"places": [{"name": "Bags", "type_name": null, "serializable": false}],
                      "transitions": [], "arcs": [], "tie_break": "first_declared"},
@@ -2871,12 +2873,12 @@ fn the_canvas_descends_two_levels_and_follows_the_deeper_net_by_its_nested_id() 
         LUGGAGE,
         &luggage_path(),
         "added",
-        json!({"place": "Bags", "id": "3", "label": "\"Bag 3\"", "marking_version": 3,
-               "running": false}),
+        json!({"place": "Bags", "id": "3", "label": "\"Bag 3\"", "marking_stamp": 3,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(token_entities(&mut app).len(), 3);
-    assert_eq!(remote(&app).marking_version(), 3);
+    assert_eq!(remote(&app).marking_stamp(), 3);
     let rack_count = remote(&app)
         .inner_net_view(cabin_view)
         .and_then(|net| net.inner_count(RACKS, token(RACK)));
@@ -2935,8 +2937,8 @@ fn a_child_view_closes_with_its_parent() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Depot", "id": BUS.to_string(), "marking_version": OUTER + 1,
-               "running": false}),
+        json!({"place": "Depot", "id": BUS.to_string(), "marking_stamp": OUTER + 1,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     update(&mut app);
@@ -2980,8 +2982,8 @@ fn a_child_view_closes_when_its_own_token_goes() {
         CABIN,
         &path("Depot", BUS),
         "removed",
-        json!({"place": "Racks", "id": RACK.to_string(), "marking_version": INNER + 1,
-               "running": false}),
+        json!({"place": "Racks", "id": RACK.to_string(), "marking_stamp": INNER + 1,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -3315,7 +3317,7 @@ fn launch_bus(handle: &ScriptedHandle, depart: bool) {
         handle,
         "launched",
         json!({"firing": 1, "transition": transition, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": tokens,
-               "marking_version": OUTER + 1, "running": false}),
+               "marking_stamp": OUTER + 1, "running": false, "running_stamp": 0}),
     );
     held(handle, "Depot", Some((1, transition)), INNER + 1);
 }
@@ -3337,14 +3339,14 @@ fn land_bus(handle: &ScriptedHandle, depart: bool) {
         &path("Depot", BUS),
         "added",
         json!({"place": inside, "id": "50", "label": "\"Dan\"", "firing": 1,
-               "marking_version": INNER + 2, "running": false}),
+               "marking_stamp": INNER + 2, "running": false, "running_stamp": 0}),
     );
     notify(
         handle,
         "landed",
         json!({"firing": 1, "transition": transition,
                "produced": [{"arc": arc, "place": to, "id": "1", "label": bus_label()}],
-               "duration_ms": 0.1, "marking_version": OUTER + 2, "running": false}),
+               "duration_ms": 0.1, "marking_stamp": OUTER + 2, "running": false, "running_stamp": 0}),
     );
     held(handle, to, None, INNER + 3);
 }

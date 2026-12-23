@@ -1408,7 +1408,7 @@ impl LocalViews {
             // so to whoever draws it.
             let stamp = view.net.mirror.enabled_stamp + 1;
             view.net.mirror = Mirror::from_local(inner, &view.name);
-            view.net.mirror.marking_version = version;
+            view.net.mirror.marking_stamp = version;
             view.net.mirror.enabled_stamp = stamp;
             view.net.mirror.events = events;
             view.read_at = version;
@@ -1697,7 +1697,7 @@ mod tests {
         );
         gate.wait();
         returned.recv().expect("the function returns");
-        net.catch_up();
+        net.catch_up().expect("nothing is due");
         assert!(net.abandoned().is_empty(), "returned");
         assert_eq!(seen(&mut views, &mut net), (0, true, 0), "free");
     }

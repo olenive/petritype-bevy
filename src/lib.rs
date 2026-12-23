@@ -436,6 +436,8 @@ mod clock_rate;
 mod controls;
 mod convert;
 mod dividers;
+#[cfg(test)]
+mod failing_key_tests;
 mod filter;
 mod filter_bar;
 mod groups;
