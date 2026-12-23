@@ -2449,7 +2449,8 @@ pub(crate) struct Waiting {
     #[serde(default, rename = "use")]
     pub(crate) token_use: Option<String>,
     /// For a free token and a net held still, the firing that holds the
-    /// token.
+    /// token; for the clock, the firing that holds the net something has
+    /// come due in, absent where none does.
     #[serde(default)]
     pub(crate) holder: Option<WaitingHolder>,
 }
@@ -2467,7 +2468,8 @@ pub(crate) struct WaitingToken {
     pub(crate) id: String,
 }
 
-/// The firing that holds a token a wait names (protocol §5 `waiting`):
+/// The firing that holds a token a wait names, or the net something due is
+/// in (protocol §5 `waiting`):
 /// `{firing?, transition, path?, nested_id?, state}`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct WaitingHolder {
@@ -7916,6 +7918,9 @@ mod tests {
             json!({"kind": "clock", "words": "w", "at": "2026-12-08T11:00:00.000Z",
                    "what": "deadline", "firing": 2, "transition": "Charge",
                    "switched_off": true}),
+            json!({"kind": "clock", "words": "w", "at": "2026-12-08T09:00:00.000Z",
+                   "what": "fire", "transition": "Ring", "switched_off": false,
+                   "holder": holder}),
             json!({"kind": "switch", "words": "w", "firing": 2, "transition": "Charge"}),
             json!({"kind": "free_token", "words": "w", "transition": "Change",
                    "token": {"place": "Light", "id": "0"}, "use": "take", "holder": holder}),
@@ -7963,7 +7968,11 @@ mod tests {
             let mut pointers: Vec<String> = Vec::new();
             let object = whole.as_object().expect("a wait");
             for (field, value) in object {
-                if field != "clock" {
+                // A clock wait's holder is there only where a firing holds
+                // the net.
+                let may_be_left_out =
+                    field == "clock" || (field == "holder" && object["kind"] == "clock");
+                if !may_be_left_out {
                     pointers.push(format!("/{field}"));
                 }
                 if let Some(inner) = value.as_object() {
@@ -8020,7 +8029,7 @@ mod tests {
             "a launch with nothing beside it"
         );
         // A field of the wrong kind does not read.
-        let mut odd = whole_waits().remove(4);
+        let mut odd = whole_waits().remove(5);
         odd["firing"] = json!("two");
         assert!(state_with(&odd).is_err(), "a firing is a number");
     }
@@ -8044,7 +8053,7 @@ mod tests {
             let line = json!({"method": "execution_stopped", "params": params});
             assert_eq!(parse_line(&line.to_string()), None, "skipped");
         }
-        let whole = json!({"reason": "waiting", "waiting": whole_waits().remove(4),
+        let whole = json!({"reason": "waiting", "waiting": whole_waits().remove(5),
                            "marking_stamp": 5, "running": false, "running_stamp": 0});
         assert!(matches!(
             read_notification("execution_stopped", whole),

@@ -182,13 +182,17 @@ pub(crate) enum Told {
         transition: String,
         path: Vec<PathStep>,
     },
-    /// Something is due later on the clock.
+    /// Something is due later on the clock, or has come due and has not
+    /// happened.
     Clock {
         at: LaunchTime,
         what: Due,
         transition: String,
         path: Vec<PathStep>,
         switched_off: bool,
+        /// The firing that holds the net it is due in, for what has come
+        /// due and waits until that firing lets go.
+        holder: Option<HolderTold>,
     },
     /// A firing between tries waits for its transition to be switched on.
     Switch {
@@ -243,7 +247,8 @@ pub(crate) enum Use {
     AtPlace,
 }
 
-/// The firing that holds a token a wait names.
+/// The firing that holds a token a wait names, or the net something due is
+/// in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HolderTold {
     firing: Option<u64>,
@@ -252,7 +257,7 @@ pub(crate) struct HolderTold {
     state: Holds,
 }
 
-/// How that firing holds the token.
+/// How that firing holds the token or the net.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Holds {
     Reads,
@@ -287,6 +292,10 @@ impl Told {
                 transition: transition()?,
                 path,
                 switched_off: waiting.switched_off?,
+                holder: match &waiting.holder {
+                    Some(holder) => Some(wire_holder(holder)?),
+                    None => None,
+                },
             },
             "switch" => Told::Switch {
                 firing: waiting.firing?,
@@ -360,6 +369,10 @@ impl Told {
                 transition: clock.name.clone(),
                 path: way(&clock.path)?,
                 switched_off: clock.switched_off,
+                holder: match &clock.holder {
+                    Some(each) => Some(holder(each)?),
+                    None => None,
+                },
             },
             petritype::Waiting::Switch(switch) => Told::Switch {
                 firing: switch.firing.get(),
@@ -389,8 +402,9 @@ impl Told {
     /// written against `reading`, the net's clock's reading, as the viewer
     /// writes one; where it is comes last, so that a cut drops it first.
     /// An instant at or before the reading, what a run given an instant
-    /// could not bring about, is said as due since then, as the library
-    /// says it.
+    /// could not bring about or what is due in a net a firing holds, is said
+    /// as due since then, as the library says it, and the firing that holds
+    /// the net after it.
     pub(crate) fn line(&self, reading: LaunchTime) -> Marked {
         match self {
             Told::Launch {
@@ -407,6 +421,7 @@ impl Told {
                 transition,
                 path,
                 switched_off,
+                holder,
             } => {
                 let when = crate::clock::instant_words(*at, reading);
                 let past = *at <= reading;
@@ -459,7 +474,8 @@ impl Told {
                         }
                     }
                 };
-                line.then(where_said(path))
+                line.then(holder.as_ref().map(net_held_said).unwrap_or_default())
+                    .then(where_said(path))
             }
             Told::Switch {
                 firing,
@@ -626,6 +642,28 @@ fn holder_said(holder: &HolderTold, here: &[PathStep]) -> Marked {
         line.plain(" in the outer net")
     } else {
         line.then(in_net(&holder.path))
+    }
+}
+
+/// The firing that holds the net something due is in, after it: `, its net
+/// held by firing 4 of Move`, whether it reads or took the token that carries
+/// the net or has an arc on a port of it; `, reserved` for one not in flight;
+/// or its function, abandoned. Its own net is said where it is not the net
+/// asked.
+fn net_held_said(holder: &HolderTold) -> Marked {
+    let firing = firing_of(holder.firing, &holder.transition);
+    let line = Marked::of_plain(", its net held by ");
+    match holder.state {
+        Holds::Keeps => line
+            .plain("the abandoned function of ")
+            .then(firing)
+            .then(in_net(&holder.path)),
+        Holds::Reserved => line
+            .then(firing)
+            .then(in_net(&holder.path))
+            .plain(", ")
+            .term("reserved"),
+        Holds::Reads | Holds::InFlight => line.then(firing).then(in_net(&holder.path)),
     }
 }
 
@@ -1267,6 +1305,7 @@ mod tests {
                 transition: "Carried".into(),
                 path: path.clone(),
                 switched_off: false,
+                holder: None,
             }
             .line(reading)
         };
@@ -1313,6 +1352,59 @@ mod tests {
             "the clock: firing 3 of Carried reaches its net-time deadline at 08:00:20 (in \
              Shelf/#0/)"
         );
+    }
+
+    /// Something due in a net a firing holds is said with that firing before
+    /// where it is, the same words whether the firing reads the token that
+    /// carries the net or took it; one reserved says so, and a function
+    /// abandoned is said to hold it. A firing in another net than the one
+    /// asked says where it is.
+    #[test]
+    fn what_is_due_in_a_net_a_firing_holds_is_said_with_that_firing() {
+        use std::time::Duration;
+        let nine = petritype::SystemTime::UNIX_EPOCH + Duration::from_secs(9 * 3600);
+        let line = |state: Holds, path: Vec<PathStep>| {
+            Told::Clock {
+                at: nine,
+                what: Due::Fire,
+                transition: "Charge".into(),
+                path: vec![PathStep::subnet("Yard"), PathStep::token("Bay", "0", "")],
+                switched_off: false,
+                holder: Some(HolderTold {
+                    firing: Some(4),
+                    transition: "Move".into(),
+                    path,
+                    state,
+                }),
+            }
+            .line(nine + Duration::from_secs(60))
+        };
+        let since = "the clock: Charge has been due to fire since 09:00, its net held by ";
+        for (state, held) in [
+            (Holds::Reads, "firing 4 of Move"),
+            (Holds::InFlight, "firing 4 of Move"),
+            (Holds::Reserved, "firing 4 of Move, reserved"),
+            (Holds::Keeps, "the abandoned function of firing 4 of Move"),
+        ] {
+            assert_eq!(
+                line(state, Vec::new()).text(),
+                format!("{since}{held} (in Yard > Bay/#0/)"),
+                "{state:?}"
+            );
+        }
+        let deeper = line(Holds::Reads, vec![PathStep::subnet("Yard")]);
+        assert_eq!(
+            deeper.text(),
+            format!("{since}firing 4 of Move in Yard (in Yard > Bay/#0/)")
+        );
+        let marked = pieces(&deeper);
+        for piece in [
+            ("Charge", Mark::Name),
+            ("firing 4", Mark::Term),
+            ("Move", Mark::Name),
+        ] {
+            assert!(marked.contains(&piece), "{piece:?}: {marked:?}");
+        }
     }
 
     /// A transition that waits for a free token another firing holds is

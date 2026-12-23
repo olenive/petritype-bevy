@@ -156,7 +156,7 @@ fn way_to(net: &Net, id: NetId) -> Option<Vec<&Net>> {
 
 /// The net one step of the library's way down leads to from `net`: a
 /// subnet place's subnet, or the net of that name a token of a place
-/// carries.
+/// carries, one a firing took from there included.
 fn step_into<'a>(net: &'a Net, step: &PathStep) -> Option<&'a Net> {
     match step {
         PathStep::Token {
@@ -164,7 +164,8 @@ fn step_into<'a>(net: &'a Net, step: &PathStep) -> Option<&'a Net> {
             token,
             net: named,
         } => net
-            .nested(*place, *token)?
+            .nested(*place, *token)
+            .or_else(|| net.taken_token(*place, *token)?.nested())?
             .into_iter()
             .find(|(name, _)| name == named)
             .map(|(_, inner)| inner),
@@ -426,19 +427,25 @@ fn holder_nets<'a>(
     }
 }
 
-/// What the net `asked` waits for, in words: the library's, each net inside
-/// that they name named as the wire names it. Only a wait for a free token
-/// names one, the net its holder is in.
+/// What the net `asked` waits for, in words: the library's, each net that
+/// they name named as the wire names it: the net a free token's holder is
+/// in, and the net of a firing that holds the net something is due in.
 pub(crate) fn waiting(asked: &Net, waiting: &Waiting) -> String {
     let words = waiting.words();
-    let Waiting::FreeToken(free) = waiting else {
-        return words.to_owned();
+    let nets = match waiting {
+        Waiting::FreeToken(free) => match &free.holder {
+            Some(holder) => holder_nets(asked, free, holder),
+            None => Vec::new(),
+        },
+        Waiting::Clock(clock) => clock
+            .holder
+            .as_ref()
+            .and_then(|holder| along(asked, holder.path.as_deref()?))
+            .map(|nets| vec![("of ", nets.last().copied().unwrap_or(asked))])
+            .unwrap_or_default(),
+        _ => Vec::new(),
     };
-    let Some(holder) = &free.holder else {
-        return words.to_owned();
-    };
-    // Every net named is below the net asked, so none is the net asked.
-    renamed(words, &holder_nets(asked, free, holder), asked.id())
+    renamed(words, &nets, asked.id())
 }
 
 /// Where a failure's text has a net yet to be named: these two around the

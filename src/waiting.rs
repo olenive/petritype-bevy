@@ -54,8 +54,8 @@ pub(crate) enum WaitReason {
     /// wait: it is not drawn waiting.
     TimingFailed,
     /// Its guard or one of its filters failed as its enabling was worked
-    /// out, which tells it not enabled and holds nothing back: `its guard
-    /// or a filter failed`. Said of a transition drawn idle, as a failed
+    /// out, no binding found before it, which tells it not enabled and holds
+    /// nothing back: `its guard or a filter failed`. Said of a transition drawn idle, as a failed
     /// priority function is.
     EnablingFailed,
 }
@@ -89,6 +89,10 @@ pub(crate) struct NetWaits {
     /// The instant of a wait for the clock, or of the clock beside a
     /// launch; `None` for any other.
     pub(crate) at: Option<LaunchTime>,
+    /// Whether it is for something that has come due in a net a firing
+    /// holds, which is said whatever is in flight: that firing is, as often
+    /// as not.
+    pub(crate) held: bool,
 }
 
 impl NetWaits {
@@ -104,6 +108,7 @@ impl NetWaits {
             words: crate::said::waiting(net, waiting),
             told: Told::of_local(net, waiting),
             at,
+            held: matches!(waiting, petritype::Waiting::Clock(clock) if clock.holder.is_some()),
         }
     }
 
@@ -173,7 +178,8 @@ pub(crate) struct Ready {
     /// wait.
     pub(crate) timing_failed: HashSet<TransitionId>,
     /// The transitions whose guard or a filter failed as their enabling
-    /// was worked out: not enabled, and no wait.
+    /// was worked out: not enabled where no binding was found before it,
+    /// and else enabled as for the bindings found.
     pub(crate) enabling_failed: HashSet<TransitionId>,
 }
 
@@ -227,6 +233,11 @@ impl Ready {
 /// it is not: what the hover and the inspector say of it.
 pub(crate) fn reason(net: &NetView, transition: TransitionId) -> Option<WaitReason> {
     let mut ready = Ready::of(net);
+    // A guard or a filter that failed once a binding was found leaves the
+    // transition enabled (protocol §5.2): what it waits for goes first.
+    if let Some(why) = ready.waiting.remove(&transition) {
+        return Some(why);
+    }
     if ready.enabling_failed.contains(&transition) {
         return Some(WaitReason::EnablingFailed);
     }
@@ -236,7 +247,7 @@ pub(crate) fn reason(net: &NetView, transition: TransitionId) -> Option<WaitReas
     if ready.timing_failed.contains(&transition) {
         return Some(WaitReason::TimingFailed);
     }
-    ready.waiting.remove(&transition)
+    None
 }
 
 #[cfg(test)]
@@ -855,6 +866,25 @@ mod tests {
         );
         remote.pump();
         assert_eq!(reasons(&remote), failing, "told again");
+        // Failed once a binding was found: enabled as for that binding, lit
+        // where it is firable and waiting as any where it is outranked.
+        let mut found = json!({"enabling_degree": 1, "waiting_for_free_token": false,
+                               "firable": true, "waiting_for_thread": false,
+                               "enabling_failed": true});
+        tell(found.clone(), 5);
+        remote.pump();
+        assert_eq!(reasons(&remote).1, Enabled, "lit");
+        assert!(NetView::of_remote(&remote).enabled().contains(&rush));
+        found["firable"] = json!(false);
+        found["outranked_by"] = json!({"transition": "Dismiss", "priority": 1.0});
+        tell(found, 5);
+        remote.pump();
+        let outranked = Some("outranked by Dismiss (priority 1)".to_string());
+        assert_eq!(
+            reasons(&remote),
+            (true, TransitionState::Waiting, outranked),
+            "it waits for what outranks it"
+        );
     }
 
     /// A transition whose guard fails, served by the Rust runner's state

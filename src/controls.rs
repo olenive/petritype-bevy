@@ -2037,21 +2037,26 @@ fn waiting_said(words: &str) -> String {
     truncate(words, WAITING_CHARS)
 }
 
-/// What a net waits for while nothing of its own is in flight, as the
+/// What a net waits for while nothing of its own is in flight, or, whatever
+/// is, for something that has come due in a net a firing holds
+/// ([`NetWaits::held`](crate::waiting::NetWaits::held)), as the
 /// status line says it: `waiting: ` and a line composed from the answer's
 /// fields, cut where long, with its words on the hover
 /// ([`NetWaits::said`](crate::waiting::NetWaits::said)). A net in
 /// process's ([`Net::waiting`](petritype::Net::waiting)) is worked out
-/// again only when what is enabled or due may have changed, or once the
-/// net's clock passes the instant the answer names; a remote net's is what
-/// its wire last told ([`RemoteNet::waiting_at`]).
+/// again only when what is enabled or due may have changed, or as the
+/// net's clock comes to the instant the answer names or anything is next
+/// due; a remote net's is what its wire last told
+/// ([`RemoteNet::waiting_at`]).
 #[derive(Default)]
 struct WaitingWords {
     key: Option<(Epoch, crate::reader::EnabledKey)>,
     said: Option<Said>,
-    /// The instant the answer names, if any
-    /// ([`NetWaits::at`](crate::waiting::NetWaits::at)).
-    named: Option<crate::clock::LaunchTime>,
+    /// The next instant at which the answer may be another: that of the
+    /// answer, if it names one ([`NetWaits::at`](crate::waiting::NetWaits::at)),
+    /// or the next anything is due, whichever is first; none that had come
+    /// as the net was asked.
+    again_at: Option<crate::clock::LaunchTime>,
 }
 
 impl WaitingWords {
@@ -2059,23 +2064,33 @@ impl WaitingWords {
     fn of(&mut self, outer: &NetView) -> Option<&Said> {
         if let Some(remote) = outer.remote() {
             self.key = None;
-            self.named = None;
+            self.again_at = None;
             let now = crate::clock::now();
-            self.said = (outer.in_flight_count() == 0)
-                .then(|| remote.waiting_at(now))
-                .flatten()
+            let idle = outer.in_flight_count() == 0;
+            self.said = remote
+                .waiting_at(now)
+                .filter(|waits| idle || waits.held)
                 .map(|waits| waits.said(outer.reading_at(now), WAITING_CHARS));
             return self.said.as_ref();
         }
         let key = (outer.epoch(), outer.enabled_key());
         // Something in a net inside comes due with no change the key sees.
         let reading = outer.reading();
-        let passed = self.named.is_some_and(|named| reading >= named);
-        if self.key != Some(key) || passed {
-            let waits = (outer.in_flight_count() == 0)
+        let come = self.again_at.is_some_and(|at| reading >= at);
+        if self.key != Some(key) || come {
+            let idle = outer.in_flight_count() == 0;
+            let next_due = outer.clock().and_then(|clock| clock.next_due);
+            // With a firing in flight, only what has come due can wait for
+            // it to let a net go.
+            let waits = (idle || next_due.is_some_and(|due| due <= reading))
                 .then(|| outer.waiting())
-                .flatten();
-            self.named = waits.as_ref().and_then(|waits| waits.at);
+                .flatten()
+                .filter(|waits| idle || waits.held);
+            self.again_at = [waits.as_ref().and_then(|waits| waits.at), next_due]
+                .into_iter()
+                .flatten()
+                .filter(|at| *at > reading)
+                .min();
             self.said = waits.map(|waits| waits.said(reading, WAITING_CHARS));
             self.key = Some(key);
         }
@@ -3514,10 +3529,38 @@ mod tests {
         remote.pump();
         assert_eq!(said(&remote), None, "idle with nothing to wait for");
 
+        // A run that came to its instant on a clock that moves with
+        // something due that it left behind: due since then, though by the
+        // reading carried here it is a moment ahead, until a line may
+        // change it; and so beside `until_reached`, with what is next due.
+        for (stamp, reason) in [(1, "waiting"), (3, "until_reached")] {
+            let ahead = "2126-12-08T11:00:00.000Z";
+            let mut left = clock_wait.clone();
+            left["at"] = json!(ahead);
+            tell(
+                "execution_stopped",
+                json!({"reason": reason, "marking_stamp": 3, "running": false,
+                       "running_stamp": stamp + 1, "next_due": ahead, "waiting": left}),
+            );
+            remote.pump();
+            assert!(said(&remote).is_some(), "{reason}");
+            let a_century_on = crate::clock::now() + Duration::from_secs(101 * 366 * 86_400);
+            assert!(remote.waiting_at(a_century_on).is_some(), "{reason}");
+            let due = remote.clock().and_then(|clock| clock.next_due);
+            assert_eq!(due, crate::clock::parse(ahead), "{reason}");
+            tell(
+                "enabled",
+                json!({"transitions": {}, "marking_stamp": 3, "running": false,
+                       "running_stamp": stamp + 1}),
+            );
+            remote.pump();
+            assert_eq!(said(&remote), None, "{reason}: an `enabled` may change it");
+        }
+
         let launch = "firing 4 of transition \"Board Depot\" waits for a launch";
         tell(
-            "execution_stopped",
-            json!({"reason": "waiting", "marking_stamp": 3, "running": false, "running_stamp": 0,
+            "idle",
+            json!({"idle_since": null, "marking_stamp": 3, "running": false, "running_stamp": 4,
                    "waiting": {"kind": "launch", "words": launch, "firing": 4,
                                "transition": "Board Depot", "clock": clock_wait}}),
         );
@@ -3527,10 +3570,34 @@ mod tests {
             Some("waiting: firing 4 of Board Depot waits for its launch")
         );
         assert_eq!(sentence(&remote), Some(format!("waiting: {launch}")));
-        assert!(
-            remote.waiting_at(a_day_on).is_some(),
-            "a launch, its clock's instant read or not"
+        assert_eq!(
+            remote.waiting_at(a_day_on),
+            None,
+            "what is due beside the launch can then launch"
         );
+        // An `enabled` ends it where something could launch, and no other.
+        let enabled = |degree: u32, firable: bool| {
+            json!({"transitions": {"Board Depot": {"enabling_degree": degree,
+                       "waiting_for_free_token": degree == 0, "firable": firable,
+                       "waiting_for_thread": false}},
+                   "marking_stamp": 3, "running": false, "running_stamp": 4})
+        };
+        for (degree, firable) in [(1, false), (0, true)] {
+            tell("enabled", enabled(degree, firable));
+            remote.pump();
+            assert!(said(&remote).is_some(), "degree {degree}, {firable}");
+        }
+        tell("enabled", enabled(1, true));
+        remote.pump();
+        assert_eq!(said(&remote), None, "Board Depot can launch");
+        tell(
+            "idle",
+            json!({"idle_since": null, "marking_stamp": 3, "running": false, "running_stamp": 4,
+                   "waiting": {"kind": "launch", "words": launch, "firing": 4,
+                               "transition": "Board Depot"}}),
+        );
+        remote.pump();
+        assert!(said(&remote).is_some());
         tell(
             "removed",
             json!({"place": "Platform@Depot", "id": "2", "marking_stamp": 4,
@@ -3600,8 +3667,8 @@ mod tests {
     /// words, which are those of the net in process with `quote` for the
     /// quote around a name, each runtime quoting its own way: the clock, by
     /// the state; advanced and run, the clock again, by the stop; advanced
-    /// and run once more, `Open`'s launch, which the next move of the clock
-    /// leaves standing. `settle` hands the runner's lines to `remote` until
+    /// and run once more, `Open`'s launch, until the clock reads the instant
+    /// of what is due beside it, which can then launch. `settle` hands the runner's lines to `remote` until
     /// what it names holds.
     fn says_what_bakery_waits_for(mut remote: RemoteNet, quote: &str, settle: &mut Settle) {
         use crate::remote::testing::{bakery_net, six};
@@ -3665,7 +3732,9 @@ mod tests {
             .request("advance", serde_json::json!({}))
             .expect("sent");
         settle(&mut remote, "06:40", &reads(minutes(40)));
-        assert_eq!(said(&remote), launch, "a launch, whatever the clock says");
+        assert_eq!(said(&remote), None, "Stir can fire");
+        twin.advance().expect("06:40");
+        assert_eq!(twin.waiting(), None, "as the library says");
     }
 
     /// What hands a runner's lines to a remote net until what it names, the
@@ -3759,6 +3828,219 @@ mod tests {
                 .is_some_and(|words| words.contains("has been due to fire since")),
             "{said:?}"
         );
+    }
+
+    /// A net of `Bay`, whose token carries a till with `Charge` due twenty
+    /// seconds on; `Move` takes the token, its function at `gate`.
+    /// Where there is a `form`, `Sign` takes it, waiting for its launch.
+    fn bay(gate: &crate::gate::Gate, form: bool) -> petritype::Net {
+        use petritype::{Lent, Net, NetBuilder, Stepping, TakeArc, Timing};
+        let mut till = NetBuilder::new();
+        let orders = till.place::<u32>("Orders");
+        till.seed(orders, [7]);
+        till.transition(
+            "Charge",
+            (TakeArc::new(orders).named("order"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .inline()
+        .timing(Timing::after(Duration::from_secs(20)));
+        let mut b = NetBuilder::new();
+        let bay = b.place_nested::<Net>("Bay");
+        b.stepping(bay, Stepping::OuterFirst);
+        let moved = b.place_nested::<Net>("Moved");
+        b.seed(bay, [till.build().expect("a till")]);
+        let held = gate.clone();
+        b.transition(
+            "Move",
+            (TakeArc::new(bay).named("till"),),
+            (moved.named("moved").passing_on("till"),),
+            move |till: Lent<Net>| {
+                held.wait();
+                (till.pass_on(),)
+            },
+        );
+        if form {
+            let forms = b.place::<u32>("Forms");
+            b.seed(forms, [1]);
+            b.transition(
+                "Sign",
+                (TakeArc::new(forms).named("form"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .waits_for_launch();
+        }
+        b.build().expect("a bay")
+    }
+
+    /// Something that comes due in a net a firing holds is said on the
+    /// status line while that firing is in flight, with the firing, the same
+    /// line for the Rust runner's state and for the net in process, each
+    /// one's words on the hover, the net in process naming itself as
+    /// everywhere. On a clock that moves it goes on being said, though its
+    /// instant has passed, until a line changes it.
+    #[test]
+    fn what_is_due_in_a_net_a_firing_holds_is_said_until_a_line_changes_it() {
+        use crate::remote::testing::{EIGHT, live_carrying, stand_at_eight};
+        let line = "waiting: the clock: Charge has been due to fire since 08:00:20, its net held \
+                    by firing 1 of Move (in Bay/#0/)";
+        let gate = crate::gate::Gate::default();
+        let mut words = WaitingWords::default();
+
+        // A firing reserved goes first, and is not said while one is in
+        // flight.
+        let mut signing = bay(&gate, true);
+        stand_at_eight(&mut signing);
+        for _ in 0..2 {
+            signing
+                .fire(None)
+                .expect("launched or reserved")
+                .expect("named");
+        }
+        signing.advance().expect("08:00:20");
+        assert!(matches!(
+            signing.waiting(),
+            Some(petritype::Waiting::Launch(_))
+        ));
+        assert_eq!(
+            WaitingWords::default().of(&NetView::of_local(&signing)),
+            None
+        );
+
+        let mut twin = bay(&gate, false);
+        stand_at_eight(&mut twin);
+        let firing = twin.fire(None).expect("Move launches").expect("named");
+        assert_eq!(words.of(&NetView::of_local(&twin)), None, "nothing due yet");
+        twin.advance().expect("08:00:20");
+        let said = words
+            .of(&NetView::of_local(&twin))
+            .cloned()
+            .expect("said, though Move is in flight");
+        assert_eq!(words.again_at, None, "not worked out again every frame");
+        assert_eq!(said.line.text(), line, "in process");
+        let sentence = said.sentence.expect("the library's words");
+        assert!(
+            sentence.contains(
+                "its net held by firing 1 of transition \"Move\" of the net in process, until it \
+                 lands"
+            ),
+            "{sentence}"
+        );
+
+        let held = gate.clone();
+        let entry = petritype_runner::NetEntry::new("bay", move |_: &petritype_runner::Params| {
+            Ok(bay(&held, false))
+        });
+        let mut remote = live_carrying(vec![entry], "bay");
+        for method in ["fire", "advance", "get_state"] {
+            remote.request(method, serde_json::json!({})).expect("sent");
+            remote.pump();
+        }
+        assert_eq!(NetView::of_remote(&remote).in_flight_count(), 1);
+        let said = WaitingWords::default()
+            .of(&NetView::of_remote(&remote))
+            .cloned()
+            .expect("the state says it");
+        assert_eq!(said.line.text(), line, "the Rust runner's state");
+        assert!(
+            said.sentence
+                .as_deref()
+                .is_some_and(|words| words.contains("of net \"bay\", until it lands")),
+            "{said:?}"
+        );
+
+        // The same state on a clock that moves.
+        let mut state = crate::remote::testing::city(2);
+        let eight = crate::clock::parse(EIGHT).expect("an instant");
+        state["clock"] = serde_json::json!({"kind": "simulated", "now": "2026-12-14T08:00:30.000Z",
+                                            "rate": 1});
+        state["transitions"]["Board Depot"]["in_flight"] = serde_json::json!([
+            {"firing": 4, "launched_at": EIGHT, "tokens": []}
+        ]);
+        state["waiting"] = serde_json::json!({"kind": "clock", "words": "w",
+            "at": "2026-12-14T08:00:20.000Z", "what": "fire", "transition": "Sit",
+            "switched_off": false, "path": cabin_steps(), "nested_id": "7",
+            "holder": {"firing": 4, "transition": "Board Depot", "state": "in_flight"}});
+        let (mut remote, handle) = crate::remote::testing::live_on(state);
+        let said = |remote: &RemoteNet| {
+            WaitingWords::default()
+                .of(&NetView::of_remote(remote))
+                .map(|said| said.line.text())
+        };
+        assert!(NetView::of_remote(&remote).reading() >= eight + Duration::from_secs(30));
+        let line = "waiting: the clock: Sit has been due to fire since 08:00:20, its net held by \
+                    firing 4 of Board Depot (in Depot/#1/cabin)";
+        assert_eq!(said(&remote).as_deref(), Some(line));
+        for _ in 0..3 {
+            remote.pump();
+            assert_eq!(said(&remote).as_deref(), Some(line), "a frame later");
+        }
+        let later = crate::clock::now() + Duration::from_secs(3600);
+        assert!(remote.waiting_at(later).is_some(), "an hour later");
+        handle.push(
+            serde_json::json!({"method": "failed", "params": {
+                "firing": 4, "transition": "Board Depot", "kind": "transition_function",
+                "error": "the doors stuck", "put_back": [], "marking_stamp": 4,
+                "running": false, "running_stamp": 0}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(said(&remote), None, "the firing let go");
+
+        gate.open();
+        twin.wait(&[firing]).expect("Move lands");
+        assert!(
+            words
+                .of(&NetView::of_local(&twin))
+                .is_none_or(|said| !said.line.text().contains("held by")),
+            "in process too"
+        );
+    }
+
+    /// A net in process is asked again as its clock comes to the instant its
+    /// answer names, in a net inside, which no change of the net tells,
+    /// though something has long been due in a passive place's net, which no
+    /// call can bring about.
+    #[test]
+    fn a_wait_named_in_a_net_inside_ends_as_the_clock_comes_to_it() {
+        use petritype::{Clock, Lent, ManualTime, Net, NetBuilder, Stepping, TakeArc, Timing};
+        let start = petritype::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let hand = ManualTime::new(start);
+        let due_in = |name: &'static str, seconds: u64| {
+            let mut b = NetBuilder::new();
+            let bell = b.place::<u32>("Bell");
+            b.seed(bell, [1]);
+            b.transition(
+                name,
+                (TakeArc::new(bell).named("bell"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .timing(Timing::after(Duration::from_secs(seconds)));
+            b.build().expect("a net")
+        };
+        let mut b = NetBuilder::new();
+        b.clock(Clock::simulated(start).rate(1.0).source(hand.clone()));
+        let shelf = b.place_nested::<Net>("Shelf");
+        b.stepping(shelf, Stepping::Passive);
+        b.seed(shelf, [due_in("Never", 20)]);
+        let tills = b.place_nested::<Net>("Tills");
+        b.seed(tills, [due_in("Ring", 40)]);
+        let net = b.build().expect("the net builds");
+        let mut words = WaitingWords::default();
+        let mut said = |net: &petritype::Net| {
+            words
+                .of(&NetView::of_local(net))
+                .map(|said| said.line.text())
+        };
+        hand.move_on(Duration::from_secs(30));
+        let line = said(&net).expect("it waits for Ring");
+        assert!(line.contains("Ring is due to fire at"), "{line}");
+        hand.move_on(Duration::from_secs(11));
+        assert_eq!(net.waiting(), None, "Ring can fire");
+        assert_eq!(said(&net), None);
     }
 
     /// [`says_what_bakery_waits_for`] over the Rust runner's state machine

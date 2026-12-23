@@ -123,10 +123,12 @@ const NET_BUSY: &str = "net_busy";
 
 /// Whether a line may change what the loaded net waits for, as the wire
 /// last told it (protocol §5 `waiting`): a change of any net of the tree, a
-/// reload, and a gap in the stream; and, for any wait but a `launch`
-/// (`launch` false), which only a change of what is reserved ends, an
-/// `enabled` and a `clock`. A heartbeat, a load's progress and a relay's
-/// projection change nothing of it, and an `idle` and an
+/// reload, and a gap in the stream; and an `enabled` and a `clock`, but for
+/// a `launch` (`launch` true): a net that waits for one goes on waiting
+/// whatever the clock reads until something else could launch, which an
+/// `enabled` that says so tells, and the instant of the clock beside it
+/// ([`waiting_at`](RemoteNet::waiting_at)). A heartbeat, a load's progress
+/// and a relay's projection change nothing of it, and an `idle` and an
 /// `execution_stopped` tell it afresh.
 fn may_change_waiting(notification: &Notification, launch: bool) -> bool {
     match notification {
@@ -135,7 +137,13 @@ fn may_change_waiting(notification: &Notification, launch: bool) -> bool {
         | Notification::Projection { .. }
         | Notification::Idle { .. }
         | Notification::ExecutionStopped { .. } => false,
-        Notification::Enabled { .. } | Notification::Clock { .. } => !launch,
+        Notification::Enabled { transitions, .. } => {
+            !launch
+                || transitions
+                    .values()
+                    .any(|entry| entry.firable && entry.enabling_degree > 0)
+        }
+        Notification::Clock { .. } => !launch,
         _ => true,
     }
 }
@@ -153,6 +161,30 @@ fn net_waits(waiting: &wire::Waiting) -> NetWaits {
         words: waiting.words.clone(),
         told: crate::marked::Told::of_wire(waiting),
         at: at.and_then(crate::clock::parse),
+        held: waiting.kind == "clock" && waiting.holder.is_some(),
+    }
+}
+
+/// What the wire last told that the loaded net waits for.
+#[derive(Debug, Clone, PartialEq)]
+struct ToldWait {
+    waiting: wire::Waiting,
+    /// Whether the instant it names, the clock's or that of the clock beside
+    /// a launch, had come when it was told, with what is due not brought
+    /// about: something a firing holds up, or a run left behind at its
+    /// `until`. The clock ends no such wait by going on; only a line that may
+    /// change it does.
+    came_due: bool,
+}
+
+impl ToldWait {
+    /// `waiting` as told while the net's clock read `reading`.
+    fn of(waiting: wire::Waiting, reading: Option<crate::clock::LaunchTime>) -> Self {
+        let at = net_waits(&waiting).at;
+        ToldWait {
+            came_due: at.zip(reading).is_some_and(|(at, reading)| at <= reading),
+            waiting,
+        }
     }
 }
 
@@ -858,7 +890,7 @@ pub struct RemoteNet {
     /// read with nothing heard since it was asked that may change it, by an
     /// `execution_stopped` or by an `idle`; until a line that may change it
     /// ([`may_change_waiting`]).
-    waiting: Option<wire::Waiting>,
+    waiting: Option<ToldWait>,
     /// Whether a line that may change what the loaded net waits for has
     /// been heard since its state was last asked for, so that the state's
     /// `waiting` may be older than the mirror.
@@ -1378,20 +1410,24 @@ impl RemoteNet {
     /// What the loaded net waits for, as the wire last told it (protocol
     /// §5 `waiting`) and nothing heard since may have changed, at `now`,
     /// the viewer's own time: told by a state, an `execution_stopped` or an
-    /// `idle`. A wait for the clock says no more once a clock that moves
-    /// reads its instant; one on a clock that stands still, which only a
-    /// `clock` moves, holds until then, its instant at or before the
-    /// reading too, as a run given `until` stops.
+    /// `idle`. As the library has it, a wait for the clock, and one for a
+    /// launch with something due beside it, is over once the clock reads the
+    /// instant, since what is due can then launch. One whose instant had
+    /// come as it was told holds, whatever the clock reads.
     pub(crate) fn waiting_at(&self, now: std::time::SystemTime) -> Option<NetWaits> {
-        let waiting = self.waiting.as_ref()?;
-        let waits = net_waits(waiting);
-        let passed = |clock: crate::clock::NetClock| {
-            !clock.stands_still() && waits.at.is_some_and(|at| clock.reading(now) >= at)
-        };
-        if waiting.kind == "clock" && self.outer.mirror.clock.is_some_and(passed) {
-            return None;
-        }
-        Some(waits)
+        let told = self.waiting.as_ref()?;
+        let waits = net_waits(&told.waiting);
+        let come = waits
+            .at
+            .zip(self.outer.mirror.clock)
+            .is_some_and(|(at, clock)| clock.reading(now) >= at);
+        (told.came_due || !come).then_some(waits)
+    }
+
+    /// The reading of the net's clock now, as the connection carries it.
+    fn reading_now(&self) -> Option<crate::clock::LaunchTime> {
+        let clock = self.outer.mirror.clock?;
+        Some(clock.reading(crate::clock::now()))
     }
 
     /// The clock the net goes by, its tree's: as the loaded net's last
@@ -1949,6 +1985,9 @@ impl RemoteNet {
             _ => None,
         };
         let id = self.send(method, params, pending)?;
+        if is_state && scope == Scope::Outer {
+            self.waiting_moved = false;
+        }
         if let Some(net) = self.followed_mut(scope) {
             if is_state {
                 net.awaiting_state = Some(id.clone());
@@ -2611,7 +2650,12 @@ impl RemoteNet {
         if let Some(reason) = wrong_version(state.protocol_version) {
             return self.close(reason);
         }
-        let waiting = state.waiting.clone();
+        // Weighed by the state's own reading of the clock.
+        let read_at = crate::clock::parse(&state.clock.now);
+        let waiting = state
+            .waiting
+            .clone()
+            .map(|waiting| ToldWait::of(waiting, read_at));
         let mut mirror = match Mirror::from_state(state) {
             Ok(mirror) => mirror,
             Err(error) => return self.close(error),
@@ -2907,7 +2951,7 @@ impl RemoteNet {
         let launch = self
             .waiting
             .as_ref()
-            .is_some_and(|waiting| waiting.kind == "launch");
+            .is_some_and(|told| told.waiting.kind == "launch");
         if self.waiting.is_some() && may_change_waiting(&notification, launch) {
             self.waiting = None;
             self.revision += 1;
@@ -2996,7 +3040,8 @@ impl RemoteNet {
                 ..
             } => {
                 debug!("the net process is idle since {idle_since:?}, next due {next_due:?}");
-                self.waiting = waiting.map(|waiting| *waiting);
+                let reading = self.reading_now();
+                self.waiting = waiting.map(|waiting| ToldWait::of(*waiting, reading));
                 self.revision += 1;
                 self.tell_next_due(next_due.as_deref());
             }
@@ -3008,9 +3053,21 @@ impl RemoteNet {
                 waiting,
                 ..
             } => {
-                self.waiting = waiting
-                    .filter(|_| reason == wire::WAITING_REASON)
-                    .map(|waiting| *waiting);
+                // Beside `until_reached` too, for what was due by then. A net
+                // on a clock that moves stops only at what had come due by
+                // its `until` (protocol §6.3), though the reading carried
+                // here may be a moment behind the net's.
+                let reading = self.reading_now();
+                let moves = self
+                    .outer
+                    .mirror
+                    .clock
+                    .is_some_and(|clock| !clock.stands_still());
+                self.waiting = waiting.map(|waiting| {
+                    let mut told = ToldWait::of(*waiting, reading);
+                    told.came_due |= moves;
+                    told
+                });
                 self.revision += 1;
                 self.tell_next_due(next_due.as_deref());
                 // Which key failed, of one that stopped on a key, by its
