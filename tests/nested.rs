@@ -40,9 +40,9 @@ const SIT: TransitionId = TransitionId::new(0);
 const CABIN: &str = "c-17";
 /// The bus's token id in `Depot`.
 const BUS: u64 = 1;
-/// The outer net's version in [`city`].
+/// The outer net's stamp in [`city`].
 const OUTER: u64 = 10;
-/// The cabin's version in [`cabin`].
+/// The cabin's stamp in [`cabin`].
 const INNER: u64 = 4;
 
 fn rust_describe() -> Value {
@@ -197,24 +197,24 @@ fn nested(handle: &ScriptedHandle, nested_id: &str, path: &Value, method: &str, 
 }
 
 /// The cabin's `launched` of `Sit` as firing `firing`, taking `passenger`
-/// out of `Door`, at `version`: a method and its params, for [`nested`].
-fn sit_launched(firing: u64, passenger: &str, version: u64) -> (&'static str, Value) {
+/// out of `Door`, at `stamp`: a method and its params, for [`nested`].
+fn sit_launched(firing: u64, passenger: &str, stamp: u64) -> (&'static str, Value) {
     (
         "launched",
         json!({"firing": firing, "transition": "Sit",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": passenger, "does": "take"}],
-               "marking_stamp": version, "running": false, "running_stamp": 0}),
+               "marking_stamp": stamp, "running": false, "running_stamp": 0}),
     )
 }
 
 /// The cabin's `landed` of `Sit` for firing `firing`: `seated`, labelled
-/// `label`, in `Seats`, at `version`.
-fn sit_landed(firing: u64, seated: &str, label: &str, version: u64) -> (&'static str, Value) {
+/// `label`, in `Seats`, at `stamp`.
+fn sit_landed(firing: u64, seated: &str, label: &str, stamp: u64) -> (&'static str, Value) {
     (
         "landed",
         json!({"firing": firing, "transition": "Sit",
                "produced": [{"arc": "seats", "place": "Seats", "id": seated, "label": label}],
-               "duration_ms": 0.1, "marking_stamp": version, "running": false, "running_stamp": 0}),
+               "duration_ms": 0.1, "marking_stamp": stamp, "running": false, "running_stamp": 0}),
     )
 }
 
@@ -310,7 +310,7 @@ fn a_token_that_holds_nets_carries_the_count_of_the_tokens_inside() {
 }
 
 #[test]
-fn a_nested_event_moves_the_count_and_not_the_version() {
+fn a_nested_event_moves_the_count_and_not_the_stamp() {
     let (mut app, handle) = live_city(2, 3);
     let epoch_before = epoch(&app);
     // The cabin's `line`th line since the state was read.
@@ -345,7 +345,7 @@ fn a_nested_event_moves_the_count_and_not_the_version() {
     assert_eq!(count_inside(&mut app, token(BUS)), Some(3));
     assert_eq!(read(&mut app, |view| view.version()), OUTER + 2);
 
-    // Inside alone: the outer version stays, and nothing is a gap.
+    // Inside alone: the outer stamp stays, and nothing is a gap.
     let mut sat = inner(2);
     sat["firing"] = json!(1);
     sat["transition"] = json!("Sit");
@@ -787,7 +787,7 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
     ] {
         nested(&handle, "c-99", &path("Depot", 5), method, params);
     }
-    // This cabin's: applied, at the cabin's own next versions, the bus
+    // This cabin's: applied, at the cabin's own next stamps, the bus
     // having moved meanwhile (the path follows it).
     for (method, params) in [
         sit_launched(1, "1", INNER + 1),
@@ -866,7 +866,7 @@ fn while_descended_its_events_apply_to_the_view_and_the_outer_nets_to_the_outer_
 }
 
 #[test]
-fn a_gap_in_the_inner_version_reads_the_inner_net_again() {
+fn a_gap_in_the_inner_stamp_reads_the_inner_net_again() {
     let (mut app, handle) = live_city(3, 0);
     descend(&mut app, &handle, 3);
     let (method, params) = sit_launched(1, "1", INNER + 2);
@@ -1207,8 +1207,8 @@ const DECK: &str = "d-5";
 const FERRY: u64 = 20;
 /// `Harbour`, after the city's three places.
 const HARBOUR: PlaceId = PlaceId::new(3);
-/// The deck's version in [`deck`].
-const DECK_VERSION: u64 = 7;
+/// The deck's stamp in [`deck`].
+const DECK_STAMP: u64 = 7;
 
 /// The deck's path: the ferry's net, in `Harbour`.
 fn deck_path() -> Value {
@@ -1229,7 +1229,7 @@ fn city_and_ferry(aboard: usize) -> Value {
     state["marking"]["places"]["Harbour"] = json!({"count": 1, "tokens": [
         {"id": FERRY.to_string(), "label": "Vehicle { name: \"Ferry 1\", kind: Ferry, .. }",
          "nets": [{"name": "deck", "nested_id": DECK, "path": deck_path(),
-                   "template": "Deck", "marking_stamp": DECK_VERSION, "count": aboard}]}]});
+                   "template": "Deck", "marking_stamp": DECK_STAMP, "count": aboard}]}]});
     state
 }
 
@@ -1241,7 +1241,7 @@ fn deck(door: u64) -> Value {
         .collect();
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "deck", "generation": 1,
-        "marking_stamp": DECK_VERSION, "running": false, "running_stamp": 0,
+        "marking_stamp": DECK_STAMP, "running": false, "running_stamp": 0,
         "path": deck_path(), "nested_id": DECK, "template": "Deck",
         "topology": {
             "places": [
@@ -1334,7 +1334,7 @@ fn nested_of(place: PlaceId) -> &'static str {
     if place == HARBOUR { DECK } else { CABIN }
 }
 
-/// The version of an inner view's net.
+/// The stamp of an inner view's net.
 fn inner_stamp(app: &App, view: InnerViewId) -> Option<u64> {
     remote(app).inner_net_view(view).map(|net| net.version())
 }
@@ -1387,7 +1387,7 @@ fn bus_selected() -> Selection {
 
 /// `Board Depot` as the runner writes it, as the outer net's firing
 /// `firing`: the passenger and the bus taken, the cabin held by it (its
-/// next version, `inner`), the cabin's `added` at `Door`, the firing landed
+/// next stamp, `inner`), the cabin's `added` at `Door`, the firing landed
 /// with the bus passed on back under its id, and the cabin let go, at
 /// `inner + 2`; the outer net at `outer` and two on.
 fn board(handle: &ScriptedHandle, firing: u64, outer: u64, inner: u64, passenger: u64) {
@@ -1423,8 +1423,8 @@ fn board(handle: &ScriptedHandle, firing: u64, outer: u64, inner: u64, passenger
 
 /// The cabin's `held` (protocol §12.3), the bus at `place`: held by the
 /// outer net's firing `holder`, by its id and transition, or let go, at
-/// the cabin's `version`.
-fn held(handle: &ScriptedHandle, place: &str, holder: Option<(u64, &str)>, version: u64) {
+/// the cabin's `stamp`.
+fn held(handle: &ScriptedHandle, place: &str, holder: Option<(u64, &str)>, stamp: u64) {
     let held_by = holder.map_or_else(Vec::new, |(firing, transition)| {
         vec![json!({"firing": firing, "transition": transition})]
     });
@@ -1433,7 +1433,7 @@ fn held(handle: &ScriptedHandle, place: &str, holder: Option<(u64, &str)>, versi
         CABIN,
         &path(place, BUS),
         "held",
-        json!({"held_by": held_by, "marking_stamp": version, "running": false, "running_stamp": 0}),
+        json!({"held_by": held_by, "marking_stamp": stamp, "running": false, "running_stamp": 0}),
     );
 }
 
@@ -1461,7 +1461,7 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
         "launched",
         json!({"firing": 1, "transition": "Go Below",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "passenger", "place": "Door", "id": "1", "does": "take"}],
-               "marking_stamp": DECK_VERSION + 1, "running": false, "running_stamp": 0}),
+               "marking_stamp": DECK_STAMP + 1, "running": false, "running_stamp": 0}),
     );
     nested(
         &handle,
@@ -1471,12 +1471,12 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
         json!({"firing": 1, "transition": "Go Below",
                "produced": [{"arc": "lower_deck", "place": "Lower Deck", "id": "4",
                              "label": "\"F1\""}],
-               "duration_ms": 0.1, "marking_stamp": DECK_VERSION + 2, "running": false, "running_stamp": 0}),
+               "duration_ms": 0.1, "marking_stamp": DECK_STAMP + 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.version()), OUTER + 2);
     assert_eq!(inner_stamp(&app, cabin_view), Some(INNER + 3));
-    assert_eq!(inner_stamp(&app, deck_view), Some(DECK_VERSION + 2));
+    assert_eq!(inner_stamp(&app, deck_view), Some(DECK_STAMP + 2));
     assert!(view_tokens(&app, cabin_view).contains(&token(50)));
     assert!(view_tokens(&app, deck_view).contains(&token(4)));
     assert!(!view_tokens(&app, deck_view).contains(&token(1)));
@@ -1497,7 +1497,7 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
         &deck_path(),
         "added",
         json!({"place": "Door", "id": "8", "label": "\"F8\"",
-               "marking_stamp": DECK_VERSION + 5, "running": false, "running_stamp": 0}),
+               "marking_stamp": DECK_STAMP + 5, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, params) = one_request(&handle, "get_state");
@@ -1507,10 +1507,10 @@ fn each_inner_view_follows_its_own_net_while_the_outer_mirror_stays_live() {
         Some(InnerStatus::Live)
     );
     let mut fresh = deck(1);
-    fresh["marking_stamp"] = json!(DECK_VERSION + 5);
+    fresh["marking_stamp"] = json!(DECK_STAMP + 5);
     respond(&handle, &id, fresh);
     update(&mut app);
-    assert_eq!(inner_stamp(&app, deck_view), Some(DECK_VERSION + 5));
+    assert_eq!(inner_stamp(&app, deck_view), Some(DECK_STAMP + 5));
     assert_eq!(epoch(&app), outer_epoch);
 
     // A second open of the cabin holds the view already open: no request,
@@ -1923,16 +1923,16 @@ fn a_peek_is_read_once_and_again_only_when_its_net_moves() {
         "current: not asked again"
     );
 
-    // A `nested` of that net moves its version: asked again, once, however
+    // A `nested` of that net moves its stamp: asked again, once, however
     // many come before the answer.
-    for version in [INNER + 1, INNER + 2] {
+    for stamp in [INNER + 1, INNER + 2] {
         nested(
             &handle,
             CABIN,
             &path("Depot", BUS),
             "added",
-            json!({"place": "Door", "id": (version + 10).to_string(), "label": "\"x\"",
-                   "marking_stamp": version, "running": false, "running_stamp": 0}),
+            json!({"place": "Door", "id": (stamp + 10).to_string(), "label": "\"x\"",
+                   "marking_stamp": stamp, "running": false, "running_stamp": 0}),
         );
         update(&mut app);
     }
@@ -2813,7 +2813,7 @@ fn cabin_with_rack(door: u64, bags: usize) -> Value {
 }
 
 /// The luggage as `get_state {nested_id}` answers it: `Bags` with tokens 1
-/// to `bags`, at version 2.
+/// to `bags`, at stamp 2.
 fn luggage(bags: u64) -> Value {
     let tokens: Vec<Value> = (1..=bags)
         .map(|id| json!({"id": id.to_string(), "label": format!("\"Bag {id}\"")}))
@@ -2892,7 +2892,7 @@ fn the_canvas_descends_two_levels_and_follows_the_deeper_net_by_its_nested_id() 
             .inner_net_view(cabin_view)
             .map(|net| net.version()),
         Some(INNER),
-        "the cabin's own version did not"
+        "the cabin's own stamp did not"
     );
 
     // Up one level, and up again: nothing fetched either time.

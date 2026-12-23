@@ -190,11 +190,11 @@ impl Hold {
 // ----- the envelope ----------------------------------------------------------------
 
 /// The worker's envelope around a net's event.
-pub fn net_event(seq: u64, net_id: &str, kind: &str, data: Value, version: u64) -> Value {
+pub fn net_event(seq: u64, net_id: &str, kind: &str, data: Value, stamp: u64) -> Value {
     json!({
         "seq": seq, "scope": "net", "net_id": net_id, "kind": kind,
         "ts": "2026-10-05T12:00:00+00:00", "data": data,
-        "marking_stamp": version, "running": false, "running_stamp": 0,
+        "marking_stamp": stamp, "running": false, "running_stamp": 0,
     })
 }
 
@@ -209,13 +209,13 @@ pub fn worker_event(seq: u64, kind: &str, data: Value) -> Value {
 
 /// The worker's envelope around a `nested` notification (protocol §12.4):
 /// the inner net's `method` and `params` whole inside `event`, the wrapper
-/// and the envelope at the loaded net's `version`, which it does not move.
+/// and the envelope at the loaded net's `stamp`, which it does not move.
 pub fn nested_event(
     seq: u64,
     net_id: &str,
     (path, nested_id): (Value, &str),
     (method, params): (&str, Value),
-    version: u64,
+    stamp: u64,
 ) -> Value {
     net_event(
         seq,
@@ -223,14 +223,14 @@ pub fn nested_event(
         "nested",
         json!({"path": path, "nested_id": nested_id,
                "event": {"method": method, "params": params},
-               "marking_stamp": version, "running": false, "running_stamp": 0}),
-        version,
+               "marking_stamp": stamp, "running": false, "running_stamp": 0}),
+        stamp,
     )
 }
 
 /// The control plane's `projection` announcement, which a stream opened
 /// with `?client=` begins with, one per net
-/// (`projected_stream.announcements`): seq 0, no versions, `filters` every
+/// (`projected_stream.announcements`): seq 0, no stamps, `filters` every
 /// projection the relay holds for the client on the net, each the members
 /// `set_filter` gave it (`filter`, `places`, `prefix`, an object in
 /// `held`), with `nested_id` beside them for an inner net, the net's own
@@ -257,8 +257,8 @@ pub fn projection_event(net_id: &str, held: &[(Option<&str>, Value)]) -> Value {
 /// (`projected_reads.set_client_filter`, `proxy.filter_for_client`):
 /// without `?client=`, or with a filter that names a net parameter, in
 /// `all_of` too, `422 invalid_params`, in the server's words; otherwise
-/// `{marking_stamp}` of the net, `version`.
-pub fn filter_route(request: &Recorded, version: u64) -> Answer {
+/// `{marking_stamp}` of the net, `stamp`.
+pub fn filter_route(request: &Recorded, stamp: u64) -> Answer {
     let refuse =
         |detail: String| Answer::status(422, json!({"detail": detail, "reason": "invalid_params"}));
     if request
@@ -281,7 +281,7 @@ pub fn filter_route(request: &Recorded, version: u64) -> Answer {
             named.join(", ")
         ));
     }
-    Answer::ok(json!({"marking_stamp": version}))
+    Answer::ok(json!({"marking_stamp": stamp}))
 }
 
 /// The keys, as `'key'`, of every comparison in `filter` that names a net

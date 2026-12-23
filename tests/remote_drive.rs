@@ -116,22 +116,22 @@ fn run_until(
 /// The answer to a `fire` or `step`, written at launch (protocol §6.3):
 /// the firings of Sort it launched, by id, none of them ended yet; none
 /// when nothing could launch.
-fn launch_answer(firings: &[u64], version: u64) -> Value {
+fn launch_answer(firings: &[u64], stamp: u64) -> Value {
     let firings: Vec<Value> = firings
         .iter()
         .map(|firing| json!({"firing": firing, "transition": "Sort"}))
         .collect();
-    json!({"firings": firings, "marking_stamp": version, "running": false, "running_stamp": 0})
+    json!({"firings": firings, "marking_stamp": stamp, "running": false, "running_stamp": 0})
 }
 
 /// The answer to a `fire` whose firing of Sort, `firing`, ended within the
 /// request, as an inline transition function's does: landed, with what its
-/// `landed` produced, parcel `taken` passed on as `made`, at `version`.
-fn landed_answer(firing: u64, made: u64, taken: u64, version: u64) -> Value {
-    let produced = sort_landed(version, firing, made, taken)["produced"].clone();
+/// `landed` produced, parcel `taken` passed on as `made`, at `stamp`.
+fn landed_answer(firing: u64, made: u64, taken: u64, stamp: u64) -> Value {
+    let produced = sort_landed(stamp, firing, made, taken)["produced"].clone();
     json!({"firings": [{"firing": firing, "transition": "Sort", "status": "landed",
                         "produced": produced}],
-           "marking_stamp": version, "running": false, "running_stamp": 0})
+           "marking_stamp": stamp, "running": false, "running_stamp": 0})
 }
 
 // ----- Fire, Step and Repeat Fire --------------------------------------------------------
@@ -1307,11 +1307,11 @@ fn sort_waiting_for_a_thread() -> Value {
     state
 }
 
-/// An `enabled` at `version` with `transitions`' entries and the thread
+/// An `enabled` at `stamp` with `transitions`' entries and the thread
 /// limit of one with `in_use` in use.
-fn enabled_with(version: u64, transitions: Value, in_use: Value) -> Value {
+fn enabled_with(stamp: u64, transitions: Value, in_use: Value) -> Value {
     json!({"transitions": transitions, "threads": {"limit": 1, "in_use": in_use},
-           "marking_stamp": version, "running": false, "running_stamp": 0})
+           "marking_stamp": stamp, "running": false, "running_stamp": 0})
 }
 
 /// An `enabled` entry: enabled at degree 1 and firable, waiting for a
@@ -1322,11 +1322,11 @@ fn entry(firable: bool, waiting_for_thread: bool) -> Value {
 }
 
 /// Stage's landing of `firing`: parcel `from` into Staging Area as `made`.
-fn stage_landed(version: u64, firing: u64, made: u64, from: u64) -> Value {
+fn stage_landed(stamp: u64, firing: u64, made: u64, from: u64) -> Value {
     json!({"firing": firing, "transition": "Stage",
            "produced": [{"arc": "parcel", "place": "Staging Area", "id": made.to_string(),
                          "label": parcel(from)}],
-           "duration_ms": 0.5, "marking_stamp": version, "running": false, "running_stamp": 0})
+           "duration_ms": 0.5, "marking_stamp": stamp, "running": false, "running_stamp": 0})
 }
 
 /// A transition the wire says waits for a thread, first in the state and
@@ -1919,7 +1919,7 @@ fn a_failed_get_token_is_not_asked_again_in_the_generation() {
 // ----- revision --------------------------------------------------------------------
 
 #[test]
-fn the_revision_moves_with_what_the_version_does_not_say() {
+fn the_revision_moves_with_what_the_stamp_does_not_say() {
     let (mut app, handle) = live_python();
     let before = revision(&app);
 
@@ -2102,7 +2102,7 @@ fn activate_runs_the_rust_runner_to_the_end() {
 // ----- what the wire tells of a firing -------------------------------------------
 
 /// A heartbeat whose counts disagree with the mirror's, written at its
-/// version, of a net with no net inside it, has the state read again; one
+/// stamp, of a net with no net inside it, has the state read again; one
 /// that agrees reads nothing.
 #[test]
 fn a_heartbeat_that_disagrees_with_the_mirror_reads_the_state_again() {

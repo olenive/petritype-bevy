@@ -2,15 +2,15 @@
 //! (DESIGN §4.1): kept, and applied once the state is in.
 //!
 //! A net's whole state is read with `get_state`, and until the answer comes
-//! its mirror applies nothing of the version rule's (`apply_with`). On a pipe
+//! its mirror applies nothing of the stamp rule's (`apply_with`). On a pipe
 //! nothing is lost by that: the net process writes every line before the
 //! answer that the answer reflects, so all that came meanwhile is at or below
-//! the state's version. Over a relay the stream can bring an event the
+//! the state's stamp. Over a relay the stream can bring an event the
 //! worker made after it read the state, ahead of the read's answer; dropped,
-//! it left the mirror behind until the net next moved. So what the version
+//! it left the mirror behind until the net next moved. So what the stamp
 //! rule would have applied is kept instead ([`Held`]), and once the state is
 //! installed it is applied in the order it came, by the same rule: what the
-//! state reflects applies nothing, the next version applies, and a jump past
+//! state reflects applies nothing, the next stamp applies, and a jump past
 //! it is a gap, which reads the state again and ends the replay, the fresh
 //! read reflecting the rest. One rule for every transport: on a pipe each
 //! kept event turns out stale and applies nothing.
@@ -22,20 +22,20 @@
 //!   `switched`, `param_changed`), its own or a `nested` one unwrapped for an
 //!   inner view: kept, and applied by their marking stamp.
 //! - **Changes of its ports another net told** (a subnet's view told by the
-//!   net around it, or that net told by the subnet), at the version given
-//!   for this net: kept, and applied by that version.
-//! - **`enabled`**, which moves no version and is applied to the mirror as
+//!   net around it, or that net told by the subnet), at the stamp given
+//!   for this net: kept, and applied by that stamp.
+//! - **`enabled`**, which moves no stamp and is applied to the mirror as
 //!   it comes, each transition it names to what it says: kept, and applied
-//!   once the state is in only if its version is at or above the state's.
-//!   One at the state's version may come after the read: an `advance`, a
+//!   once the state is in only if its stamp is at or above the state's.
+//!   One at the state's stamp may come after the read: an `advance`, a
 //!   `set_clock_rate` and a reading of external state change what is
-//!   enabled and move no version. One written before the read is applied
+//!   enabled and move no stamp. One written before the read is applied
 //!   again over a state that already shows it, or that a later one,
 //!   kept too, puts right, since every change of an entry is told.
-//! - **`clock`** of the loaded net, which moves no version either: read as
+//! - **`clock`** of the loaded net, which moves no stamp either: read as
 //!   it comes, against the viewer's time then, kept, and once the state is
 //!   in, applied in the order they came if at or above the state's
-//!   version, for the same reason. Applied at once, as it was, the state
+//!   stamp, for the same reason. Applied at once, as it was, the state
 //!   read before an `advance` put the clock back where it stood.
 //! - **`reloaded`** is not kept: as before, it asks for a fresh state at
 //!   once, which supersedes the read on its way, so what was kept before it
@@ -81,25 +81,22 @@ pub(crate) enum Held {
     /// A state notification of the net, applied by its marking stamp;
     /// boxed, as the largest by far.
     Event(Box<Notification>),
-    /// Changes of its ports the net on the other side told, at the version
+    /// Changes of its ports the net on the other side told, at the stamp
     /// given for this net.
     Told {
-        version: u64,
+        stamp: u64,
         changes: Vec<Told>,
         tell: bool,
     },
-    /// An `enabled`'s changes, as of the version it names.
+    /// An `enabled`'s changes, as of the stamp it names.
     Enabled {
-        version: u64,
+        stamp: u64,
         transitions: BTreeMap<String, Enabling>,
         threads: Option<super::wire::ThreadLimit>,
     },
     /// The loaded net's clock as a `clock` told it, read when it came, at
-    /// the version it names.
-    Clock {
-        version: u64,
-        clock: Option<NetClock>,
-    },
+    /// the stamp it names.
+    Clock { stamp: u64, clock: Option<NetClock> },
 }
 
 impl Followed {
@@ -115,7 +112,7 @@ impl Followed {
 
 impl RemoteNet {
     /// Whether a whole state of the net `scope` is on its way: what the
-    /// version rule would apply to it waits for it.
+    /// stamp rule would apply to it waits for it.
     pub(crate) fn awaits_state(&self, scope: Scope) -> bool {
         self.followed(scope)
             .is_some_and(|net| net.awaiting_state.is_some())
@@ -142,15 +139,15 @@ impl RemoteNet {
     }
 
     /// Applies what was kept for the net `scope` while its whole state, now
-    /// installed at `version`, was on its way, in the order it came: state
-    /// notifications and told changes by the version rule, an enabled set
-    /// and the loaded net's clock only if at or above the state's version. A
+    /// installed at `stamp`, was on its way, in the order it came: state
+    /// notifications and told changes by the stamp rule, an enabled set
+    /// and the loaded net's clock only if at or above the state's stamp. A
     /// gap among them reads the state again and ends it; so does the net's
     /// view closing. Then the lines of the nets inside it are counted, each
     /// where the state's listing of its net does not have it. What hearing a
     /// line did, a token's full value forgotten among it, was done when it
     /// came, and is not done again.
-    pub(crate) fn replay_held(&mut self, scope: Scope, held: Vec<Held>, version: u64) {
+    pub(crate) fn replay_held(&mut self, scope: Scope, held: Vec<Held>, stamp: u64) {
         let inside = self
             .followed_mut(scope)
             .map(|net| std::mem::take(&mut net.held_inside))
@@ -174,26 +171,26 @@ impl RemoteNet {
                     self.follow_released_holders(scope);
                 }
                 Held::Told {
-                    version,
+                    stamp,
                     changes,
                     tell,
                 } => {
-                    self.apply_with(scope, |mirror| mirror.apply_told(version, &changes, tell));
+                    self.apply_with(scope, |mirror| mirror.apply_told(stamp, &changes, tell));
                     self.follow_released_holders(scope);
                 }
                 Held::Enabled {
-                    version: at,
+                    stamp: at,
                     transitions,
                     threads,
                 } => {
-                    if at >= version
+                    if at >= stamp
                         && let Some(net) = self.followed_mut(scope)
                     {
                         net.mirror.apply_enabled(&transitions, threads.as_ref());
                     }
                 }
-                Held::Clock { version: at, clock } => {
-                    if at >= version && scope == Scope::Outer {
+                Held::Clock { stamp: at, clock } => {
+                    if at >= stamp && scope == Scope::Outer {
                         self.outer.mirror.clock = clock;
                         self.revision += 1;
                     }
@@ -208,7 +205,7 @@ impl RemoteNet {
     /// One state notification of the loaded net kept while its state was
     /// read, applied now as it would have been when it came (what else it
     /// did was done then): the records of its subnets told, the mirror moved
-    /// by the version rule, and what it did put on the history's sequence,
+    /// by the stamp rule, and what it did put on the history's sequence,
     /// one arrival for it.
     fn replay_outer(&mut self, notification: Notification) {
         self.arriving = None;
@@ -221,7 +218,7 @@ impl RemoteNet {
         };
         let ahead = notification
             .state_stamp()
-            .is_some_and(|version| version > self.outer.mirror.marking_stamp);
+            .is_some_and(|stamp| stamp > self.outer.mirror.marking_stamp);
         if live && ahead && notification.subnet_stamps().is_some() {
             self.record_outer_told(&notification);
         }
@@ -285,21 +282,21 @@ mod tests {
         handle.push(json!({ "id": id, "result": result }).to_string());
     }
 
-    /// A passenger `id` arriving on the platform, at `version`.
-    fn arrives(id: u64, version: u64) -> String {
+    /// A passenger `id` arriving on the platform, at `stamp`.
+    fn arrives(id: u64, stamp: u64) -> String {
         json!({"method": "added", "params": {"place": "Platform@Depot", "id": id.to_string(),
                                                "label": format!("\"P{id}\""),
-                                               "marking_stamp": version,
+                                               "marking_stamp": stamp,
                                                "running": false, "running_stamp": 0}})
         .to_string()
     }
 
-    /// The transit net at `version` of `generation`, with these
+    /// The transit net at `stamp` of `generation`, with these
     /// passengers on the platform besides Dan (token 2).
-    fn transit(generation: u64, version: u64, passengers: &[u64]) -> Value {
+    fn transit(generation: u64, stamp: u64, passengers: &[u64]) -> Value {
         let mut state = city(2);
         state["generation"] = json!(generation);
-        state["marking_stamp"] = json!(version);
+        state["marking_stamp"] = json!(stamp);
         let platform = &mut state["marking"]["places"]["Platform@Depot"];
         for &id in passengers {
             platform["tokens"]
@@ -392,9 +389,9 @@ mod tests {
     }
 
     #[test]
-    fn an_enabled_set_at_the_states_version_told_after_it_was_read_is_applied() {
-        // The worker reads the state at version 3, then an `advance` moves
-        // the clock, which moves no version, and tells what it changed: Board
+    fn an_enabled_set_at_the_states_stamp_told_after_it_was_read_is_applied() {
+        // The worker reads the state at stamp 3, then an `advance` moves
+        // the clock, which moves no stamp, and tells what it changed: Board
         // Depot no longer enabled. Over a relay that comes ahead of the
         // read's answer.
         let (mut remote, handle) = live_on(transit(1, 3, &[]));
@@ -414,17 +411,17 @@ mod tests {
     #[test]
     fn the_clock_told_after_the_state_was_read_is_the_clock_once_it_is_in() {
         // On a clock standing still at eight: the worker reads the state at
-        // version 3, then an `advance` moves the clock to 08:00:10, which
-        // moves no version. Over a relay its `clock` comes ahead of the
+        // stamp 3, then an `advance` moves the clock to 08:00:10, which
+        // moves no stamp. Over a relay its `clock` comes ahead of the
         // read's answer.
         let on_clock = |now: &str| {
             let mut state = transit(1, 3, &[]);
             state["clock"] = json!({"kind": "simulated", "now": now, "rate": 0.0});
             state
         };
-        let clock = |now: &str, version: u64| {
+        let clock = |now: &str, stamp: u64| {
             json!({"method": "clock",
-                   "params": {"now": now, "rate": 0.0, "marking_stamp": version,
+                   "params": {"now": now, "rate": 0.0, "marking_stamp": stamp,
                               "running": false, "running_stamp": 0}})
             .to_string()
         };
@@ -444,7 +441,7 @@ mod tests {
             "the advance's reading, not the state's from before it"
         );
 
-        // One told below the state's version is older than the state.
+        // One told below the state's stamp is older than the state.
         let (mut remote, handle) = live_on(on_clock(eight));
         let id = gap(&mut remote, &handle);
         handle.push(clock(ten_past, 3));
@@ -463,7 +460,7 @@ mod tests {
     fn a_jump_among_what_was_kept_is_a_gap_and_the_state_is_read_again() {
         let (mut remote, handle) = live_on(transit(1, 3, &[]));
         let id = gap(&mut remote, &handle);
-        // Version 5 came, version 4 was lost.
+        // Stamp 5 came, stamp 4 was lost.
         handle.push(arrives(10, 5));
         respond(&handle, &id, transit(1, 3, &[]));
         remote.pump();
@@ -479,9 +476,9 @@ mod tests {
     fn past_the_bound_what_was_kept_is_dropped_and_the_state_read_afresh() {
         let (mut remote, handle) = live_on(transit(1, 3, &[]));
         let id = gap(&mut remote, &handle);
-        let switched = |version: u64| {
+        let switched = |stamp: u64| {
             json!({"method": "switched", "params": {"transition": "Board Depot", "switched_on": true,
-                                                     "marking_stamp": version,
+                                                     "marking_stamp": stamp,
                                                      "running": false, "running_stamp": 0}})
             .to_string()
         };
@@ -512,7 +509,7 @@ mod tests {
     fn a_reloaded_while_the_state_is_read_reads_the_new_generation_and_keeps_what_follows() {
         let (mut remote, handle) = live_on(transit(1, 3, &[]));
         let first = gap(&mut remote, &handle);
-        // Before the reset, then the reset (a Python net keeps its version
+        // Before the reset, then the reset (a Python net keeps its stamp
         // across it), then an event of the new generation the fresh read
         // misses.
         handle.push(arrives(9, 4));
@@ -547,12 +544,12 @@ mod tests {
         assert!(remote.descend(PlaceId::new(0), TokenId::new(1)));
         let id = read_sent(&handle, json!({"nested_id": CABIN}));
         // An event of the cabin made after it was read, ahead of the answer:
-        // its version is the cabin's own.
-        let nested = |id: u64, version: u64| {
+        // its stamp is the cabin's own.
+        let nested = |id: u64, stamp: u64| {
             json!({"method": "nested", "params": {
                 "path": cabin_path(), "nested_id": CABIN,
                 "event": {"method": "added", "params": {"place": "Door", "id": id.to_string(),
-                                                        "label": "\"Q\"", "marking_stamp": version,
+                                                        "label": "\"Q\"", "marking_stamp": stamp,
                                                         "running": false, "running_stamp": 0}},
                 "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string()
@@ -576,7 +573,7 @@ mod tests {
     }
 
     #[derive(Debug, Clone)]
-    enum VersionKind {
+    enum StampKind {
         Stale(u64),
         Next,
         SameAsCur,
@@ -585,41 +582,41 @@ mod tests {
 
     #[derive(Debug, Clone)]
     enum HeldStep {
-        Added(VersionKind),
-        Enabled { version: VersionKind, firable: bool },
+        Added(StampKind),
+        Enabled { stamp: StampKind, firable: bool },
     }
 
     #[derive(Debug, Clone, Copy)]
     enum ResolvedStep {
-        Added { token_id: u64, version: u64 },
-        Enabled { version: u64, firable: bool },
+        Added { token_id: u64, stamp: u64 },
+        Enabled { stamp: u64, firable: bool },
     }
 
-    fn version_kind_strategy() -> impl Strategy<Value = VersionKind> {
+    fn stamp_kind_strategy() -> impl Strategy<Value = StampKind> {
         prop_oneof![
-            3 => (0u64..=4).prop_map(VersionKind::Stale),
-            5 => Just(VersionKind::Next),
-            2 => Just(VersionKind::SameAsCur),
-            2 => (0u64..=3).prop_map(VersionKind::Gap),
+            3 => (0u64..=4).prop_map(StampKind::Stale),
+            5 => Just(StampKind::Next),
+            2 => Just(StampKind::SameAsCur),
+            2 => (0u64..=3).prop_map(StampKind::Gap),
         ]
     }
 
     fn held_step_strategy() -> impl Strategy<Value = HeldStep> {
         prop_oneof![
-            3 => version_kind_strategy().prop_map(HeldStep::Added),
-            2 => (version_kind_strategy(), any::<bool>()).prop_map(|(version, firable)| {
-                HeldStep::Enabled { version, firable }
+            3 => stamp_kind_strategy().prop_map(HeldStep::Added),
+            2 => (stamp_kind_strategy(), any::<bool>()).prop_map(|(stamp, firable)| {
+                HeldStep::Enabled { stamp, firable }
             }),
         ]
     }
 
-    fn enabled_board(version: u64, firable: bool) -> String {
+    fn enabled_board(stamp: u64, firable: bool) -> String {
         json!({"method": "enabled",
                "params": {"transitions": {"Board Depot": {"enabling_degree": u32::from(firable),
                                                           "waiting_for_free_token": false,
                                                           "firable": firable,
                                                           "waiting_for_thread": false}},
-                          "marking_stamp": version, "running": false, "running_stamp": 0}})
+                          "marking_stamp": stamp, "running": false, "running_stamp": 0}})
         .to_string()
     }
 
@@ -642,30 +639,30 @@ mod tests {
                 let token_id = 100 + idx as u64;
                 match step {
                     HeldStep::Added(kind) => {
-                        let version = match kind {
-                            VersionKind::Stale(back) => state_stamp.saturating_sub(back),
-                            VersionKind::Next => {
+                        let stamp = match kind {
+                            StampKind::Stale(back) => state_stamp.saturating_sub(back),
+                            StampKind::Next => {
                                 cursor += 1;
                                 cursor
                             }
-                            VersionKind::SameAsCur => cursor,
-                            VersionKind::Gap(extra) => cursor + 2 + extra,
+                            StampKind::SameAsCur => cursor,
+                            StampKind::Gap(extra) => cursor + 2 + extra,
                         };
-                        handle.push(arrives(token_id, version));
-                        resolved.push(ResolvedStep::Added { token_id, version });
+                        handle.push(arrives(token_id, stamp));
+                        resolved.push(ResolvedStep::Added { token_id, stamp });
                     }
                     HeldStep::Enabled {
-                        version: kind,
+                        stamp: kind,
                         firable,
                     } => {
-                        let version = match kind {
-                            VersionKind::Stale(back) => state_stamp.saturating_sub(back),
-                            VersionKind::Next => cursor + 1,
-                            VersionKind::SameAsCur => cursor,
-                            VersionKind::Gap(extra) => cursor + 2 + extra,
+                        let stamp = match kind {
+                            StampKind::Stale(back) => state_stamp.saturating_sub(back),
+                            StampKind::Next => cursor + 1,
+                            StampKind::SameAsCur => cursor,
+                            StampKind::Gap(extra) => cursor + 2 + extra,
                         };
-                        handle.push(enabled_board(version, firable));
-                        resolved.push(ResolvedStep::Enabled { version, firable });
+                        handle.push(enabled_board(stamp, firable));
+                        resolved.push(ResolvedStep::Enabled { stamp, firable });
                     }
                 }
             }
@@ -692,19 +689,19 @@ mod tests {
                     break;
                 }
                 match item {
-                    ResolvedStep::Added { token_id, version } => {
-                        if version == expected_stamp + 1 {
-                            expected_stamp = version;
+                    ResolvedStep::Added { token_id, stamp } => {
+                        if stamp == expected_stamp + 1 {
+                            expected_stamp = stamp;
                             expected_tokens.push(token_id);
                             expected_arrivals.push(1);
-                        } else if version > expected_stamp + 1 {
+                        } else if stamp > expected_stamp + 1 {
                             hit_gap = true;
                         }
                     }
-                    // An enabled set moves no version: one at the state's
+                    // An enabled set moves no stamp: one at the state's
                     // may be newer than the state, an advance's say.
-                    ResolvedStep::Enabled { version, firable } => {
-                        if version >= state_stamp {
+                    ResolvedStep::Enabled { stamp, firable } => {
+                        if stamp >= state_stamp {
                             expected_enabled = firable;
                         }
                     }
@@ -744,7 +741,7 @@ mod tests {
             let _req_id = gap(&mut remote, &handle);
             remote.outer.held = (0..(HELD_EVENTS - room))
                 .map(|_| Held::Enabled {
-                    version: 3,
+                    stamp: 3,
                     transitions: BTreeMap::new(),
                     threads: None,
                 })

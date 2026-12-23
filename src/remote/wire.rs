@@ -451,7 +451,7 @@ pub(crate) struct NetDescription {
 pub(crate) struct LoadResult {
     /// The generation now loaded.
     pub(crate) generation: u64,
-    /// The version at the time.
+    /// The marking stamp at the time.
     pub(crate) marking_stamp: u64,
 }
 
@@ -468,7 +468,7 @@ pub(crate) struct State {
     pub(crate) net: String,
     /// Loads and resets so far.
     pub(crate) generation: u64,
-    /// The version this state reflects.
+    /// The marking stamp this state reflects.
     pub(crate) marking_stamp: u64,
     /// The clock the net goes by, the loaded net's for every net inside it
     /// (protocol §5).
@@ -2987,7 +2987,7 @@ pub(crate) struct PlaceTokens {
     /// The port asked for, of the subnet place `place` (§12.7).
     #[serde(default)]
     pub(crate) port: Option<String>,
-    /// The version the page reflects.
+    /// The marking stamp the page reflects.
     pub(crate) marking_stamp: u64,
     /// The true count.
     pub(crate) count: usize,
@@ -3057,7 +3057,7 @@ pub(crate) struct FireResult {
     /// shaped as those under `firings`; absent when it reserved none.
     #[serde(default)]
     pub(crate) reserved: Vec<AnsweredFiring>,
-    /// The version after the launches.
+    /// The marking stamp after the launches.
     #[allow(dead_code)]
     pub(crate) marking_stamp: u64,
 }
@@ -3114,7 +3114,7 @@ pub(crate) struct PressResult {
     /// same, and nothing waits for the firing.
     #[serde(default)]
     pub(crate) reserved: Option<Vec<AnsweredFiring>>,
-    /// The version after whatever it did.
+    /// The marking stamp after whatever it did.
     #[allow(dead_code)]
     pub(crate) marking_stamp: u64,
 }
@@ -3122,7 +3122,7 @@ pub(crate) struct PressResult {
 /// The answer to `query` (protocol §13.3).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct QueryResult {
-    /// The version it reflects.
+    /// The marking stamp it reflects.
     pub(crate) marking_stamp: u64,
     /// How many tokens matched.
     pub(crate) count: usize,
@@ -3148,7 +3148,7 @@ pub(crate) struct QueryMatch {
 /// The answer to `distinct` (protocol §13.3).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct DistinctResult {
-    /// The version it reflects.
+    /// The marking stamp it reflects.
     #[allow(dead_code)]
     pub(crate) marking_stamp: u64,
     /// The key asked about.
@@ -3351,15 +3351,15 @@ pub(crate) enum Notification {
         /// fixed from here; absent on any other.
         #[serde(default)]
         times: Option<u32>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
         subnet_marking_stamps: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
         outer_marking_stamp: Option<u64>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3409,15 +3409,15 @@ pub(crate) enum Notification {
         /// whose `reserved` told it.
         #[serde(default)]
         times: Option<u32>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
         subnet_marking_stamps: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
         outer_marking_stamp: Option<u64>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3440,15 +3440,15 @@ pub(crate) enum Notification {
         /// back; absent when the function set none.
         #[serde(default)]
         note: Option<String>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
         subnet_marking_stamps: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
         outer_marking_stamp: Option<u64>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3479,15 +3479,15 @@ pub(crate) enum Notification {
         /// `function_returned`.
         #[serde(default)]
         abandoned: bool,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
         subnet_marking_stamps: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
         outer_marking_stamp: Option<u64>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3516,7 +3516,7 @@ pub(crate) enum Notification {
         /// next try waits for its return.
         #[serde(default)]
         abandoned: bool,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3533,7 +3533,7 @@ pub(crate) enum Notification {
         try_number: u32,
         /// When this try was launched.
         launched_at: String,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3556,16 +3556,16 @@ pub(crate) enum Notification {
         /// well.
         #[serde(default)]
         error: Option<String>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7): what the function kept there
         /// coming free. Empty when it changed none.
         #[serde(default)]
         subnet_marking_stamps: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
         outer_marking_stamp: Option<u64>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3583,7 +3583,7 @@ pub(crate) enum Notification {
         /// new value; absent when no room changed.
         #[serde(default)]
         places: Vec<HeldPlace>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3612,15 +3612,15 @@ pub(crate) enum Notification {
         /// Its keys, when its place declares some.
         #[serde(default, deserialize_with = "keys")]
         keys: Option<BTreeMap<String, KeyValue>>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
         subnet_marking_stamps: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
         outer_marking_stamp: Option<u64>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3641,15 +3641,15 @@ pub(crate) enum Notification {
         /// token.
         #[serde(default)]
         firing: Option<u64>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
         subnet_marking_stamps: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
         outer_marking_stamp: Option<u64>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3680,15 +3680,15 @@ pub(crate) enum Notification {
         /// Its keys after the change, when its place declares some.
         #[serde(default, deserialize_with = "keys")]
         keys: Option<BTreeMap<String, KeyValue>>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
         subnet_marking_stamps: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
         outer_marking_stamp: Option<u64>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3696,7 +3696,7 @@ pub(crate) enum Notification {
         running_stamp: u64,
     },
     /// Stands in for an `added`, `removed` or `mutated` about a token the
-    /// connection's filter hides (§13.4): it moves the version, and says
+    /// connection's filter hides (§13.4): it moves the marking stamp, and says
     /// only where and what.
     Hidden {
         /// `"added"`, `"removed"` or `"mutated"`.
@@ -3706,15 +3706,15 @@ pub(crate) enum Notification {
         /// The port of the subnet place `place` it happened in (§12.7).
         #[serde(default)]
         port: Option<String>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
         subnet_marking_stamps: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
         outer_marking_stamp: Option<u64>,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3727,7 +3727,7 @@ pub(crate) enum Notification {
         transition: String,
         /// Its switch now.
         switched_on: bool,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3738,7 +3738,7 @@ pub(crate) enum Notification {
     ParamChanged {
         /// The parameter's name.
         param: String,
-        /// The version after it.
+        /// The marking stamp after it.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3751,7 +3751,7 @@ pub(crate) enum Notification {
         generation: u64,
         /// `"load"`, `"reset"` or `"resync"`.
         reason: String,
-        /// The version now.
+        /// The marking stamp now.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3766,7 +3766,7 @@ pub(crate) enum Notification {
         /// The loaded net's thread limit, when the threads in use changed.
         #[serde(default)]
         threads: Option<ThreadLimit>,
-        /// The version now.
+        /// The marking stamp now.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3785,7 +3785,7 @@ pub(crate) enum Notification {
         /// absent when nothing is.
         #[serde(default)]
         next_due: Option<String>,
-        /// The version now.
+        /// The marking stamp now.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3804,7 +3804,7 @@ pub(crate) enum Notification {
         /// What it waits for, where it waits.
         #[serde(default, deserialize_with = "checked_boxed")]
         waiting: Option<Box<Waiting>>,
-        /// The version now.
+        /// The marking stamp now.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3837,7 +3837,7 @@ pub(crate) enum Notification {
         /// let it launch.
         #[serde(default, deserialize_with = "checked_boxed")]
         waiting: Option<Box<Waiting>>,
-        /// The version now.
+        /// The marking stamp now.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3859,7 +3859,7 @@ pub(crate) enum Notification {
         /// The firing in flight launched earliest; absent when none is.
         #[serde(default)]
         longest: Option<Longest>,
-        /// The version now.
+        /// The marking stamp now.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3874,7 +3874,7 @@ pub(crate) enum Notification {
         /// Free text.
         #[serde(deserialize_with = "present")]
         message: Option<String>,
-        /// The version now.
+        /// The marking stamp now.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3895,7 +3895,7 @@ pub(crate) enum Notification {
         /// The inner notification, read as a line's is.
         #[serde(deserialize_with = "inner_event")]
         event: Box<Notification>,
-        /// The outer net's version, which this does not move.
+        /// The outer net's marking stamp, which this does not move.
         marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
@@ -3904,7 +3904,7 @@ pub(crate) enum Notification {
     },
     /// A relay lost part of what the net process said (protocol §9): refetch.
     /// Never sent by a net process; the HTTP transport writes it. It carries
-    /// no version and says nothing of `running`.
+    /// no marking stamp and says nothing of `running`.
     StreamGap {
         /// Why, in the relay's words: `evicted`, `restarted`, `reconnected`,
         /// `worker unavailable: ...`; `unknown` when it does not say.
@@ -3916,8 +3916,8 @@ pub(crate) enum Notification {
     /// petritype-server's `projection {net_id, filters}`): every one, the
     /// loaded net's first, an inner net's with its `nested_id`; none when
     /// the list is empty or missing. One line per net. Never sent by a net
-    /// process; the HTTP transport passes it on. It carries no version and
-    /// says nothing of `running`.
+    /// process; the HTTP transport passes it on. It carries no marking stamp
+    /// and says nothing of `running`.
     Projection {
         /// The filters held, by address.
         #[serde(default)]
@@ -3993,7 +3993,7 @@ impl Notification {
         "projection",
     ];
 
-    /// The version a state notification moves the marking to, or `None`
+    /// The marking stamp a state notification moves the marking to, or `None`
     /// for one that does not move it (protocol §7.2).
     pub(crate) fn state_stamp(&self) -> Option<u64> {
         match self {
@@ -4015,7 +4015,7 @@ impl Notification {
         }
     }
 
-    /// The new version of each subnet whose port places this changed, by
+    /// The new marking stamp of each subnet whose port places this changed, by
     /// subnet place (protocol §12.7): what the views of those subnets move
     /// to. `None` for a notification that changed none.
     pub(crate) fn subnet_stamps(&self) -> Option<&BTreeMap<String, u64>> {
@@ -4055,12 +4055,12 @@ impl Notification {
             | Notification::Hidden {
                 subnet_marking_stamps,
                 ..
-            } => Some(subnet_marking_stamps).filter(|versions| !versions.is_empty()),
+            } => Some(subnet_marking_stamps).filter(|stamps| !stamps.is_empty()),
             _ => None,
         }
     }
 
-    /// The new version of the net around this one, a subnet, when this
+    /// The new marking stamp of the net around this one, a subnet, when this
     /// changed one of this net's port places (protocol §12.7): what the
     /// mirror of that net moves to.
     pub(crate) fn outer_stamp(&self) -> Option<u64> {
@@ -5142,7 +5142,7 @@ mod tests {
             "waiting for a thread is enabled"
         );
         assert!(!enabling(0, false, false, false).enabled());
-        assert_eq!(n.state_stamp(), None, "it moves no version");
+        assert_eq!(n.state_stamp(), None, "it moves no stamp");
         assert!(
             read_notification(
                 "enabled",
@@ -5172,9 +5172,9 @@ mod tests {
 
     /// `function_returned` names the firing whose abandoned function
     /// returned, and what went wrong as it ended, if anything did; it is a
-    /// state notification: it moves the version by one.
+    /// state notification: it moves the marking stamp by one.
     #[test]
-    fn a_function_returned_is_read_and_moves_the_version() {
+    fn a_function_returned_is_read_and_moves_the_stamp() {
         assert!(Notification::METHODS.contains(&"function_returned"));
         let n = notification(
             r#"{"method":"function_returned","params":{"firing":3,"transition":"Dry",
@@ -5248,10 +5248,10 @@ mod tests {
 
     /// `held` tells who holds a net a token carries and the room its holder
     /// reserved there, inside `nested`: a state notification of that net,
-    /// moving its version by one. `places` is absent when no room changed;
-    /// a line without `held_by` is refused, naming it.
+    /// moving its marking stamp by one. `places` is absent when no room
+    /// changed; a line without `held_by` is refused, naming it.
     #[test]
-    fn a_held_line_is_read_inside_nested_and_moves_the_held_nets_version() {
+    fn a_held_line_is_read_inside_nested_and_moves_the_held_nets_stamp() {
         assert!(Notification::METHODS.contains(&"held"));
         let n = notification(
             r#"{"method":"nested","params":{"path":[{"place":"Crates","token":"4","net":""}],
@@ -6763,8 +6763,8 @@ mod tests {
     /// each shaped as one in flight with the tries made and when the next
     /// is due, both required, and a firing in flight past its first try
     /// says its try; a holder says it is between tries; and `try_failed`
-    /// and `try_launched` are state notifications that move the version and
-    /// are firings, `abandoned` absent read as false.
+    /// and `try_launched` are state notifications that move the marking stamp
+    /// and are firings, `abandoned` absent read as false.
     #[test]
     fn tries_firings_between_tries_and_the_notifications_of_a_try_are_read() {
         let polish = json!({"name": "Polish", "runs": "inline", "waits_for_launch": false,
@@ -7203,7 +7203,7 @@ mod tests {
     }
 
     /// Protocol §12.7: a port is named by its pair, `port` beside `place`
-    /// wherever a place is named; and the two version fields.
+    /// wherever a place is named; and the two marking stamp fields.
     #[test]
     fn a_port_is_read_by_its_pair_wherever_a_place_is_named() {
         let n = notification(
@@ -7231,8 +7231,8 @@ mod tests {
             panic!("not landed: {n:?}");
         };
         assert_eq!(produced[0].place, PlaceName::port("Level 2", "Lobby"));
-        let versions = n.subnet_stamps().expect("both levels moved");
-        assert_eq!((versions["Level 1"], versions["Level 2"]), (8, 1));
+        let stamps = n.subnet_stamps().expect("both levels moved");
+        assert_eq!((stamps["Level 1"], stamps["Level 2"]), (8, 1));
         assert_eq!((n.outer_stamp(), n.state_stamp()), (None, Some(6)));
         // A pair and a name side by side.
         let n = notification(

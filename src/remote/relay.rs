@@ -27,7 +27,7 @@
 //! - **The hold rule.** A net process writes a request's notifications
 //!   before its response, and the mirror and the stepper depend on it.
 //!   [`Hold::receive`] drains the [`Inbox`] the carrier fills and holds back
-//!   a state-changing answer until the stream has brought its version, for
+//!   a state-changing answer until the stream has brought its stamp, for
 //!   two seconds at most, read from the time it is given.
 //! - **The stream.** [`Relay::worker`] reads the net's row for its worker,
 //!   [`Relay::events_url`] names the worker's stream, [`EventLines`] reads
@@ -273,7 +273,7 @@ fn gap_line(reason: &str) -> String {
 }
 
 /// What the carrier has written and `receive` has not yet handed over, with
-/// what the stream has said of the net's versions. A carrier keeps it where
+/// what the stream has said of the net's stamps. A carrier keeps it where
 /// its requests and its stream can both reach it.
 #[derive(Debug, Default)]
 pub(crate) struct Inbox {
@@ -282,12 +282,12 @@ pub(crate) struct Inbox {
     /// `subprocess_output` lines, for `stderr`.
     stderr: VecDeque<String>,
     /// The envelope `marking_stamp` of the net's latest event (the latest,
-    /// not the highest, so that it follows versions that start over),
+    /// not the highest, so that it follows stamps that start over),
     /// moved in the same call as the line it came with: the hold rule's
     /// first baseline. A `nested` event's envelope carries the loaded net's
-    /// version, which an inner event does not move.
+    /// stamp, which an inner event does not move.
     stream_stamp: u64,
-    /// The same for each inner net, by nested id: the inner version of its
+    /// The same for each inner net, by nested id: the inner stamp of its
     /// latest `nested` event that carried one.
     inner_stamps: HashMap<String, u64>,
     /// How many times the loaded net has reloaded, each of which mints
@@ -317,7 +317,7 @@ pub(crate) struct Inbox {
 /// One line for `receive`, from a request or the stream.
 #[derive(Debug)]
 pub(crate) enum Incoming {
-    /// An answer without a version, or a line a carrier writes itself:
+    /// An answer without a stamp, or a line a carrier writes itself:
     /// handed over as it comes.
     Line(String),
     /// A notification from the stream, a gap among them: handed over as it
@@ -329,7 +329,7 @@ pub(crate) enum Incoming {
 }
 
 /// Which net a request names, for the hold rule's baselines: each net has
-/// versions of its own (protocol §12.3), so an answer about an inner net is
+/// stamps of its own (protocol §12.3), so an answer about an inner net is
 /// weighed against that net's events and answers, never the loaded net's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Addressed {
@@ -342,14 +342,14 @@ enum Addressed {
     Inner(Option<String>),
 }
 
-/// An answer whose result carries a `marking_stamp`, with that version,
+/// An answer whose result carries a `marking_stamp`, with that stamp,
 /// so that `receive` need not read the line again.
 #[derive(Debug)]
 pub(crate) struct Answer {
     line: String,
     /// The `marking_stamp` its result reflects.
-    version: u64,
-    /// The net it is about, whose version that is.
+    stamp: u64,
+    /// The net it is about, whose stamp that is.
     net: Addressed,
     /// Whether it answers a state-changing request, which the hold rule
     /// applies to.
@@ -424,10 +424,10 @@ impl Inbox {
     }
 
     /// One of the net's own events off the stream, with the envelope's
-    /// version.
-    fn deliver(&mut self, kind: &str, data: Value, version: Option<u64>) {
-        if let Some(version) = version {
-            self.stream_stamp = version;
+    /// stamp.
+    fn deliver(&mut self, kind: &str, data: Value, stamp: Option<u64>) {
+        if let Some(stamp) = stamp {
+            self.stream_stamp = stamp;
         }
         match kind {
             "nested" => {
@@ -437,7 +437,7 @@ impl Inbox {
                     self.inner_stamps.insert(nested_id.to_string(), inner);
                 }
             }
-            // Every inner net is minted afresh, its versions from the start.
+            // Every inner net is minted afresh, its stamps from the start.
             "reloaded" => {
                 self.inner_stamps.clear();
                 self.reloads += 1;
@@ -527,8 +527,8 @@ impl Inbox {
         self.stderr.drain(..).collect()
     }
 
-    /// The version the stream has brought `net` to: the envelope version of
-    /// the loaded net's latest event, or the inner version of an inner net's
+    /// The stamp the stream has brought `net` to: the envelope stamp of
+    /// the loaded net's latest event, or the inner stamp of an inner net's
     /// latest `nested` event (none yet is 0); `None` for a net no event can
     /// be matched to.
     fn stream_stamp(&self, net: &Addressed) -> Option<u64> {
@@ -571,7 +571,7 @@ impl Hold {
     /// Every line `inbox` holds that may be handed over at `now`, the
     /// carrier's time: notifications and reads as they came, and each
     /// state-changing answer after the notifications read so far, once the
-    /// stream has reached its version or it has waited two seconds. Once the
+    /// stream has reached its stamp or it has waited two seconds. Once the
     /// transport has ended and every line before the end has been handed
     /// over, the reason, now and on every later call.
     pub(crate) fn receive(
@@ -595,14 +595,14 @@ impl Hold {
             match item {
                 Incoming::Line(line) | Incoming::Event(line) => lines.push(line),
                 Incoming::Answer(mut answer) if answer.changes_state => {
-                    // The hold rule: it waits only when its version is
+                    // The hold rule: it waits only when its stamp is
                     // beyond both what the stream and what the answers so
                     // far have said of its net.
                     answer.waits = inbox
                         .stream_stamp(&answer.net)
                         .zip(self.answered(&answer.net))
                         .is_some_and(|(stream, answered)| {
-                            answer.version > stream && answer.version > answered
+                            answer.stamp > stream && answer.stamp > answered
                         });
                     self.held.push(answer);
                 }
@@ -610,9 +610,9 @@ impl Hold {
             }
         }
         // Every state-changing answer goes after the notifications read so
-        // far, and one that waits goes once they reach its version, every
+        // far, and one that waits goes once they reach its stamp, every
         // one of which is then in `lines` or was handed over before, since
-        // the version and its line move together, in one call on the inbox.
+        // the stamp and its line move together, in one call on the inbox.
         let (ready, waiting): (Vec<Answer>, Vec<Answer>) = std::mem::take(&mut self.held)
             .into_iter()
             .partition(|answer| {
@@ -620,16 +620,16 @@ impl Hold {
                     || dead.is_some()
                     || inbox
                         .stream_stamp(&answer.net)
-                        .is_none_or(|stream| answer.version <= stream)
+                        .is_none_or(|stream| answer.stamp <= stream)
                     || now.saturating_sub(answer.since) >= HOLD_LIMIT
             });
         self.held = waiting;
         for answer in ready {
             let stream = inbox.stream_stamp(&answer.net).unwrap_or_default();
-            if answer.waits && answer.version > stream && dead.is_none() {
+            if answer.waits && answer.stamp > stream && dead.is_none() {
                 debug!(
                     "handed over an answer at version {} after {HOLD_LIMIT:?}; the stream is at {stream}",
-                    answer.version
+                    answer.stamp
                 );
             }
             self.hand_over(answer, &mut lines);
@@ -645,7 +645,7 @@ impl Hold {
         }
     }
 
-    /// The version of the latest answer about `net` handed over, the hold
+    /// The stamp of the latest answer about `net` handed over, the hold
     /// rule's second baseline; `None` for a net no event can be matched to.
     fn answered(&self, net: &Addressed) -> Option<u64> {
         match net {
@@ -657,13 +657,13 @@ impl Hold {
         }
     }
 
-    /// An answer with a version is handed over: it is the latest about its
+    /// An answer with a stamp is handed over: it is the latest about its
     /// net.
     fn hand_over(&mut self, answer: Answer, lines: &mut Vec<String>) {
         match answer.net {
-            Addressed::Outer => self.answered_stamp = answer.version,
+            Addressed::Outer => self.answered_stamp = answer.stamp,
             Addressed::Inner(Some(nested_id)) => {
-                self.answered_inner.insert(nested_id, answer.version);
+                self.answered_inner.insert(nested_id, answer.stamp);
             }
             Addressed::Inner(None) => {}
         }
@@ -824,7 +824,7 @@ pub(crate) struct Call {
     pub(crate) timeout: Duration,
     /// Whether the answer waits for the stream (the hold rule).
     changes_state: bool,
-    /// The net it names, whose version its answer carries.
+    /// The net it names, whose stamp its answer carries.
     net: Addressed,
     /// Whether it is `set_filter`, which every request sent after it waits
     /// for (the filter gate).
@@ -867,7 +867,7 @@ impl Request {
                     return Ok(Incoming::Line(error_line(id, "internal", &message)));
                 }
             };
-            let version = result.get("marking_stamp").and_then(Value::as_u64);
+            let stamp = result.get("marking_stamp").and_then(Value::as_u64);
             // An inner net named by path is known by the nested id its answer
             // carries.
             let net = match &call.net {
@@ -880,10 +880,10 @@ impl Request {
                 net => net.clone(),
             };
             let line = json!({ "id": id, "result": result }).to_string();
-            let incoming = match version {
-                Some(version) => Incoming::Answer(Answer {
+            let incoming = match stamp {
+                Some(stamp) => Incoming::Answer(Answer {
                     line,
-                    version,
+                    stamp,
                     net,
                     changes_state: call.changes_state,
                     waits: false,
@@ -1597,8 +1597,8 @@ impl Stream {
             self.cursor = Some(last.max(seq));
         }
         if ours {
-            let version = envelope.get("marking_stamp").and_then(Value::as_u64);
-            inbox.deliver(&kind, payload, version);
+            let stamp = envelope.get("marking_stamp").and_then(Value::as_u64);
+            inbox.deliver(&kind, payload, stamp);
         }
         Flow::Go
     }
@@ -1931,14 +1931,14 @@ mod tests {
 
     fn answer(
         id: &str,
-        version: u64,
+        stamp: u64,
         net: Addressed,
         changes_state: bool,
         since: Duration,
     ) -> Incoming {
         Incoming::Answer(Answer {
-            line: json!({"id": id, "result": {"marking_stamp": version}}).to_string(),
-            version,
+            line: json!({"id": id, "result": {"marking_stamp": stamp}}).to_string(),
+            stamp,
             net,
             changes_state,
             waits: false,
@@ -1946,12 +1946,12 @@ mod tests {
         })
     }
 
-    /// An event of the loaded net at `version`, as the stream delivers it.
-    fn event(inbox: &mut Inbox, version: u64, padding: usize) {
+    /// An event of the loaded net at `stamp`, as the stream delivers it.
+    fn event(inbox: &mut Inbox, stamp: u64, padding: usize) {
         inbox.deliver(
             "fired",
-            json!({"transition": "Sort", "marking_stamp": version, "pad": "x".repeat(padding)}),
-            Some(version),
+            json!({"transition": "Sort", "marking_stamp": stamp, "pad": "x".repeat(padding)}),
+            Some(stamp),
         );
     }
 
@@ -1962,8 +1962,8 @@ mod tests {
         let now = Duration::ZERO;
         event(&mut inbox, 1, 0);
         inbox.push(answer("1", 1, Addressed::Outer, false, now));
-        for version in 2..=UNREAD_EVENTS as u64 + 1 {
-            event(&mut inbox, version, 0);
+        for stamp in 2..=UNREAD_EVENTS as u64 + 1 {
+            event(&mut inbox, stamp, 0);
         }
         inbox.push(answer("2", 9, Addressed::Inner(None), false, now));
         // One more past the bound drops all of them, in one go.
@@ -1987,12 +1987,12 @@ mod tests {
             "{}",
             lines[0]
         );
-        // The stream's version still moved with every event, for the hold
+        // The stream's stamp still moved with every event, for the hold
         // rule.
         assert_eq!(inbox.stream_stamp, UNREAD_EVENTS as u64 + 1);
         // A read starts the count again: as many again are kept.
-        for version in 0..UNREAD_EVENTS as u64 {
-            event(&mut inbox, version, 0);
+        for stamp in 0..UNREAD_EVENTS as u64 {
+            event(&mut inbox, stamp, 0);
         }
         assert_eq!(
             hold.receive(&mut inbox, now).expect("lines").len(),
@@ -2005,8 +2005,8 @@ mod tests {
         let mut inbox = Inbox::default();
         let mut hold = Hold::default();
         // Four events of five megabytes: the fourth passes sixteen MiB.
-        for version in 1..=4 {
-            event(&mut inbox, version, 5_000_000);
+        for stamp in 1..=4 {
+            event(&mut inbox, stamp, 5_000_000);
         }
         let lines = hold.receive(&mut inbox, Duration::ZERO).expect("lines");
         assert_eq!(lines.len(), 1);
@@ -2046,7 +2046,7 @@ mod tests {
         let cabin = || Addressed::Inner(Some("c-17".into()));
         inbox.stream_stamp = 30;
         inbox.inner_stamps.insert("c-17".into(), 4);
-        // A read of the cabin at its own version 4, and an inject into
+        // A read of the cabin at its own stamp 4, and an inject into
         // it that its `nested` event has not reached yet.
         inbox.push(answer("1", 4, cabin(), false, now));
         inbox.push(answer("2", 5, cabin(), true, now));
@@ -2896,7 +2896,7 @@ mod tests {
         #[derive(Debug, Clone)]
         enum InboxOp {
             OuterEvent {
-                version: u64,
+                stamp: u64,
             },
             InnerEvent {
                 idx: u8,
@@ -2912,7 +2912,7 @@ mod tests {
             PlainLine,
             Answer {
                 net: TargetNet,
-                version: u64,
+                stamp: u64,
                 changes_state: bool,
             },
             Receive {
@@ -2926,7 +2926,7 @@ mod tests {
 
         fn arb_inbox_op() -> impl Strategy<Value = InboxOp> {
             prop_oneof![
-                4 => (0u64..12).prop_map(|version| InboxOp::OuterEvent { version }),
+                4 => (0u64..12).prop_map(|stamp| InboxOp::OuterEvent { stamp }),
                 4 => (0u8..3, 0u64..12)
                     .prop_map(|(idx, inner_stamp)| InboxOp::InnerEvent { idx, inner_stamp }),
                 1 => (0u64..5).prop_map(|outer_stamp| InboxOp::Reload { outer_stamp }),
@@ -2935,9 +2935,9 @@ mod tests {
                 1 => Just(InboxOp::DrainStderr),
                 3 => Just(InboxOp::PlainLine),
                 6 => (arb_target_net(), 0u64..12, any::<bool>()).prop_map(
-                    |(net, version, changes_state)| InboxOp::Answer {
+                    |(net, stamp, changes_state)| InboxOp::Answer {
                         net,
-                        version,
+                        stamp,
                         changes_state,
                     },
                 ),
@@ -3402,11 +3402,11 @@ mod tests {
 
                 for op in ops {
                     match op {
-                        InboxOp::OuterEvent { version } => {
+                        InboxOp::OuterEvent { stamp } => {
                             inbox.deliver(
                                 "fired",
-                                json!({"transition": "T", "marking_stamp": version}),
-                                Some(version),
+                                json!({"transition": "T", "marking_stamp": stamp}),
+                                Some(stamp),
                             );
                         }
                         InboxOp::InnerEvent { idx, inner_stamp } => {
@@ -3465,7 +3465,7 @@ mod tests {
                         }
                         InboxOp::Answer {
                             net,
-                            version,
+                            stamp,
                             changes_state,
                         } => {
                             let prefix = if changes_state { "sc" } else { "rd" };
@@ -3473,12 +3473,12 @@ mod tests {
                             next_seq += 1;
                             let since = Duration::from_millis(clock_ms);
                             if matches!(net, TargetNet::Outer) {
-                                outer_stamps.insert(id.clone(), version);
+                                outer_stamps.insert(id.clone(), stamp);
                             }
-                            inbox.push(answer(&id, version, net.addressed(), changes_state, since));
+                            inbox.push(answer(&id, stamp, net.addressed(), changes_state, since));
                             if !hold_errored {
                                 if changes_state {
-                                    pending_sc.insert(id, version);
+                                    pending_sc.insert(id, stamp);
                                 } else {
                                     expected_immediate.push_back(id);
                                 }

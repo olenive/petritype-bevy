@@ -434,7 +434,7 @@ fn the_mirror_holds_what_the_servers_state_lists_before_and_after_a_step() {
     let (mut app, lines) = live(&outside, &net);
     let state = server_read(&outside, &net, "/execution/state");
     eprintln!(
-        "live: runtime {:?}, net {:?}, generation {}, version {}; sent {:?}",
+        "live: runtime {:?}, net {:?}, generation {}, stamp {}; sent {:?}",
         remote(&app).runtime(),
         remote(&app).net_name(),
         remote(&app).generation(),
@@ -453,13 +453,13 @@ fn the_mirror_holds_what_the_servers_state_lists_before_and_after_a_step() {
     let step = lines.last_id("step").expect("a step sent");
     eprintln!("step: {}", said(&lines.answer(&step).expect("answered")));
     // The events of the step may come after its answer: wait until the
-    // mirror is at the server's version.
+    // mirror is at the server's stamp.
     let after = server_read(&outside, &net, "/execution/state");
-    wait_for(&mut app, "the server's version", |app| {
+    wait_for(&mut app, "the server's stamp", |app| {
         remote(app).marking_stamp() == after["marking_stamp"]
     });
     eprintln!(
-        "stepped: version {} to {}, tokens {:?}",
+        "stepped: stamp {} to {}, tokens {:?}",
         state["marking_stamp"],
         after["marking_stamp"],
         mirror_tokens(&mut app)
@@ -848,7 +848,7 @@ fn a_step_that_outlasts_the_servers_bound() {
     let (mut app, lines) = live(&outside, &net);
     // From its start, so that its transition is enabled.
     reset(&mut app, &lines);
-    let version = remote(&app).marking_stamp();
+    let stamp = remote(&app).marking_stamp();
     let started = Instant::now();
     let from = lines.received.lock().expect("not poisoned").len();
     app.world_mut().resource_mut::<Stepper>().request_fire();
@@ -870,11 +870,11 @@ fn a_step_that_outlasts_the_servers_bound() {
         if !busy && busy_from.is_some() && busy_to.is_none() {
             busy_to = Some(at);
         }
-        if remote(&app).marking_stamp() > version + 1 && landed.is_none() {
+        if remote(&app).marking_stamp() > stamp + 1 && landed.is_none() {
             landed = Some(at);
         }
         let now = format!(
-            "{} | stepper {:?} | version {}",
+            "{} | stepper {:?} | stamp {}",
             remote(&app).status(),
             FirePhase::of(app.world().resource::<Stepper>()),
             remote(&app).marking_stamp()
@@ -905,7 +905,7 @@ fn a_step_that_outlasts_the_servers_bound() {
                 asked_at.elapsed().as_millis()
             ));
         }
-        if remote(&app).marking_stamp() > version + 1 && remote(&app).busy().is_none() {
+        if remote(&app).marking_stamp() > stamp + 1 && remote(&app).busy().is_none() {
             break;
         }
         assert!(
@@ -1031,7 +1031,7 @@ fn server_count(state: &Value, name: &str) -> u64 {
 }
 
 /// Steps once through the stepper, as `Right` does, and waits until the
-/// step is answered and the mirror is at the server's version.
+/// step is answered and the mirror is at the server's stamp.
 #[track_caller]
 fn step_once(app: &mut App, lines: &Lines, outside: &Outside, net: &str) -> String {
     let before = lines.last_id("step");
@@ -1047,7 +1047,7 @@ fn step_once(app: &mut App, lines: &Lines, outside: &Outside, net: &str) -> Stri
         answer.is_some()
     });
     let state = server_read(outside, net, "/execution/state?token_limit=0");
-    wait_for(app, "the mirror at the server's version", |app| {
+    wait_for(app, "the mirror at the server's stamp", |app| {
         remote(app).marking_stamp() == state["marking_stamp"]
             && FirePhase::of(app.world().resource::<Stepper>()) == FirePhase::Ready
     });
@@ -1078,7 +1078,7 @@ fn a_silent_net_while_its_transition_function_runs() {
     // From its start, whatever a test before left.
     reset(&mut app, &lines);
     eprintln!("live in {} ms", opened.elapsed().as_millis());
-    let version = remote(&app).marking_stamp();
+    let stamp = remote(&app).marking_stamp();
     let started = Instant::now();
     let mut seen_sent = lines.sent.lock().expect("not poisoned").len();
     let mut seen_received = lines.received.lock().expect("not poisoned").len();
@@ -1103,11 +1103,11 @@ fn a_silent_net_while_its_transition_function_runs() {
         if !busy && busy_from.is_some() && busy_to.is_none() {
             busy_to = Some(at);
         }
-        if remote(&app).marking_stamp() > version && landed.is_none() {
+        if remote(&app).marking_stamp() > stamp && landed.is_none() {
             landed = Some(at);
         }
         let now = format!(
-            "{} | stepper {:?} | running {} | version {}",
+            "{} | stepper {:?} | running {} | stamp {}",
             remote(&app).status(),
             FirePhase::of(app.world().resource::<Stepper>()),
             remote(&app).running(),
@@ -1135,7 +1135,7 @@ fn a_silent_net_while_its_transition_function_runs() {
                 match line["method"].as_str() {
                     Some("heartbeat") => heartbeats.push(format!(
                         "{at:5.1} s  heartbeat: step_started_at {}, executing_transition {}, \
-                         running {}, version {}; the busy words {}",
+                         running {}, stamp {}; the busy words {}",
                         if line["params"]["step_started_at"].is_null() {
                             "absent"
                         } else {
@@ -1273,12 +1273,12 @@ fn a_silent_net_while_its_transition_function_runs() {
     assert_eq!(mirror_tokens(&mut app), server_tokens(&state));
 
     // A reset through the viewer.
-    let (generation, version) = (remote(&app).generation(), remote(&app).marking_stamp());
+    let (generation, stamp) = (remote(&app).generation(), remote(&app).marking_stamp());
     reset(&mut app, &lines);
     let after = server_read(&outside, &net, "/execution/state");
     eprintln!(
-        "reset: generation {generation} to {}, marking stamp {version} to {} (the server's: \
-         generation {}, version {})",
+        "reset: generation {generation} to {}, marking stamp {stamp} to {} (the server's: \
+         generation {}, stamp {})",
         remote(&app).generation(),
         remote(&app).marking_stamp(),
         after["generation"],
@@ -1315,7 +1315,7 @@ fn a_silent_net_started_and_stopped() {
     let mut last = String::new();
     let (mut start_answered, mut stop_sent, mut stop_answered, mut landed, mut stopped) =
         (None, None, None, None, None);
-    let mut version = None;
+    let mut stamp = None;
     loop {
         update(&mut app);
         let at = started.elapsed().as_secs_f64();
@@ -1326,7 +1326,7 @@ fn a_silent_net_started_and_stopped() {
                 let params = &line["params"];
                 heard.push(match line["method"].as_str() {
                     Some(method) => format!(
-                        "{at:5.1} s  {method}: running {}, version {}{}",
+                        "{at:5.1} s  {method}: running {}, stamp {}{}",
                         params["running"],
                         params["marking_stamp"],
                         match params["executing_transition"].as_str() {
@@ -1350,7 +1350,7 @@ fn a_silent_net_started_and_stopped() {
             seen_received = received.len();
         }
         let now = format!(
-            "{} | running {} | version {}",
+            "{} | running {} | stamp {}",
             remote(&app).status(),
             remote(&app).running(),
             remote(&app).marking_stamp()
@@ -1365,7 +1365,7 @@ fn a_silent_net_started_and_stopped() {
                 .is_some_and(|id| lines.answer(&id).is_some())
         {
             start_answered = Some(at);
-            version = Some(remote(&app).marking_stamp());
+            stamp = Some(remote(&app).marking_stamp());
         }
         // Stop, three seconds into the second firing.
         if let Some(answered) = start_answered
@@ -1382,10 +1382,10 @@ fn a_silent_net_started_and_stopped() {
         {
             stop_answered = Some(at);
         }
-        if let Some(version) = version
+        if let Some(stamp) = stamp
             && landed.is_none()
             && stop_sent.is_some()
-            && remote(&app).marking_stamp() > version
+            && remote(&app).marking_stamp() > stamp
         {
             landed = Some(at);
         }
@@ -1683,12 +1683,12 @@ fn a_rich_net_paged_to_its_ends_its_keys_controls_and_one_inject() {
     }
 
     // A reset through the viewer.
-    let (generation, version) = (remote(&app).generation(), remote(&app).marking_stamp());
+    let (generation, stamp) = (remote(&app).generation(), remote(&app).marking_stamp());
     reset(&mut app, &lines);
     let after = server_read(&outside, &net, "/execution/state");
     eprintln!(
-        "reset: generation {generation} to {}, marking stamp {version} to {} (the server's: \
-         generation {}, version {})",
+        "reset: generation {generation} to {}, marking stamp {stamp} to {} (the server's: \
+         generation {}, stamp {})",
         remote(&app).generation(),
         remote(&app).marking_stamp(),
         after["generation"],
@@ -1820,7 +1820,7 @@ fn a_rich_net_run_to_its_end_and_a_parcel_into_its_subnet() {
         .map(|net| net.version())
         .expect("the view's net");
     eprintln!(
-        "the depot by nested id {nested_id}: version {inner_stamp}, the server's {}; places {:?}",
+        "the depot by nested id {nested_id}: stamp {inner_stamp}, the server's {}; places {:?}",
         inner["marking_stamp"],
         server_tokens(&inner)
             .iter()
@@ -1855,15 +1855,11 @@ fn a_rich_net_run_to_its_end_and_a_parcel_into_its_subnet() {
         &net,
         &format!("/execution/state?nested_id={nested_id}"),
     );
-    wait_for(
-        &mut app,
-        "the depot's view at the server's version",
-        |app| {
-            remote(app)
-                .inner_net_view(view)
-                .is_some_and(|net| net.version() == inner["marking_stamp"])
-        },
-    );
+    wait_for(&mut app, "the depot's view at the server's stamp", |app| {
+        remote(app)
+            .inner_net_view(view)
+            .is_some_and(|net| net.version() == inner["marking_stamp"])
+    });
     // A token inside, by its nested id.
     let token = inner["marking"]["places"]
         .as_object()

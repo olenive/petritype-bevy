@@ -1,12 +1,12 @@
 //! Subnet places over the wire, headless (DESIGN §3.12, protocol §12.7):
 //! the wire shapes of a net with subnet places, read into the model a net
 //! in process fills, and the rule by which the two views of a port are kept
-//! level, each net's version moving by the value a notification gives for
+//! level, each net's stamp moving by the value a notification gives for
 //! it.
 //!
 //! The first tests play lines in the Python runner's shapes, by hand,
 //! through a scripted transport: a firing launched and landed, a change of a port
-//! told by either net, one notification carrying both versions, a gap, a
+//! told by either net, one notification carrying both stamps, a gap, a
 //! view opened late, a failure that puts a token back, a page and a query
 //! that name a port by its pair. Their net, `dungeon`, is written for them
 //! and served by no runner: shaped as the conformance net `levels`, a world
@@ -128,11 +128,11 @@ fn subnet_entry(
     })
 }
 
-/// The world at `version` with `marking`.
-fn world(version: u64, marking: Value) -> Value {
+/// The world at `stamp` with `marking`.
+fn world(stamp: u64, marking: Value) -> Value {
     json!({
         "protocol_version": 4, "runtime": "python", "net": "dungeon", "generation": 1,
-        "marking_stamp": version, "running": false, "running_stamp": 0,
+        "marking_stamp": stamp, "running": false, "running_stamp": 0,
         "topology": world_topology(),
         "transitions": {
             "Enter": wire_transition_state(true),
@@ -159,9 +159,9 @@ fn seeded() -> Value {
     )
 }
 
-/// A level's own state, `get_state {nested_id}` answered, at `version`,
+/// A level's own state, `get_state {nested_id}` answered, at `stamp`,
 /// its ports marked as such. `Wait` passes a hero in the lobby back there.
-fn level(nested_id: &str, name: &str, version: u64, places: [&[Value]; 3]) -> Value {
+fn level(nested_id: &str, name: &str, stamp: u64, places: [&[Value]; 3]) -> Value {
     let port = |name: &str| {
         let mut place = hero_place(name);
         place["port"] = json!(true);
@@ -169,7 +169,7 @@ fn level(nested_id: &str, name: &str, version: u64, places: [&[Value]; 3]) -> Va
     };
     json!({
         "protocol_version": 4, "runtime": "python", "net": name, "generation": 1,
-        "marking_stamp": version, "running": false, "running_stamp": 0,
+        "marking_stamp": stamp, "running": false, "running_stamp": 0,
         "path": [{"place": name}], "nested_id": nested_id, "template": "Level",
         "topology": {
             "places": [port("Lobby"), hero_place("Arena"), port("Exit Hall")],
@@ -239,15 +239,15 @@ fn says(handle: &ScriptedHandle, method: &str, params: Value) {
 }
 
 /// The world's `Enter` as its firing `firing`: Ada (1) taken from the
-/// `Door` at the world's `version`, and landed in level 1's lobby, hero 1
-/// there, at `version + 1`, level 1 then at `level`.
-fn enter(handle: &ScriptedHandle, firing: u64, version: u64, level: u64) {
+/// `Door` at the world's `stamp`, and landed in level 1's lobby, hero 1
+/// there, at `stamp + 1`, level 1 then at `level`.
+fn enter(handle: &ScriptedHandle, firing: u64, stamp: u64, level: u64) {
     says(
         handle,
         "launched",
         json!({"firing": firing, "transition": "Enter",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Door", "id": "1", "does": "take"}],
-               "marking_stamp": version, "running": false, "running_stamp": 0}),
+               "marking_stamp": stamp, "running": false, "running_stamp": 0}),
     );
     says(
         handle,
@@ -256,7 +256,7 @@ fn enter(handle: &ScriptedHandle, firing: u64, version: u64, level: u64) {
                "produced": [{"arc": "hero", "place": "Level 1", "port": "Lobby", "id": "1",
                              "label": label("Ada", false)}],
                "duration_ms": 0.1, "subnet_marking_stamps": {"Level 1": level},
-               "marking_stamp": version + 1, "running": false, "running_stamp": 0}),
+               "marking_stamp": stamp + 1, "running": false, "running_stamp": 0}),
     );
 }
 
@@ -287,7 +287,7 @@ fn walk_in(handle: &ScriptedHandle, outer: u64, level: u64) {
 }
 
 /// The scripted runner says `event` happened in the level `nested_id`, the
-/// world's version `outer` on the wrapper.
+/// world's stamp `outer` on the wrapper.
 fn inside(handle: &ScriptedHandle, nested_id: &str, name: &str, outer: u64, event: Value) {
     notify(
         handle,
@@ -361,7 +361,7 @@ fn inside_count(app: &mut App, place: PlaceId) -> Option<usize> {
         .expect("the reader runs")
 }
 
-/// What a view's net holds in `place`, and its version.
+/// What a view's net holds in `place`, and its stamp.
 fn in_view(app: &App, view: InnerViewId, place: PlaceId) -> (Vec<TokenId>, u64) {
     let net = remote(app).inner_net_view(view).expect("a live view");
     (net.tokens(place), net.version())
@@ -467,11 +467,11 @@ fn a_subnet_place_reads_as_a_box_whose_ports_are_named_by_their_pairs() {
 
 /// The lines the Python runner writes for `Enter` and level 1's `Walk In`
 /// (protocol §12.7's example): the world's firing into the port tells both
-/// versions, the level's firing out of it tells the world's beside its own,
+/// stamps, the level's firing out of it tells the world's beside its own,
 /// on the event and on the wrapper. Each net's mirror moves to the value
 /// given for it, neither sees a gap, and neither asks for a whole state.
 #[test]
-fn a_change_of_a_port_told_by_either_net_reaches_both_views_at_the_versions_given() {
+fn a_change_of_a_port_told_by_either_net_reaches_both_views_at_the_stamps_given() {
     let (mut app, handle) = live();
     let view = open(
         &mut app,
@@ -526,7 +526,7 @@ fn a_change_of_a_port_told_by_either_net_reaches_both_views_at_the_versions_give
     assert_eq!(
         in_view(&app, view, LOBBY),
         (vec![token(1)], 1),
-        "the level's, at its version"
+        "the level's, at its stamp"
     );
     assert_eq!(
         inside_count(&mut app, LEVEL_1),
@@ -541,7 +541,7 @@ fn a_change_of_a_port_told_by_either_net_reaches_both_views_at_the_versions_give
     );
     assert_no_refetch(&handle);
 
-    // `Walk In`, told by the level: its version and the world's.
+    // `Walk In`, told by the level: its stamp and the world's.
     clear_flashes(&mut app);
     inside(
         &handle,
@@ -653,7 +653,7 @@ fn a_ports_token_replaced_from_the_world_is_read_again_in_the_levels_view() {
 }
 
 /// A firing wholly inside a level touches no port: only the level's
-/// version moves, and the box still flashes and lights its thumbnail cell.
+/// stamp moves, and the box still flashes and lights its thumbnail cell.
 #[test]
 fn a_firing_wholly_inside_moves_the_level_alone_and_flashes_the_box() {
     let (transport, handle) = ScriptedTransport::new();
@@ -729,7 +729,7 @@ fn activity_level(app: &App, place: PlaceId) -> f32 {
 }
 
 /// `Climb`, launched and landed at once: its launch takes from level 1's
-/// exit hall and carries level 1's version, its landing puts into level 2's
+/// exit hall and carries level 1's stamp, its landing puts into level 2's
 /// lobby and carries level 2's; each level's view takes its own half.
 #[test]
 fn one_firing_from_one_subnets_port_into_anothers_moves_both_levels() {
@@ -811,11 +811,11 @@ fn one_firing_from_one_subnets_port_into_anothers_moves_both_levels() {
 /// and the level's own `Go Up` takes a hero from the level's port `Hall`
 /// and the guide waiting at the floor's port, and puts the hero there. Its
 /// launch, in a `nested` line as the Rust runner tells an inner firing,
-/// carries the world's version and the floor's beside the level's; its
+/// carries the world's stamp and the floor's beside the level's; its
 /// landing the floor's and the level's. Each net moves by the value given
 /// for it.
 #[test]
-fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
+fn one_notification_carrying_both_stamps_moves_the_three_nets_it_touches() {
     let (mut app, handle) = scripted(Some("tower"));
     let tower = json!({
         "protocol_version": 4, "runtime": "rust", "net": "tower", "generation": 1,
@@ -1035,11 +1035,11 @@ fn one_notification_carrying_both_versions_moves_the_three_nets_it_touches() {
 /// The tower's one subnet place.
 const LEVEL_1_OF_TOWER: PlaceId = PlaceId::new(0);
 
-/// A view opened late reads its state at its own version, the changes told
+/// A view opened late reads its state at its own stamp, the changes told
 /// before it opened already in it, and follows from there; one told while
 /// its state is on its way is in that state too (protocol §4.1).
 #[test]
-fn a_view_opened_late_reads_its_state_at_its_own_version_and_follows() {
+fn a_view_opened_late_reads_its_state_at_its_own_stamp_and_follows() {
     let (mut app, handle) = live();
     // `Enter`, with no view of the level open: the world alone keeps it.
     enter(&handle, 1, 1, 1);
@@ -1085,10 +1085,10 @@ fn a_view_opened_late_reads_its_state_at_its_own_version_and_follows() {
 }
 
 /// A value beyond the next for one net is a gap in that net alone: the
-/// level's view, told a version it skipped, reads its state again, and the
+/// level's view, told a stamp it skipped, reads its state again, and the
 /// world, told one by the level, reads its own.
 #[test]
-fn a_skipped_version_is_a_gap_in_that_net_alone() {
+fn a_skipped_stamp_is_a_gap_in_that_net_alone() {
     let (mut app, handle) = live();
     let view = open(
         &mut app,
@@ -1116,7 +1116,7 @@ fn a_skipped_version_is_a_gap_in_that_net_alone() {
     tick(&mut app);
     assert_eq!(in_view(&app, view, LOBBY), (vec![token(1)], 2));
 
-    // The world told a version it skipped, by the level.
+    // The world told a stamp it skipped, by the level.
     walk_in(&handle, 5, 3);
     app.update();
     let asked = take_requests(&handle);
@@ -1935,11 +1935,11 @@ fn the_rust_runner_shows_a_level_on_the_canvas_while_the_world_steps() {
 
 /// What an abandoned function kept at a port comes free at its return, a
 /// change of the port for the net across (protocol §12.7): the world's
-/// `function_returned` carries level 1's new version, and level 1's the
+/// `function_returned` carries level 1's new stamp, and level 1's the
 /// world's. Each net's mirror moves to the value given, neither sees a
 /// gap, and neither asks for a whole state.
 #[test]
-fn a_function_returned_at_a_port_moves_the_net_across_to_the_version_given() {
+fn a_function_returned_at_a_port_moves_the_net_across_to_the_stamp_given() {
     let (mut app, handle) = live();
     let view = open(
         &mut app,

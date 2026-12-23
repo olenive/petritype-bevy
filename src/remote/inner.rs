@@ -7,7 +7,7 @@
 //! view's net: the views form a tree, a child holding its parent open and
 //! closing with it, at any depth. Its state is read once with
 //! `get_state {nested_id}` and kept from then on by the `nested`
-//! notifications of that net, applied to a mirror of its own by the version
+//! notifications of that net, applied to a mirror of its own by the stamp
 //! rule, its own `marking_stamp` driving it; every read made of it names
 //! it by its nested id, which survives the token's moves. Any number may be
 //! open at once, one per inner net: a second open of the same net holds the
@@ -121,7 +121,7 @@ impl OuterTouch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Peek {
-    /// The inner net's version the answer reflects.
+    /// The inner net's stamp the answer reflects.
     pub marking_stamp: u64,
     /// Every place, in topology order, with how many tokens it holds.
     pub places: Vec<(String, usize)>,
@@ -168,7 +168,7 @@ impl Peek {
 pub(crate) struct PeekEntry {
     /// The last answer.
     answer: Option<Peek>,
-    /// The highest version of the inner net a `nested` has said.
+    /// The highest stamp of the inner net a `nested` has said.
     seen: u64,
     /// Whether a request is in the air: one at most.
     asking: bool,
@@ -218,9 +218,9 @@ pub(crate) struct Inner {
 }
 
 /// A net above a view opened with no view above it (DESIGN §3.5): its path,
-/// its nested id once known, and who holds it as of its version, read with
+/// its nested id once known, and who holds it as of its stamp, read with
 /// `get_state {path, token_limit: 0}` and kept fresh by its `held` lines,
-/// the newest by version winning.
+/// the newest by stamp winning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AroundNet {
     /// Its path, a beginning of the view's.
@@ -229,8 +229,8 @@ struct AroundNet {
     nested_id: Option<String>,
     /// The firings that hold it.
     held_by: Vec<wire::Holder>,
-    /// The version of the net that `held_by` is as of; 0 before any.
-    version: u64,
+    /// The stamp of the net that `held_by` is as of; 0 before any.
+    stamp: u64,
 }
 
 impl RemoteNet {
@@ -878,14 +878,14 @@ impl RemoteNet {
         view.net.install(mirror);
         view.live = true;
         view.sync += 1;
-        let version = view.net.mirror.marking_stamp;
+        let stamp = view.net.mirror.marking_stamp;
         self.revision += 1;
         // The canvas reads it now, or reads it afresh.
         if self.canvas_net() == Some(id) || self.canvas_net() != before {
             self.bump_canvas();
         }
         // What came for its net while it was read.
-        self.replay_held(super::Scope::Inner(id), held, version);
+        self.replay_held(super::Scope::Inner(id), held, stamp);
         self.read_again_what_moved(super::Scope::Inner(id));
         self.read_around(id);
     }
@@ -916,7 +916,7 @@ impl RemoteNet {
                         path: above,
                         nested_id: None,
                         held_by: Vec::new(),
-                        version: 0,
+                        stamp: 0,
                     })
             })
             .collect();
@@ -950,7 +950,7 @@ impl RemoteNet {
         };
         let read = |field: &str| result.get(field).cloned().unwrap_or(Value::Null);
         let nested_id = read("nested_id").as_str().map(str::to_string);
-        let version = read("marking_stamp").as_u64().unwrap_or(0);
+        let stamp = read("marking_stamp").as_u64().unwrap_or(0);
         let held_by: Vec<wire::Holder> =
             serde_json::from_value(read("held_by")).unwrap_or_default();
         let Some(net) = self
@@ -963,8 +963,8 @@ impl RemoteNet {
         if nested_id.is_some() {
             net.nested_id = nested_id;
         }
-        if version >= net.version {
-            net.version = version;
+        if stamp >= net.stamp {
+            net.stamp = stamp;
             if net.held_by != held_by {
                 net.held_by = held_by;
                 self.revision += 1;
@@ -995,9 +995,9 @@ impl RemoteNet {
                 Some(known) => known == nested_id,
                 None => net.path == path,
             };
-            if ours && *marking_stamp > net.version {
+            if ours && *marking_stamp > net.stamp {
                 net.nested_id = Some(nested_id.to_string());
-                net.version = *marking_stamp;
+                net.stamp = *marking_stamp;
                 changed |= net.held_by != *held_by;
                 net.held_by.clone_from(held_by);
             }
@@ -1013,13 +1013,13 @@ impl RemoteNet {
     /// view's (a level further down); it says a peek of that net is out of
     /// date; and if a view of that net is open, at any depth, it is
     /// unwrapped and applied to the view's mirror as if it were top-level,
-    /// its version the inner net's, its path the view's address. A change
+    /// its stamp the inner net's, its path the view's address. A change
     /// of the inner net between a firing of the net above and its landing
     /// is that firing touching it.
     ///
     /// For the subnet of a subnet place (DESIGN §3.12) it also reaches the
     /// net around the subnet, whichever view or the loaded net that is: a
-    /// change of a port goes into that net's mirror too, at the version the
+    /// change of a port goes into that net's mirror too, at the stamp the
     /// event gives for it, and the box flashes, there and in every net
     /// further up the path.
     pub(crate) fn on_nested(&mut self, path: Vec<PathStep>, nested_id: &str, event: Notification) {
@@ -1081,7 +1081,7 @@ impl RemoteNet {
     /// An event of the subnet `nested_id`, told by the subnet, reaching the
     /// net around it (protocol §12.7): a change of one of the subnet's
     /// ports, named by its own name, is applied to the place that net has
-    /// for the port, at the version the event gives for that net
+    /// for the port, at the stamp the event gives for that net
     /// (`outer_marking_stamp`), and the event is the box's activity: a
     /// flash for a firing, the ports it took from and put into lit. A
     /// `reloaded` of the subnet, which replaced it wholesale, reads that net
@@ -1151,8 +1151,8 @@ impl RemoteNet {
                 change,
             });
         }
-        if let Some(version) = event.outer_stamp() {
-            self.apply_told(scope, version, &changes, false);
+        if let Some(stamp) = event.outer_stamp() {
+            self.apply_told(scope, stamp, &changes, false);
         }
         if self.holds_state(scope)
             && let Some(net) = self.followed_mut(scope)
@@ -1212,13 +1212,13 @@ impl RemoteNet {
     /// A state notification of the net `scope` that changed ports of its
     /// subnet places (protocol §12.7): each subnet named in its
     /// `subnet_marking_stamps` whose view is open takes the change of its
-    /// port at the version given for it, as its own `Removed`, `Added` or
+    /// port at the stamp given for it, as its own `Removed`, `Added` or
     /// `Mutated`, a touch from above by the firing of `scope`'s net under
     /// way, as a change made inside a token's net is. At the firing's
     /// landing, the views below a subnet's whose tokens it took are asked
     /// after.
     pub(crate) fn tell_subnets(&mut self, scope: Scope, told: &Notification, lands: bool) {
-        let Some(versions) = told.subnet_stamps() else {
+        let Some(stamps) = told.subnet_stamps() else {
             return;
         };
         let Some(net) = self.followed(scope) else {
@@ -1226,7 +1226,7 @@ impl RemoteNet {
         };
         let mirror = &net.mirror;
         let mut work = Vec::new();
-        for (name, &version) in versions {
+        for (name, &stamp) in stamps {
             let Ok(subnet) = mirror.place_id(name) else {
                 continue;
             };
@@ -1277,11 +1277,11 @@ impl RemoteNet {
                     change,
                 });
             }
-            work.push((view, version, changes, places));
+            work.push((view, stamp, changes, places));
         }
         let firing = own_firing(told);
-        for (view, version, changes, places) in work {
-            self.apply_told(Scope::Inner(view), version, &changes, true);
+        for (view, stamp, changes, places) in work {
+            self.apply_told(Scope::Inner(view), stamp, &changes, true);
             self.follow_released_holders(Scope::Inner(view));
             for place in places {
                 self.touch_view(view, Some(&place), firing.clone());
@@ -1308,7 +1308,7 @@ impl RemoteNet {
             } => {
                 if self.awaits_state(scope) {
                     let held = super::Held::Enabled {
-                        version: marking_stamp,
+                        stamp: marking_stamp,
                         transitions,
                         threads,
                     };
@@ -1349,7 +1349,7 @@ impl RemoteNet {
                 let lands = landing(&state);
                 let ports = state.subnet_stamps().is_some().then(|| state.clone());
                 // Who holds the net, which the inspector says of it and of
-                // every view below it, moves no version of the loaded net.
+                // every view below it, moves no stamp of the loaded net.
                 if matches!(state, Notification::Held { .. }) {
                     self.revision += 1;
                 }
@@ -1945,7 +1945,7 @@ impl RemoteNet {
         self.peeks.get(nested_id).is_some_and(|entry| entry.gone)
     }
 
-    /// A `nested` of a peeked net: the version it says is the one the peek
+    /// A `nested` of a peeked net: the stamp it says is the one the peek
     /// must reach to be current. A `reloaded` inside replaced the net
     /// wholesale, and any answer is out of date.
     fn note_peek(&mut self, nested_id: &str, event: &Notification) {
@@ -1963,17 +1963,17 @@ impl RemoteNet {
                     entry.seen = 0;
                     return;
                 }
-                let version = entry
+                let stamp = entry
                     .answer
                     .as_ref()
                     .map_or(1, |answer| answer.marking_stamp.saturating_add(1));
-                entry.seen = entry.seen.max(version);
+                entry.seen = entry.seen.max(stamp);
             }
             other => {
-                let Some(version) = other.state_stamp() else {
+                let Some(stamp) = other.state_stamp() else {
                     return;
                 };
-                entry.seen = entry.seen.max(version);
+                entry.seen = entry.seen.max(stamp);
             }
         }
     }
@@ -2344,7 +2344,7 @@ mod tests {
 
     /// A view of a net whose token a firing took says which firing holds
     /// it, and the room that firing reserved in it, as the net's own `held`
-    /// lines tell them (protocol §12.3), each moving its version by one,
+    /// lines tell them (protocol §12.3), each moving its stamp by one,
     /// with nothing read: until the firing lands, when the room comes back;
     /// passed on back where the mirror sees it, the token is not asked
     /// after.
@@ -2359,7 +2359,7 @@ mod tests {
         answer(&handle, cabin);
         remote.pump();
         assert!(held(&remote, view).is_empty(), "free");
-        // The cabin's version, and what is coming to its seats.
+        // The cabin's stamp, and what is coming to its seats.
         let seats = |remote: &RemoteNet| {
             let net = remote.inner_net_view(view).expect("the view");
             let coming = net.places()[1].holding.expect("a capacity").coming;
@@ -2705,7 +2705,7 @@ mod tests {
     /// On the Rust runner, a view of the bus follows `Board` taking it and
     /// landing from the bus's own lines alone: who holds it, the seat
     /// coming and its `Squeeze` held back while `Board` is reserved, free
-    /// again at a cancel and at the landing, each view's version moving
+    /// again at a cancel and at the landing, each view's stamp moving
     /// with no gap, nothing read again. The bag's net inside the bus is
     /// held as the bus is, though its own lines say nothing of it.
     #[test]
@@ -2764,10 +2764,10 @@ mod tests {
         let syncs = |remote: &RemoteNet| {
             [bus_view, bag_view].map(|id| remote.inner.get(&id).map(|view| view.sync))
         };
-        let versions = |remote: &RemoteNet| {
+        let stamps = |remote: &RemoteNet| {
             [bus_view, bag_view].map(|id| remote.inner_net_view(id).map(|net| net.version()))
         };
-        let (read, before) = (syncs(&remote), versions(&remote));
+        let (read, before) = (syncs(&remote), stamps(&remote));
         assert_eq!(seen(&remote), (vec![], 0, true, vec![]), "free");
 
         let holds = |firing: u64| vec![format!("firing {firing} of Board in the outer net")];
@@ -2781,8 +2781,8 @@ mod tests {
             "reserved: the bus held, a seat coming, the bag held as the bus is"
         );
         assert_eq!(
-            versions(&remote)[0],
-            before[0].map(|version| version + 1),
+            stamps(&remote)[0],
+            before[0].map(|stamp| stamp + 1),
             "one held line"
         );
         remote
@@ -2810,7 +2810,7 @@ mod tests {
         );
         assert_eq!(remote.inner_status(bus_view), Some(InnerStatus::Live));
         assert_eq!(syncs(&remote), read, "each view read once, at its open");
-        assert_eq!(versions(&remote)[1], before[1], "the bag's own lines: none");
+        assert_eq!(stamps(&remote)[1], before[1], "the bag's own lines: none");
     }
 
     /// A write a transition function made inside a net its token carries is
@@ -3254,16 +3254,16 @@ mod tests {
         OuterReload,
     }
 
-    fn peek_version_strategy() -> impl Strategy<Value = u64> {
+    fn peek_stamp_strategy() -> impl Strategy<Value = u64> {
         prop_oneof![0u64..=5, Just(u64::MAX - 1), Just(u64::MAX)]
     }
 
     fn peek_op_strategy() -> impl Strategy<Value = PeekOp> {
         prop_oneof![
             4 => Just(PeekOp::Peek),
-            3 => peek_version_strategy().prop_map(PeekOp::NoteEvent),
-            3 => peek_version_strategy().prop_map(PeekOp::NoteReloaded),
-            4 => peek_version_strategy().prop_map(PeekOp::AnswerOk),
+            3 => peek_stamp_strategy().prop_map(PeekOp::NoteEvent),
+            3 => peek_stamp_strategy().prop_map(PeekOp::NoteReloaded),
+            4 => peek_stamp_strategy().prop_map(PeekOp::AnswerOk),
             2 => Just(PeekOp::AnswerBusy),
             2 => Just(PeekOp::EndBusy),
             1 => Just(PeekOp::AnswerUnknownNet),

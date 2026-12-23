@@ -2346,7 +2346,7 @@ fn inject_json_over_the_pipe(
 /// and all three leaving. After every step the world's counts, the boxes'
 /// counts inside and the levels' own places are where the run says, the
 /// two views of each port agree, and no net was read whole again: each was
-/// told every change, at the version given for it. Then a step fires
+/// told every change, at the stamp given for it. Then a step fires
 /// nothing.
 fn climbs_the_levels(runner: &Runner) {
     let mut app = spawn_net(runner, "levels", json!({}));

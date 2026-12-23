@@ -112,8 +112,8 @@ pub(crate) struct Recorded {
     begun: bool,
     /// What came for it before its state, oldest first.
     early: Vec<Early>,
-    /// The version its record stands at.
-    version: u64,
+    /// The stamp its record stands at.
+    stamp: u64,
     /// Where it is, as its last notification said.
     path: Vec<PathStep>,
     /// The token of the net above that holds it, as its path last said.
@@ -130,18 +130,18 @@ enum Early {
     /// the other variant.
     Own(Box<Notification>),
     /// Changes of its ports the net on their other side told, at the
-    /// version given for it.
+    /// stamp given for it.
     Told {
-        version: u64,
+        stamp: u64,
         changes: Vec<PortChange>,
     },
 }
 
 impl Early {
-    fn version(&self) -> u64 {
+    fn stamp(&self) -> u64 {
         match self {
             Early::Own(notification) => notification.state_stamp().unwrap_or(0),
-            Early::Told { version, .. } => *version,
+            Early::Told { stamp, .. } => *stamp,
         }
     }
 }
@@ -598,7 +598,7 @@ impl RemoteNet {
         for place in &mut kept.places {
             place.tokens.clear();
         }
-        let version = kept.marking_stamp;
+        let stamp = kept.marking_stamp;
         let path = kept.path.clone().unwrap_or_default();
         let shape = Box::new(mirror.kept_shape());
         let name = name_of(&path, &kept);
@@ -609,7 +609,7 @@ impl RemoteNet {
                 asking: None,
                 begun: true,
                 early: Vec::new(),
-                version,
+                stamp,
                 path,
                 held_by: None,
                 owed: None,
@@ -682,7 +682,7 @@ impl RemoteNet {
             return;
         }
         self.record_around(path, nested_id, event);
-        let Some(version) = event.state_stamp() else {
+        let Some(stamp) = event.state_stamp() else {
             return;
         };
         let Some(recorded) = self.recorded.get_mut(nested_id) else {
@@ -693,10 +693,10 @@ impl RemoteNet {
             self.note_early(nested_id);
             return;
         }
-        if version <= recorded.version {
+        if stamp <= recorded.stamp {
             return;
         }
-        recorded.version = version;
+        recorded.stamp = stamp;
         let Some(mirror) = recorded.mirror.as_ref() else {
             return;
         };
@@ -709,8 +709,8 @@ impl RemoteNet {
                 looks,
             });
         }
-        for (subnet, version, changes) in told {
-            self.record_told(&subnet, version, changes);
+        for (subnet, stamp, changes) in told {
+            self.record_told(&subnet, stamp, changes);
         }
     }
 
@@ -739,18 +739,18 @@ impl RemoteNet {
         if !self.recording {
             return;
         }
-        for (subnet, version, changes) in told_of(&self.outer.mirror, told) {
-            self.record_told(&subnet, version, changes);
+        for (subnet, stamp, changes) in told_of(&self.outer.mirror, told) {
+            self.record_told(&subnet, stamp, changes);
         }
     }
 
     /// An event of the subnet `nested_id` at `path` that changed its own
     /// ports, told by the subnet (protocol §12.7), for the net around it,
-    /// whose places they are too, at the version the event gives for that
+    /// whose places they are too, at the stamp the event gives for that
     /// net: the loaded net's while its state is in, or a recorded net's,
     /// known by its topology, or by its path while its state is not in.
     fn record_around(&mut self, path: &[PathStep], nested_id: &str, event: &Notification) {
-        let Some(version) = event.outer_stamp() else {
+        let Some(stamp) = event.outer_stamp() else {
             return;
         };
         let Some((PathStep::Subnet { place: subnet }, above)) = path.split_last() else {
@@ -765,7 +765,7 @@ impl RemoteNet {
         if above.is_empty() {
             if self.holds_state(Scope::Outer)
                 && !self.outer.is_syncing()
-                && version > self.outer.mirror.marking_stamp
+                && stamp > self.outer.mirror.marking_stamp
             {
                 let (events, looks) = translate_told(&self.outer.mirror, &changes);
                 self.note_change(NetChange {
@@ -785,26 +785,26 @@ impl RemoteNet {
             })
             .map(|(id, _)| id.clone());
         if let Some(around) = around {
-            self.record_told(&around, version, changes);
+            self.record_told(&around, stamp, changes);
         }
     }
 
     /// Changes of the ports of the inner net `nested_id` the net on their
-    /// other side told, at the version given for it: kept until its state
+    /// other side told, at the stamp given for it: kept until its state
     /// comes, or read into its own events.
-    fn record_told(&mut self, nested_id: &str, version: u64, changes: Vec<PortChange>) {
+    fn record_told(&mut self, nested_id: &str, stamp: u64, changes: Vec<PortChange>) {
         let Some(recorded) = self.recorded_mut(nested_id) else {
             return;
         };
         if !recorded.begun {
-            recorded.early.push(Early::Told { version, changes });
+            recorded.early.push(Early::Told { stamp, changes });
             self.note_early(nested_id);
             return;
         }
-        if version <= recorded.version {
+        if stamp <= recorded.stamp {
             return;
         }
-        recorded.version = version;
+        recorded.stamp = stamp;
         let Some(mirror) = recorded.mirror.as_ref() else {
             return;
         };
@@ -860,7 +860,7 @@ impl RemoteNet {
         let standing = standing_of(&mirror);
         let reflected = mirror.marking_stamp;
         if begun {
-            recorded.version = recorded.version.max(reflected);
+            recorded.stamp = recorded.stamp.max(reflected);
             self.arriving = None;
             self.tape.push(Taped::Reread {
                 nested_id: nested_id.to_string(),
@@ -873,8 +873,8 @@ impl RemoteNet {
         let early: Vec<(NetChange, bool)> = std::mem::take(&mut recorded.early)
             .into_iter()
             .map(|early| {
-                let version = early.version();
-                last = last.max(version);
+                let stamp = early.stamp();
+                last = last.max(stamp);
                 let (events, looks) = match &early {
                     Early::Own(notification) => {
                         translate(&mirror, notification).unwrap_or_default()
@@ -886,10 +886,10 @@ impl RemoteNet {
                     events,
                     looks,
                 };
-                (change, version <= reflected)
+                (change, stamp <= reflected)
             })
             .collect();
-        recorded.version = last;
+        recorded.stamp = last;
         recorded.begun = true;
         let shape = Box::new(mirror.kept_shape());
         let name = name_of(mirror.path.as_deref().unwrap_or(&recorded.path), &mirror);
@@ -920,7 +920,7 @@ impl RemoteNet {
             .filter(|(_, recorded)| {
                 recorded.begun && recorded.asking.is_none() && recorded.owed.is_none()
             })
-            .filter(|(id, recorded)| above(id, recorded.version))
+            .filter(|(id, recorded)| above(id, recorded.stamp))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -1011,16 +1011,16 @@ fn name_of(path: &[PathStep], mirror: &Mirror) -> String {
 }
 
 /// Each subnet whose ports a state notification of the net `mirror` holds
-/// changed, by its nested id, with the version given for it and its ports'
+/// changed, by its nested id, with the stamp given for it and its ports'
 /// changes by their names (protocol §12.7).
 fn told_of(mirror: &Mirror, told: &Notification) -> Vec<(String, u64, Vec<PortChange>)> {
-    let Some(versions) = told.subnet_stamps() else {
+    let Some(stamps) = told.subnet_stamps() else {
         return Vec::new();
     };
     let all = mirror::changes(told);
-    versions
+    stamps
         .iter()
-        .filter_map(|(name, &version)| {
+        .filter_map(|(name, &stamp)| {
             let subnet = mirror.place_id(name).ok()?;
             let nested_id = mirror.place(subnet)?.subnet.as_ref()?.nested_id.clone();
             if nested_id.is_empty() {
@@ -1037,7 +1037,7 @@ fn told_of(mirror: &Mirror, told: &Notification) -> Vec<(String, u64, Vec<PortCh
                     ))
                 })
                 .collect();
-            Some((nested_id, version, changes))
+            Some((nested_id, stamp, changes))
         })
         .collect()
 }
@@ -1582,12 +1582,12 @@ mod tests {
         ]
     }
 
-    fn nested_cabin_added(token_id: u64, version: u64) -> String {
+    fn nested_cabin_added(token_id: u64, stamp: u64) -> String {
         json!({"method": "nested", "params": {
             "path": cabin_path(), "nested_id": CABIN,
             "event": {"method": "added", "params": {"place": "Door", "id": token_id.to_string(),
                                                     "label": format!("\"P{token_id}\""),
-                                                    "marking_stamp": version,
+                                                    "marking_stamp": stamp,
                                                     "running": false, "running_stamp": 0}},
             "marking_stamp": 3, "running": false, "running_stamp": 0}})
         .to_string()

@@ -402,10 +402,10 @@ fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
         landed,
         failed,
     };
-    let failed = |version: u64, firing: u64, kind: &str| {
+    let failed = |stamp: u64, firing: u64, kind: &str| {
         json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "4"}],
-               "marking_stamp": version, "running": false, "running_stamp": 0})
+               "marking_stamp": stamp, "running": false, "running_stamp": 0})
     };
     notify(&handle, "launched", sort_launched(1, 1, 4));
     update(&mut app);
@@ -625,10 +625,10 @@ fn a_failed_firing_puts_a_token_back_in_its_slot_whatever_its_id() {
                                "does": "take"}]}),
         ),
     ];
-    let mut version = 0;
+    let mut stamp = 0;
     let mut say = |handle: &ScriptedHandle, method: &str, mut params: Value| {
-        version += 1;
-        params["marking_stamp"] = json!(version);
+        stamp += 1;
+        params["marking_stamp"] = json!(stamp);
         params["running"] = json!(false);
         params["running_stamp"] = json!(0);
         notify(handle, method, params);
@@ -804,7 +804,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
 /// says whether its function was abandoned: the reader lists it at once,
 /// with why and its launch, and nothing is read again. A `fire` refused
 /// while the function runs ends the Fire, and Repeat Fire, as any refused
-/// one does; `function_returned` moves the version and drops it.
+/// one does; `function_returned` moves the stamp and drops it.
 #[test]
 fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
     use petritype::FailureKind;
@@ -880,7 +880,7 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
 // ----- gaps --------------------------------------------------------------------------
 
 #[test]
-fn a_version_gap_fetches_the_state_and_rebuilds_the_view() {
+fn a_stamp_gap_fetches_the_state_and_rebuilds_the_view() {
     let (mut app, handle) = live_python();
     sort_fires(&handle, 2, 1, 1, 8);
     update(&mut app);
@@ -1008,11 +1008,7 @@ fn a_capped_place_is_paged_when_an_unknown_token_is_named() {
         params,
         json!({"place": "Receiving", "offset": 0, "limit": 200})
     );
-    assert_eq!(
-        read(&mut app, |view| view.version()),
-        2,
-        "the version moved"
-    );
+    assert_eq!(read(&mut app, |view| view.version()), 2, "the stamp moved");
     assert_eq!(read(&mut app, |view| view.count(RECEIVING)), 299);
     assert!(token_view(&mut app, token(301)).is_some());
 

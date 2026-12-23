@@ -73,11 +73,11 @@ fn rust_describe() -> Value {
            "nets": [{"name": "wildlife", "mode": "manual", "params": []}]})
 }
 
-/// The seed as `get_state` sends it at `version`, each place and
+/// The seed as `get_state` sends it at `stamp`, each place and
 /// transition in the group `group` gives for its name, if any, the groups
 /// declared in the order of their first members. `listed` caps how many
 /// tokens of each place are listed, the counts staying true.
-fn wildlife_state(version: u64, listed: usize, group: fn(&str) -> Option<&'static str>) -> Value {
+fn wildlife_state(stamp: u64, listed: usize, group: fn(&str) -> Option<&'static str>) -> Value {
     let mut marking = serde_json::Map::new();
     for habitat in HABITATS {
         let tokens: Vec<Value> = (0..SEED.len())
@@ -152,7 +152,7 @@ fn wildlife_state(version: u64, listed: usize, group: fn(&str) -> Option<&'stati
     }
     json!({
         "protocol_version": 4, "runtime": "rust", "net": "wildlife", "generation": 1,
-        "marking_stamp": version, "running": false, "running_stamp": 0,
+        "marking_stamp": stamp, "running": false, "running_stamp": 0,
         "topology": topology,
         "transitions": {},
         "marking": {"places": marking},
@@ -359,15 +359,15 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
 }
 
 #[test]
-fn hidden_moves_the_version_and_the_count_and_nothing_else() {
+fn hidden_moves_the_stamp_and_the_count_and_nothing_else() {
     let (mut app, handle) = live();
     let before = marking(&mut app);
     let seen = app.world().resource::<Seen>().0.len();
-    for (version, kind) in [(1, "added"), (2, "added"), (3, "mutated"), (4, "removed")] {
+    for (stamp, kind) in [(1, "added"), (2, "added"), (3, "mutated"), (4, "removed")] {
         notify(
             &handle,
             "hidden",
-            json!({"kind": kind, "place": "Forest", "marking_stamp": version,
+            json!({"kind": kind, "place": "Forest", "marking_stamp": stamp,
                    "running": false, "running_stamp": 0}),
         );
     }
@@ -381,7 +381,7 @@ fn hidden_moves_the_version_and_the_count_and_nothing_else() {
     assert_eq!(marking(&mut app), before, "nothing of the tokens is told");
     assert_eq!(app.world().resource::<Seen>().0.len(), seen, "no events");
     assert!(take_requests(&handle).is_empty(), "no gap, no resync");
-    // The next version still applies: the hidden ones moved it.
+    // The next stamp still applies: the hidden ones moved it.
     notify(
         &handle,
         "removed",
@@ -729,7 +729,7 @@ fn distinct_comes_from_the_mirror_and_from_the_process_when_it_knows_less() {
         ["Insectivore", "Omnivore", "Carnivore", "Herbivore"].map(KeyValue::from),
         "the process's answer, in its order"
     );
-    // Asked once per key: open again at the same version, nothing.
+    // Asked once per key: open again at the same stamp, nothing.
     app.world_mut().resource_mut::<FilterBar>().open = false;
     update(&mut app);
     app.world_mut().resource_mut::<FilterBar>().open = true;
@@ -960,10 +960,10 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
 // ----- the projection ------------------------------------------------------------
 
 /// The seed as a connection projected through `class` one of `classes` reads
-/// it at `version`: only the matching tokens listed, each place with its
+/// it at `stamp`: only the matching tokens listed, each place with its
 /// true `count` and its `matching` (protocol §13.4).
-fn projected_state(version: u64, classes: &[&str]) -> Value {
-    let mut state = wildlife_state(version, usize::MAX, plain);
+fn projected_state(stamp: u64, classes: &[&str]) -> Value {
+    let mut state = wildlife_state(stamp, usize::MAX, plain);
     for habitat in HABITATS {
         let place = &mut state["marking"]["places"][habitat];
         let kept: Vec<Value> = place["tokens"]
@@ -1169,7 +1169,7 @@ fn a_refused_set_filter_ends_the_projection_only_when_it_was_the_latest() {
 #[test]
 fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
     let (mut app, handle) = projected_mammals();
-    // A hidden arrival: the count moves, the version too, nothing is asked.
+    // A hidden arrival: the count moves, the stamp too, nothing is asked.
     notify(
         &handle,
         "hidden",

@@ -185,7 +185,7 @@ fn the_view_follows_what_the_program_fires() {
         count_in(app, done) == 1
     });
     assert_eq!(count_in(&mut app, ticks), 1);
-    // Its launch and its landing, each a version.
+    // Its launch and its landing, each a stamp.
     assert_eq!(remote(&app).marking_stamp(), 2);
     assert_eq!(phase(&app), Phase::Live, "no gap, so no resync");
 }
@@ -206,7 +206,7 @@ fn a_view_attached_late_reads_the_state_as_it_is() {
     });
     let done = place_named(&mut app, "Done");
     assert_eq!(count_in(&mut app, done), 2);
-    assert_eq!(remote(&app).marking_stamp(), 4, "two versions a firing");
+    assert_eq!(remote(&app).marking_stamp(), 4, "two stamps a firing");
 }
 
 #[test]

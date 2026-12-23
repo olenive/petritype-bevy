@@ -313,12 +313,12 @@ mod tests {
         })
     }
 
-    /// An event of bus `n`'s cabin, at the cabin's version `version`.
-    fn cabin_event(n: usize, version: u64) -> String {
+    /// An event of bus `n`'s cabin, at the cabin's stamp `stamp`.
+    fn cabin_event(n: usize, stamp: u64) -> String {
         json!({"method": "nested", "params": {
             "path": cabin_path(n), "nested_id": cabin_id(n),
-            "event": {"method": "added", "params": {"place": "Seats", "id": format!("{}", 10 + version),
-                                                    "label": "\"Q\"", "marking_stamp": version,
+            "event": {"method": "added", "params": {"place": "Seats", "id": format!("{}", 10 + stamp),
+                                                    "label": "\"Q\"", "marking_stamp": stamp,
                                                     "running": false, "running_stamp": 0}},
             "marking_stamp": 3, "running": false, "running_stamp": 0}})
         .to_string()

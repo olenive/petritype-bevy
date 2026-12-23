@@ -6,7 +6,7 @@
 //! said about the loaded net. One system, run first in every frame, sends
 //! what has to be sent and applies every line that has arrived; the view
 //! reads the mirror like any other source. The rules are DESIGN §3 and §4:
-//! a state notification applies at the next version and anything else is a
+//! a state notification applies at the next stamp and anything else is a
 //! gap, a gap or a reload fetches the whole state again and rebuilds the
 //! view, and a token the mirror does not know pages its place.
 //!
@@ -312,7 +312,7 @@ pub enum TokenValue {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct QueryAnswer {
-    /// The version the answer reflects.
+    /// The stamp the answer reflects.
     pub marking_stamp: u64,
     /// How many tokens matched, over the whole net.
     pub count: usize,
@@ -484,11 +484,11 @@ pub(crate) enum Outcome {
     /// `fire` or `step` answered at launch: the firings it launched, each
     /// with its end when it had ended as the answer was written, the
     /// firings it reserved for transitions that wait for their launch, and
-    /// the version after the launches.
+    /// the stamp after the launches.
     Launched {
         firings: Vec<wire::AnsweredFiring>,
         reserved: Vec<wire::AnsweredFiring>,
-        version: u64,
+        stamp: u64,
     },
     /// `fire` or `step` answered with an error: refused, or, where the
     /// error says so ([`wire::ErrorBody::may_stand`]), with what it launched
@@ -634,14 +634,14 @@ impl Pending {
 
 /// One net the connection follows, and what has been asked of it: the
 /// loaded net, or the net of an inner view (DESIGN §3.5). Each keeps its
-/// own version, so a gap in one resyncs that one alone.
+/// own stamp, so a gap in one resyncs that one alone.
 #[derive(Debug, Default)]
 pub(crate) struct Followed {
     /// What the net process last said of it.
     pub(crate) mirror: Mirror,
     /// The id of the most recent `get_state` of it, while it is unanswered.
     awaiting_state: Option<String>,
-    /// What came for it meanwhile that the version rule would have applied,
+    /// What came for it meanwhile that the stamp rule would have applied,
     /// oldest first, kept to be applied once the state is in (`held`).
     held: Vec<Held>,
     /// A whole state owed while the net is busy (`busy`): refused, or
@@ -671,7 +671,7 @@ pub(crate) struct Followed {
     values_owed: HashMap<TokenId, Owed>,
     /// The `distinct` answers of this generation, by key.
     distinct: HashMap<String, Vec<KeyValue>>,
-    /// The version each key's `distinct` was last asked at, so that it is
+    /// The stamp each key's `distinct` was last asked at, so that it is
     /// not asked twice for the same marking.
     distinct_asked: HashMap<String, u64>,
     /// The keys with a `distinct` in the air.
@@ -689,10 +689,10 @@ pub(crate) struct Followed {
     /// The counts fell into doubt again while that read was in the air.
     recount_again: bool,
     /// A count read that came ahead of the mirror, as an answer over a
-    /// relay can: taken when the mirror reaches its version.
+    /// relay can: taken when the mirror reaches its stamp.
     parked: Option<wire::State>,
     /// Pages that came ahead of the mirror, as an answer over a relay can,
-    /// by place: each installed when the mirror reaches its version. Its
+    /// by place: each installed when the mirror reaches its stamp. Its
     /// place stays in `paging` meanwhile.
     pages_ahead: HashMap<PlaceId, wire::PlaceTokens>,
     /// The id of the latest `set_filter` that gave this net a filter, so
@@ -847,7 +847,7 @@ pub struct RemoteNet {
     runtime_version: Option<String>,
     /// What the control requests came to, for the driving systems.
     outcomes: Vec<Outcome>,
-    /// Moves when something shown changes that the version does not say.
+    /// Moves when something shown changes that the stamp does not say.
     revision: u64,
     /// What the status line says about the last descend or ascend.
     notice: Option<String>,
@@ -1528,8 +1528,8 @@ impl RemoteNet {
         let scope = self.canvas_scope();
         let (now, busy) = (self.now, self.busy);
         let net = self.canvas();
-        let version = net.mirror.marking_stamp;
-        if net.distinct_fetching.contains(key) || net.distinct_asked.get(key) == Some(&version) {
+        let stamp = net.mirror.marking_stamp;
+        if net.distinct_fetching.contains(key) || net.distinct_asked.get(key) == Some(&stamp) {
             return;
         }
         let owed = net.distinct_owed.get(key).copied();
@@ -1549,7 +1549,7 @@ impl RemoteNet {
         let Some(net) = self.followed(scope) else {
             return;
         };
-        let (version, generation) = (net.mirror.marking_stamp, net.mirror.generation);
+        let (stamp, generation) = (net.mirror.marking_stamp, net.mirror.generation);
         let pending = Pending::Distinct(scope, key.to_string(), generation);
         let params = self.addressed(scope, json!({ "key": key }));
         if self.send_quietly("distinct", params, pending).is_some()
@@ -1557,7 +1557,7 @@ impl RemoteNet {
         {
             net.distinct_owed.remove(key);
             net.distinct_fetching.insert(key.to_string());
-            net.distinct_asked.insert(key.to_string(), version);
+            net.distinct_asked.insert(key.to_string(), stamp);
         }
     }
 
@@ -1610,7 +1610,7 @@ impl RemoteNet {
     /// while the canvas shows a net from the history (DESIGN §3.14).
     ///
     /// While a net is projected the mirror keeps its counts true: a
-    /// `hidden` moves its place's count and the version, and an `added` or
+    /// `hidden` moves its place's count and the stamp, and an `added` or
     /// `removed` no firing in flight explains (a token crossing the
     /// filter), or a firing whose lists are shorter than its arcs (hidden
     /// tokens taken or placed), is followed by a `get_state {token_limit:
@@ -1751,10 +1751,10 @@ impl RemoteNet {
 
     /// A count read answered: every place's count and `matching`, and the
     /// net's abandoned functions, are taken from it, when it reflects the
-    /// mirror's version, as on a pipe it does (every line before the answer
+    /// mirror's stamp, as on a pipe it does (every line before the answer
     /// is applied, none after it is). A
     /// read ahead of the mirror, as over a relay, whose answer can overtake
-    /// the stream, is kept until the mirror reaches its version and taken
+    /// the stream, is kept until the mirror reaches its stamp and taken
     /// then (`apply_state`). A read behind it, or doubt since it was asked,
     /// counts again.
     fn on_recount(&mut self, scope: Scope, id: &str, outcome: Result<Value, wire::ErrorBody>) {
@@ -1781,8 +1781,8 @@ impl RemoteNet {
         }
         if state.marking_stamp > net.mirror.marking_stamp {
             // Over a relay the answer can overtake the stream: it waits for
-            // the mirror to reach its version. Every doubt so far came at a
-            // version it reflects.
+            // the mirror to reach its stamp. Every doubt so far came at a
+            // stamp it reflects.
             net.parked = Some(state);
             return;
         }
@@ -2468,7 +2468,7 @@ impl RemoteNet {
                         self.outcomes.push(Outcome::Launched {
                             firings: answer.firings,
                             reserved: answer.reserved,
-                            version: answer.marking_stamp,
+                            stamp: answer.marking_stamp,
                         });
                     }
                     // Nothing can be learnt from it, and a stepper waiting
@@ -2669,7 +2669,7 @@ impl RemoteNet {
         } else {
             self.values_unknown(Scope::Outer);
         }
-        let version = mirror.marking_stamp;
+        let stamp = mirror.marking_stamp;
         self.outer.install(mirror);
         // Right as the state was read, unless something heard since it was
         // asked may have changed it.
@@ -2678,7 +2678,7 @@ impl RemoteNet {
         if self.canvas_net().is_none() {
             self.bump_canvas();
         }
-        self.replay_held(Scope::Outer, held, version);
+        self.replay_held(Scope::Outer, held, stamp);
         self.read_again_what_moved(Scope::Outer);
     }
 
@@ -2792,7 +2792,7 @@ impl RemoteNet {
             }
             Err(error) => {
                 // The mirror's own values stand in; asked again at the next
-                // version, not before.
+                // stamp, not before.
                 warn!("distinct for {key:?} failed: {error}");
                 return;
             }
@@ -2865,11 +2865,11 @@ impl RemoteNet {
 
     /// `get_place_tokens` answered: install the page, unless a whole state
     /// is on its way, which will cover it. A page is installed at the
-    /// mirror's version alone (DESIGN §4.3): over a relay its answer can
-    /// overtake the stream, and waits for the mirror to reach its version
+    /// mirror's stamp alone (DESIGN §4.3): over a relay its answer can
+    /// overtake the stream, and waits for the mirror to reach its stamp
     /// (`pages_ahead`), or come after changes the stream has brought since
     /// it was read, which it would undo, and is asked again. On a pipe it
-    /// is always at the mirror's version.
+    /// is always at the mirror's stamp.
     fn on_page(&mut self, scope: Scope, place: PlaceId, outcome: Result<Value, wire::ErrorBody>) {
         let Some(net) = self.followed_mut(scope) else {
             debug!("discarded a page of a net no longer followed");
@@ -2893,12 +2893,12 @@ impl RemoteNet {
             Ok(page) => page,
             Err(error) => return warn!("{error}"),
         };
-        let version = net.mirror.marking_stamp;
-        match page.marking_stamp.cmp(&version) {
+        let stamp = net.mirror.marking_stamp;
+        match page.marking_stamp.cmp(&stamp) {
             std::cmp::Ordering::Equal => {
                 net.mirror.install_page(place, page);
                 // What the mirror knows of the place moved, which the
-                // version does not say.
+                // stamp does not say.
                 self.revision += 1;
             }
             std::cmp::Ordering::Greater => {
@@ -2907,7 +2907,7 @@ impl RemoteNet {
             }
             std::cmp::Ordering::Less => {
                 debug!(
-                    "a page read at version {} came after version {version}: asked again",
+                    "a page read at version {} came after version {stamp}: asked again",
                     page.marking_stamp
                 );
                 self.page(scope, place);
@@ -2924,8 +2924,8 @@ impl RemoteNet {
         }
     }
 
-    /// Handles a notification: the ones that move no version whenever
-    /// they come, the state ones of the loaded net by the version rule, and
+    /// Handles a notification: the ones that move no stamp whenever
+    /// they come, the state ones of the loaded net by the stamp rule, and
     /// a `nested` by the inner net it is about (`inner`).
     ///
     /// The loaded net's notifications are applied to the outer mirror
@@ -2957,7 +2957,7 @@ impl RemoteNet {
             self.revision += 1;
         }
         // A fault, told once as it arrives, whatever becomes of the line by
-        // the version rule.
+        // the stamp rule.
         self.late_errors.extend(late_error(&notification));
         // One notification, one arrival on the history's sequence, once it
         // moves a net; what it does to the loaded net is what the outer
@@ -2996,7 +2996,7 @@ impl RemoteNet {
             } => {
                 if self.awaits_state(Scope::Outer) {
                     let held = Held::Enabled {
-                        version: marking_stamp,
+                        stamp: marking_stamp,
                         transitions,
                         threads,
                     };
@@ -3024,7 +3024,7 @@ impl RemoteNet {
                 // The state on its way may have been read before it (`held`).
                 if self.awaits_state(Scope::Outer) {
                     let held = Held::Clock {
-                        version: marking_stamp,
+                        stamp: marking_stamp,
                         clock,
                     };
                     self.hold(Scope::Outer, held);
@@ -3187,7 +3187,7 @@ impl RemoteNet {
             && !self.outer.is_syncing()
             && told
                 .state_stamp()
-                .is_some_and(|version| version > self.outer.mirror.marking_stamp)
+                .is_some_and(|stamp| stamp > self.outer.mirror.marking_stamp)
         {
             self.record_outer_told(told);
         }
@@ -3202,14 +3202,14 @@ impl RemoteNet {
     }
 
     /// A state notification of one net, as it is heard: applied at the next
-    /// version while its state is in (DESIGN §4.1); unknown tokens page
+    /// stamp while its state is in (DESIGN §4.1); unknown tokens page
     /// their places (§4.3); any other gap fetches the whole state of that
     /// net (§4.2). A token it put into a nested place is read with
     /// `get_token`, for its nets. While a whole state of the net is on its
     /// way it is kept, and applied once the state is in (`held`). A token
     /// it changed, replaced in place or passed on
     /// ([`changed_tokens`](mirror::changed_tokens)), has its full value
-    /// forgotten as it is heard, whether or not the version rule applies it.
+    /// forgotten as it is heard, whether or not the stamp rule applies it.
     fn apply_state(&mut self, scope: Scope, notification: Notification) {
         if let Some(stamp) = notification.state_stamp() {
             for token in mirror::changed_tokens(&notification) {
@@ -3260,7 +3260,7 @@ impl RemoteNet {
 
     /// A whole state of one net was installed in the generation it had:
     /// read again after a gap in what was heard (a stretch of the stream
-    /// lost, a version skipped, a heartbeat that disagreed), for a busy net
+    /// lost, a stamp skipped, a heartbeat that disagreed), for a busy net
     /// that refused it, or for a change of the projection. It lists every
     /// token and says nothing of their full values, and a change of any of
     /// them may be among the lines not heard. So every value held, and
@@ -3297,7 +3297,7 @@ impl RemoteNet {
     }
 
     /// Changes of one net's port places that the net on the other side of
-    /// the ports told, at the version the notification gives for this net
+    /// the ports told, at the stamp the notification gives for this net
     /// (protocol §12.7): applied under the same rules as its own
     /// notifications ([`Mirror::apply_told`]), queued for its view with
     /// `tell`. While a whole state of the net is on its way, they are kept,
@@ -3308,7 +3308,7 @@ impl RemoteNet {
     pub(crate) fn apply_told(
         &mut self,
         scope: Scope,
-        version: u64,
+        stamp: u64,
         changes: &[mirror::Told],
         tell: bool,
     ) {
@@ -3317,18 +3317,18 @@ impl RemoteNet {
             .map(|net| net.mirror.told_changed(changes))
             .unwrap_or_default();
         for token in changed {
-            self.value_changed(scope, token, &Change::Own(version));
+            self.value_changed(scope, token, &Change::Own(stamp));
         }
         if self.awaits_state(scope) {
             let changes = changes.to_vec();
             let held = Held::Told {
-                version,
+                stamp,
                 changes,
                 tell,
             };
             return self.hold(scope, held);
         }
-        self.apply_with(scope, |mirror| mirror.apply_told(version, changes, tell));
+        self.apply_with(scope, |mirror| mirror.apply_told(stamp, changes, tell));
     }
 
     /// Applies something to one net's mirror while its state is in and no
@@ -3353,30 +3353,30 @@ impl RemoteNet {
         let landed = std::mem::take(&mut net.mirror.landed_nested);
         let mut doubt = std::mem::take(&mut net.mirror.doubt);
         // A count read that came ahead of the stream is taken once the
-        // mirror is at its version, and settles every doubt up to it.
+        // mirror is at its stamp, and settles every doubt up to it.
         let mut counted = false;
         if let Some(parked) = net.parked.take() {
-            let version = net.mirror.marking_stamp;
-            if version == parked.marking_stamp {
+            let stamp = net.mirror.marking_stamp;
+            if stamp == parked.marking_stamp {
                 counted = net.mirror.reconcile(&parked);
                 doubt = false;
-            } else if version < parked.marking_stamp {
+            } else if stamp < parked.marking_stamp {
                 net.parked = Some(parked);
                 doubt = false;
             } else {
-                // Passed without stopping at it, which the version rule
+                // Passed without stopping at it, which the stamp rule
                 // does not allow: count again.
                 doubt = true;
             }
         }
         // A page that came ahead of the stream is installed once the mirror
-        // is at its version, which covers what this line did to its place;
+        // is at its stamp, which covers what this line did to its place;
         // one the mirror passed is asked again.
-        let version = net.mirror.marking_stamp;
+        let stamp = net.mirror.marking_stamp;
         let reached: Vec<PlaceId> = net
             .pages_ahead
             .iter()
-            .filter(|(_, page)| page.marking_stamp <= version)
+            .filter(|(_, page)| page.marking_stamp <= stamp)
             .map(|(&place, _)| place)
             .collect();
         let mut installed = HashSet::new();
@@ -3386,7 +3386,7 @@ impl RemoteNet {
                 continue;
             };
             net.paging.remove(&place);
-            if page.marking_stamp == version {
+            if page.marking_stamp == stamp {
                 net.mirror.install_page(place, page);
                 installed.insert(place);
                 counted = true;
@@ -3418,7 +3418,7 @@ impl RemoteNet {
         for token in landed {
             // A read in the air may be of the token before it landed, by the
             // line just applied.
-            self.value_changed(scope, token, &Change::Own(version));
+            self.value_changed(scope, token, &Change::Own(stamp));
             self.fetch_token_in(scope, token);
         }
         if doubt {
@@ -3493,7 +3493,7 @@ impl RemoteNet {
         };
         match net.mirror.apply_nested(nested_id, line) {
             Touch::Nobody => {}
-            // Its count moved, which the version does not say.
+            // Its count moved, which the stamp does not say.
             Touch::Held(_) => self.revision += 1,
             Touch::Lost(token) => {
                 self.revision += 1;
@@ -4244,13 +4244,13 @@ mod tests {
         Address, Mirror, PROTOCOL_VERSION, PathStep, changes_net, testing, wire, wrong_version,
     };
 
-    /// Over a relay, a page of a place is installed at the mirror's version
+    /// Over a relay, a page of a place is installed at the mirror's stamp
     /// alone: one read before changes of the place the stream has since
     /// brought is asked again, and one that overtook the stream waits for
-    /// the mirror to reach its version. Five passengers on the platform, of
+    /// the mirror to reach its stamp. Five passengers on the platform, of
     /// whom the state lists Dan alone.
     #[test]
-    fn over_a_relay_a_page_is_installed_at_the_mirrors_version_alone() {
+    fn over_a_relay_a_page_is_installed_at_the_mirrors_stamp_alone() {
         use petritype::{PlaceId, TokenId};
         let platform = PlaceId::new(1);
         let (transport, handle) = super::ScriptedTransport::new();
@@ -4269,9 +4269,9 @@ mod tests {
         remote.pump();
         assert!(remote.is_live());
         handle.take_sent();
-        let notify = |method: &str, id: u64, version: u64| {
+        let notify = |method: &str, id: u64, stamp: u64| {
             let mut params = json!({"place": "Platform@Depot", "id": id.to_string(),
-                                    "marking_stamp": version, "running": false, "running_stamp": 0});
+                                    "marking_stamp": stamp, "running": false, "running_stamp": 0});
             if method == "added" {
                 params["label"] = json!(format!("\"P{id}\""));
             }
@@ -4284,14 +4284,14 @@ mod tests {
             assert_eq!(sent[0].1, "get_place_tokens");
             sent[0].0.clone()
         };
-        let page = |id: &str, version: u64, tokens: &[u64]| {
+        let page = |id: &str, stamp: u64, tokens: &[u64]| {
             let tokens: Vec<Value> = tokens
                 .iter()
                 .map(|t| json!({"id": t.to_string(), "label": format!("\"P{t}\"")}))
                 .collect();
             let count = tokens.len();
             handle.push(
-                json!({"id": id, "result": {"place": "Platform@Depot", "marking_stamp": version,
+                json!({"id": id, "result": {"place": "Platform@Depot", "marking_stamp": stamp,
                                             "count": count, "offset": 0, "limit": 200,
                                             "tokens": tokens,
                                             "running": false, "running_stamp": 0, "has_more": false}})
@@ -4340,7 +4340,7 @@ mod tests {
     }
 
     /// A token's full value is forgotten when a change of it is heard, not
-    /// when the version rule applies the change: a `mutated` that comes
+    /// when the stamp rule applies the change: a `mutated` that comes
     /// while a state is read is kept until the state is in, where it applies
     /// nothing, the state reflecting it, and Dan's value from before it goes
     /// as the line is heard, before the state comes.
@@ -4386,7 +4386,7 @@ mod tests {
     /// A state read again within a generation, after a gap in what was
     /// heard, lists every token and says nothing of their full values, and
     /// a change of any of them may have been among the lines missed: here
-    /// Dan was renamed at version 4, a line the gap took. Every value held,
+    /// Dan was renamed at stamp 4, a line the gap took. Every value held,
     /// and every failure to read one, goes when the state is in, and each
     /// token is asked again.
     #[test]
@@ -4458,7 +4458,7 @@ mod tests {
 
     /// The same for an inner view's net: the canvas shows the bus's cabin,
     /// whose passenger P1's value is held, and a gap in the cabin's
-    /// versions reads its state again, of the generation it had.
+    /// stamps reads its state again, of the generation it had.
     #[test]
     fn an_inner_views_state_read_after_a_gap_forgets_every_value_held() {
         use petritype::{PlaceId, TokenId};
@@ -5502,15 +5502,15 @@ mod tests {
     /// A `function_returned` with an `error` tells a fault of the net it
     /// names: the loaded net's, or inside a `nested`, the inner net's, by
     /// its path, or by its nested id where the path is unreadable. Each is
-    /// read once, for the frame it came in, whatever the version rule makes
+    /// read once, for the frame it came in, whatever the stamp rule makes
     /// of its line, and one with no `error` tells none.
     #[test]
     fn a_function_returned_with_an_error_is_read_as_a_late_error_where_it_was() {
         use crate::abandoned::Within;
         let (mut remote, handle) = testing::live_city(1);
-        let returned = |firing: u64, error: Option<&str>, version: u64| {
+        let returned = |firing: u64, error: Option<&str>, stamp: u64| {
             let mut params = json!({"firing": firing, "transition": "Board Depot",
-                                    "marking_stamp": version, "running": false, "running_stamp": 0});
+                                    "marking_stamp": stamp, "running": false, "running_stamp": 0});
             if let Some(error) = error {
                 params["error"] = json!(error);
             }

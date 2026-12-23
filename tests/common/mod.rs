@@ -662,10 +662,10 @@ pub fn no_progress() -> Value {
 }
 
 /// The conformance net's state as the Python runner sends it, with the
-/// given tokens listed in Receiving out of `count`, at `version`.
+/// given tokens listed in Receiving out of `count`, at `stamp`.
 pub fn python_state_with(
     generation: u64,
-    version: u64,
+    stamp: u64,
     receiving: impl IntoIterator<Item = u64>,
     count: usize,
 ) -> Value {
@@ -684,7 +684,7 @@ pub fn python_state_with(
         "runtime": "python",
         "net": "parcel-distribution",
         "generation": generation,
-        "marking_stamp": version,
+        "marking_stamp": stamp,
         "running": false, "running_stamp": 0,
         "topology": {
             "places": [
@@ -785,41 +785,41 @@ pub fn live_python() -> (App, ScriptedHandle) {
 }
 
 /// Sort's `launched` as firing `firing`, taking parcel `taken` out of
-/// Receiving, at `version`.
-pub fn sort_launched(version: u64, firing: u64, taken: u64) -> Value {
+/// Receiving, at `stamp`.
+pub fn sort_launched(stamp: u64, firing: u64, taken: u64) -> Value {
     json!({
         "firing": firing,
         "transition": "Sort",
         "launched_at": "2026-12-08T10:00:00.000Z",
         "tokens": [{"arc": "parcel", "place": "Receiving", "id": taken.to_string(),
                     "does": "take"}],
-        "marking_stamp": version,
+        "marking_stamp": stamp,
         "running": false, "running_stamp": 0,
     })
 }
 
 /// Sort's `landed` for firing `firing`: parcel `taken` passed on into
-/// Sorting as `made`, at `version`.
-pub fn sort_landed(version: u64, firing: u64, made: u64, taken: u64) -> Value {
+/// Sorting as `made`, at `stamp`.
+pub fn sort_landed(stamp: u64, firing: u64, made: u64, taken: u64) -> Value {
     json!({
         "firing": firing,
         "transition": "Sort",
         "produced": [{"arc": "parcel", "place": "Sorting", "id": made.to_string(),
                       "label": parcel(taken), "fill": "#4f8fd9"}],
         "duration_ms": 1.25,
-        "marking_stamp": version,
+        "marking_stamp": stamp,
         "running": false, "running_stamp": 0,
     })
 }
 
 /// One firing of Sort told whole, as a runner tells a quick one: its
-/// launch at `version` and its landing at `version + 1`, in one batch.
-pub fn sort_fires(handle: &ScriptedHandle, version: u64, firing: u64, taken: u64, made: u64) {
-    notify(handle, "launched", sort_launched(version, firing, taken));
+/// launch at `stamp` and its landing at `stamp + 1`, in one batch.
+pub fn sort_fires(handle: &ScriptedHandle, stamp: u64, firing: u64, taken: u64, made: u64) {
+    notify(handle, "launched", sort_launched(stamp, firing, taken));
     notify(
         handle,
         "landed",
-        sort_landed(version + 1, firing, made, taken),
+        sort_landed(stamp + 1, firing, made, taken),
     );
 }
 

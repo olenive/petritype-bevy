@@ -244,7 +244,7 @@ impl SidePanel {
 
     /// What its status line says for a remote net: the inner view's line
     /// (where it is, the outer firing that touched it, its firings, its
-    /// version), or why it shows nothing, in one line.
+    /// marking stamp), or why it shows nothing, in one line.
     pub fn status_line(&self, remote: Option<&RemoteNet>, notes: &OuterNotes) -> String {
         self.line(remote.map(Inners::Remote), notes, None)
     }
@@ -832,7 +832,7 @@ pub(crate) fn fetch_panel_token(panel: Res<SidePanel>, mut remote: ResMut<Remote
 /// Peeks into the net of the token selected on the canvas that the
 /// inspector chose, the first by default, at whatever level the canvas is:
 /// one `get_state {nested_id, token_limit: 0}`, asked again only when that
-/// net's version has moved past the answer's ([`RemoteNet::peek`]).
+/// net's marking stamp has moved past the answer's ([`RemoteNet::peek`]).
 pub(crate) fn peek_selected(
     selection: Res<Selection>,
     panel: Res<SidePanel>,

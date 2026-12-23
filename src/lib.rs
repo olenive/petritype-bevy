@@ -151,7 +151,7 @@
 //!   [`RemoteNet::open_subnet`], [`OpenSubnetWindow`]), at any depth; a
 //!   change of a port told by either net shows in both views. The same for
 //!   a net in process and a remote one, whose notifications give the new
-//!   version of each net a change of a port moves, so that neither view
+//!   marking stamp of each net a change of a port moves, so that neither view
 //!   reads its state again.
 //! - A place's outline follows the libraries' Graphviz drawings
 //!   ([`PlaceLine`]): a port, a place its own net marks, is dotted in every
@@ -195,10 +195,6 @@
 //!   a [`FilterSummary`] and a transition's guard a [`GuardSummary`], which
 //!   the inspector writes as a reader would, and the drawing writes the
 //!   guard under its transition's name.
-//! - A transition's binding function is a [`BindingSummary`], a row of its
-//!   box and of the inspector; each arc it decides ([`InputArc`]'s `chosen`)
-//!   has a double outline round the number or square at its place, one of a
-//!   single token having neither.
 //!   A hidden token keeps its entity, marked [`FilteredOut`], and
 //!   [`HiddenTokens`] counts them, so that counts read `matching / count`
 //!   and a banner says how many are hidden. The [`FilterBar`] lists the keys
@@ -207,6 +203,10 @@
 //!   the process, and with [`TokenFilter::projected`] the connection is
 //!   projected through the filter ([`RemoteNet::project`]): the process no
 //!   longer tells of the hidden tokens, and the counts stay true.
+//! - A transition's binding function is a [`BindingSummary`], a row of its
+//!   box and of the inspector; each arc it decides ([`InputArc`]'s `chosen`)
+//!   has a double outline round the number or square at its place, one of a
+//!   single token having neither.
 //! - [`ThumbnailPlugin`] keeps the activity of the nets shown, headless
 //!   too: [`Activities`] holds a [`NetActivity`] for the net the canvas
 //!   shows and one for each inner view open beside it, each the

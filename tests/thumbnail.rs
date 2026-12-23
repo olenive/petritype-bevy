@@ -1295,10 +1295,10 @@ fn a_cancelled_firing_does_not_glow_as_a_failure() {
                 .expect("Sort")
                 .failure
         };
-        let failed = |version: u64, firing: u64, kind: &str| {
+        let failed = |stamp: u64, firing: u64, kind: &str| {
             json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
                    "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
-                   "marking_stamp": version, "running": false, "running_stamp": 0})
+                   "marking_stamp": stamp, "running": false, "running_stamp": 0})
         };
         notify(&handle, "launched", sort_launched(1, 1, 1));
         notify(&handle, "failed", failed(2, 1, "cancelled"));

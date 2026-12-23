@@ -20,7 +20,7 @@
 //! the net has for its ports right after it, in its `ports` order, as the
 //! core lists them for a net in process (DESIGN §3.12). A change of a port
 //! that the net on the other side of the port told is applied with
-//! [`Mirror::apply_told`], at the version the notification gives for this
+//! [`Mirror::apply_told`], at the stamp the notification gives for this
 //! net (protocol §12.7).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -465,7 +465,7 @@ pub struct Heartbeat {
     pub abandoned: u64,
     /// The firing in flight launched earliest; `None` when none is.
     pub longest: Option<LongestFiring>,
-    /// The loaded net's version it was written at.
+    /// The loaded net's stamp it was written at.
     pub marking_stamp: u64,
 }
 
@@ -789,10 +789,10 @@ fn inside_delta(event: &Notification) -> Option<isize> {
 /// Why a notification could not be applied in full.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gap {
-    /// It was beyond the next version. Nothing was applied.
-    Version { expected: u64, got: u64 },
+    /// It was beyond the next stamp. Nothing was applied.
+    Stamp { expected: u64, got: u64 },
     /// It named tokens the mirror does not know, in the places given. The
-    /// rest of it was applied and the version moved; the places need paging.
+    /// rest of it was applied and the stamp moved; the places need paging.
     UnknownTokens(Vec<(PlaceId, String)>),
     /// It named a place or transition this generation does not have.
     /// Nothing was applied.
@@ -805,7 +805,7 @@ pub(crate) enum Gap {
 impl fmt::Display for Gap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Gap::Version { expected, got } => {
+            Gap::Stamp { expected, got } => {
                 write!(f, "expected marking stamp {expected}, got {got}")
             }
             Gap::UnknownTokens(tokens) => {
@@ -856,8 +856,8 @@ pub(crate) struct Mirror {
     /// inner `reloaded`): read again once they land or are put back.
     recount: HashSet<TokenId>,
     enabled: HashSet<TransitionId>,
-    /// Moves whenever the enabled set does, which the version alone does
-    /// not say: an `enabled` notification leaves the version where it is.
+    /// Moves whenever the enabled set does, which the stamp alone does
+    /// not say: an `enabled` notification leaves the stamp where it is.
     pub(crate) enabled_stamp: u64,
     pub(crate) arcs: Vec<ArcSummary>,
     /// The controls the net declares, in declaration order, read as the
@@ -1447,7 +1447,7 @@ impl Mirror {
     /// A mirror of a net in process, read whole: what an inner view of a
     /// net in process draws from, kept so that it can still be drawn while
     /// a firing holds the token whose net it is (DESIGN §3.5). Its tokens
-    /// carry the fills their places' styles give them, its version is
+    /// carry the fills their places' styles give them, its stamp is
     /// the net's state counter and its counts the net's and each
     /// transition's; `name` is the net's name within its token.
     pub(crate) fn from_local(net: &Net, name: &str) -> Mirror {
@@ -2742,7 +2742,7 @@ impl Mirror {
     }
 
     /// Whether the last heartbeat's counts disagree with this mirror's, so
-    /// that the state is read again: written at this mirror's version, of
+    /// that the state is read again: written at this mirror's stamp, of
     /// a loaded net that has no net inside it to count, whose firings in
     /// flight or abandoned functions number otherwise than the heartbeat
     /// says. A net with nets inside is not checked: its state lists its
@@ -2840,10 +2840,10 @@ impl Mirror {
 
     /// Applies changes of this net's port places that the net on the other
     /// side of the ports told (protocol §12.7, "One place, two views"), at
-    /// `version`, the value its notification gives for this net: an outer
+    /// `stamp`, the value its notification gives for this net: an outer
     /// firing that took from or put into a port of this net, a subnet, or a
     /// subnet's own firing at a port of one of this net's subnet places.
-    /// Whatever the changes, this net's version moves by one, under the
+    /// Whatever the changes, this net's stamp moves by one, under the
     /// rule of [`apply`](Mirror::apply): at or below the mirror's it is
     /// stale and applies nothing, beyond the next it is a gap.
     ///
@@ -2856,18 +2856,18 @@ impl Mirror {
     /// subnet's own events move it ([`apply_nested`](Mirror::apply_nested)).
     pub(crate) fn apply_told(
         &mut self,
-        version: u64,
+        stamp: u64,
         changes: &[Told],
         tell: bool,
     ) -> Result<Applied, Gap> {
-        if version <= self.marking_stamp {
+        if stamp <= self.marking_stamp {
             return Ok(Applied { queued: 0 });
         }
         let expected = self.marking_stamp + 1;
-        if version != expected {
-            return Err(Gap::Version {
+        if stamp != expected {
+            return Err(Gap::Stamp {
                 expected,
-                got: version,
+                got: stamp,
             });
         }
         // Every id first, so that an error leaves the mirror as it was.
@@ -2974,7 +2974,7 @@ impl Mirror {
                 self.events.push(event);
             }
         }
-        self.marking_stamp = version;
+        self.marking_stamp = stamp;
         if unknown.is_empty() {
             Ok(Applied {
                 queued: self.events.len() - before,
@@ -3017,37 +3017,37 @@ impl Mirror {
         })
     }
 
-    /// Applies one state notification at the next version, queueing the
+    /// Applies one state notification at the next stamp, queueing the
     /// events it means for the view. A non-state notification is ignored
     /// here.
     ///
-    /// A version at or below the mirror's is stale and applies nothing,
+    /// A stamp at or below the mirror's is stale and applies nothing,
     /// without being a gap: the mirror already reflects it. On a pipe that
     /// cannot happen; over a relay a `get_state` answer can overtake the
-    /// notifications it already reflects (DESIGN §3.4). A version above the
+    /// notifications it already reflects (DESIGN §3.4). A stamp above the
     /// next, or a name or id that cannot be read, applies nothing and is a
     /// gap. Tokens the mirror does not know are applied as far as they can
-    /// be (the count still moves, the known tokens still move, the version
+    /// be (the count still moves, the known tokens still move, the stamp
     /// still advances) and then reported, so the caller can page their
     /// places.
     pub(crate) fn apply(&mut self, notification: Notification) -> Result<Applied, Gap> {
-        let Some(version) = notification.state_stamp() else {
+        let Some(stamp) = notification.state_stamp() else {
             return Ok(Applied { queued: 0 });
         };
-        if version <= self.marking_stamp {
+        if stamp <= self.marking_stamp {
             return Ok(Applied { queued: 0 });
         }
         let expected = self.marking_stamp + 1;
-        if version != expected {
-            return Err(Gap::Version {
+        if stamp != expected {
+            return Err(Gap::Stamp {
                 expected,
-                got: version,
+                got: stamp,
             });
         }
         let before = self.events.len();
         let across = notification.subnet_stamps().cloned();
         let unknown = self.translate(notification)?;
-        self.marking_stamp = version;
+        self.marking_stamp = stamp;
         self.move_subnets(across.unwrap_or_default());
         if unknown.is_empty() {
             Ok(Applied {
@@ -3483,7 +3483,7 @@ impl Mirror {
             }
             // A wire parameter name cannot become the `&'static str` type
             // name `Event::ParamChanged` holds, and the view ignores it.
-            // Every other notification moves no version and never gets here.
+            // Every other notification moves no stamp and never gets here.
             _ => {}
         }
         Ok(unknown)
@@ -4198,7 +4198,7 @@ impl Mirror {
 
     /// Takes every place's count, and under a projection how many match,
     /// and the net's abandoned functions, from a state read at this
-    /// mirror's version with no tokens listed (`get_state {token_limit:
+    /// mirror's stamp with no tokens listed (`get_state {token_limit:
     /// 0}`): what keeps the counts true under a projection when a
     /// notification could not (DESIGN §3.6). Returns whether anything
     /// moved.
@@ -4704,13 +4704,13 @@ mod tests {
     }
 
     /// Two places and a transition between them, `1` and `2` in `A`, at
-    /// `version`.
-    fn mirror_at(version: u64) -> Mirror {
+    /// `stamp`.
+    fn mirror_at(stamp: u64) -> Mirror {
         let state: State = wire::decode(
             "get_state",
             json!({
                 "protocol_version": 4, "runtime": "python", "net": "n", "generation": 1,
-                "marking_stamp": version, "running": false, "running_stamp": 0,
+                "marking_stamp": stamp, "running": false, "running_stamp": 0,
                 "topology": {
                     "places": [place("A"), place("B")],
                     "tie_break": "first_declared",
@@ -4729,19 +4729,19 @@ mod tests {
         Mirror::from_state(state).expect("the mirror builds")
     }
 
-    /// The state of `net` with `topology` and `marking`, at `version`.
-    fn state_of(net: &str, version: u64, topology: Value, marking: Value) -> Value {
+    /// The state of `net` with `topology` and `marking`, at `stamp`.
+    fn state_of(net: &str, stamp: u64, topology: Value, marking: Value) -> Value {
         json!({
             "protocol_version": 4, "runtime": "rust", "net": net, "generation": 1,
-            "marking_stamp": version, "running": false, "running_stamp": 0,
+            "marking_stamp": stamp, "running": false, "running_stamp": 0,
             "topology": topology, "transitions": {}, "marking": {"places": marking},
             "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
-    /// A mirror of `net` with `topology` and `marking`, at `version`.
-    fn mirror_of(net: &str, version: u64, topology: Value, marking: Value) -> Mirror {
-        let state: State = wire::decode("get_state", state_of(net, version, topology, marking))
+    /// A mirror of `net` with `topology` and `marking`, at `stamp`.
+    fn mirror_of(net: &str, stamp: u64, topology: Value, marking: Value) -> Mirror {
+        let state: State = wire::decode("get_state", state_of(net, stamp, topology, marking))
             .expect("the state reads");
         Mirror::from_state(state).expect("the mirror builds")
     }
@@ -5569,14 +5569,14 @@ mod tests {
         );
     }
 
-    /// The traffic light (protocol §11) at `version`, every place, arc and
+    /// The traffic light (protocol §11) at `stamp`, every place, arc and
     /// guard, with `marking`: the light one place, `Light`, whose token is
     /// its colour, `Go` draining `Waiting` and reading `Light` while its
     /// guard says yes, `Change` taking the light and writing it back.
-    fn traffic_light_at(version: u64, marking: Value) -> Mirror {
+    fn traffic_light_at(stamp: u64, marking: Value) -> Mirror {
         mirror_of(
             "traffic-light",
-            version,
+            stamp,
             json!({
                 "places": [place("Light"), place("Waiting"), place("Passed")],
                 "tie_break": "first_declared",
@@ -5653,13 +5653,13 @@ mod tests {
         assert!(!changing.doubt, "the light, its one take, listed");
     }
 
-    fn launched(version: u64, token: &str) -> Notification {
+    fn launched(stamp: u64, token: &str) -> Notification {
         serde_json::from_value(json!({
             "method": "launched",
-            "params": {"firing": version, "transition": "T",
+            "params": {"firing": stamp, "transition": "T",
                        "launched_at": "2026-12-08T10:00:00.000Z",
                        "tokens": [{"arc": "a", "place": "A", "id": token, "does": "take"}],
-                       "marking_stamp": version, "running": true, "running_stamp": 1},
+                       "marking_stamp": stamp, "running": true, "running_stamp": 1},
         }))
         .expect("the notification reads")
     }
@@ -5686,9 +5686,9 @@ mod tests {
         )
     }
 
-    /// A state notification of `method` at `version` with `params`.
-    fn told(method: &str, version: u64, mut params: Value) -> Notification {
-        params["marking_stamp"] = json!(version);
+    /// A state notification of `method` at `stamp` with `params`.
+    fn told(method: &str, stamp: u64, mut params: Value) -> Notification {
+        params["marking_stamp"] = json!(stamp);
         params["running"] = json!(false);
         params["running_stamp"] = json!(0);
         serde_json::from_value(json!({"method": method, "params": params}))
@@ -6240,7 +6240,7 @@ mod tests {
     /// does not have skipped. A failure out of time is told as the core's;
     /// one that says its function was abandoned adds it, with why and its
     /// launch, and no state is read again; `function_returned` drops it
-    /// and moves the version.
+    /// and moves the stamp.
     #[test]
     fn how_a_function_runs_its_limit_and_the_abandoned_functions_are_kept() {
         let whole = json!({
@@ -6370,7 +6370,7 @@ mod tests {
             "the token put back is held until its function returns"
         );
 
-        // A state at the same version lists the same: nothing moves.
+        // A state at the same stamp lists the same: nothing moves.
         let again: State = wire::decode(
             "get_state",
             json!({
@@ -6413,7 +6413,7 @@ mod tests {
                 7,
                 json!({"firing": 2, "transition": "U"})
             )),
-            Err(Gap::Version {
+            Err(Gap::Stamp {
                 expected: 6,
                 got: 7
             })
@@ -6440,12 +6440,12 @@ mod tests {
     /// lists, so a read of the state moves nothing.
     #[test]
     fn a_function_abandoned_before_its_wait_failed_is_kept_as_a_state_lists_it() {
-        let state = |version: u64, abandoned: Value| -> State {
+        let state = |stamp: u64, abandoned: Value| -> State {
             wire::decode(
                 "get_state",
                 json!({
                     "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
-                    "marking_stamp": version, "running": false, "running_stamp": 0,
+                    "marking_stamp": stamp, "running": false, "running_stamp": 0,
                     "topology": {
                         "places": [place("A"), place("B")],
                         "tie_break": "first_declared",
@@ -6513,7 +6513,7 @@ mod tests {
     /// has not returned is listed abandoned until its return, which frees nothing the
     /// firing still holds; its next try's launch holds them as in flight
     /// again, and its landing lets them go. Each is told as the core's
-    /// event, and moves the version.
+    /// event, and moves the stamp.
     #[test]
     fn a_firing_between_tries_keeps_what_it_holds_through_its_abandoned_try() {
         let whole = json!({
@@ -7117,8 +7117,8 @@ mod tests {
     }
 
     /// A heartbeat disagrees with a mirror whose firings in flight or
-    /// abandoned functions number otherwise, at the mirror's version, for a
-    /// net with no net inside it; one at another version, and one of a net
+    /// abandoned functions number otherwise, at the mirror's stamp, for a
+    /// net with no net inside it; one at another stamp, and one of a net
     /// with a nested place, whose heartbeat counts the nets inside too, do
     /// not.
     #[test]
@@ -7139,7 +7139,7 @@ mod tests {
             assert!(mirror.heartbeat_disagrees(), "{in_flight} and {abandoned}");
         }
         mirror.set_heartbeat(beat(0, 0, 5));
-        assert!(!mirror.heartbeat_disagrees(), "at another version");
+        assert!(!mirror.heartbeat_disagrees(), "at another stamp");
         mirror.set_heartbeat(beat(0, 0, 4));
         mirror.places[0].nested = true;
         assert!(!mirror.heartbeat_disagrees(), "a net that may hold nets");
@@ -7198,13 +7198,13 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_version_applies_nothing_and_is_not_a_gap() {
+    fn a_stale_stamp_applies_nothing_and_is_not_a_gap() {
         let mut mirror = mirror_at(5);
         for stale in [5, 3, 0] {
             assert_eq!(
                 mirror.apply(launched(stale, "1")),
                 Ok(Applied { queued: 0 }),
-                "version {stale}"
+                "stamp {stale}"
             );
         }
         assert_eq!(mirror.marking_stamp, 5);
@@ -7213,11 +7213,11 @@ mod tests {
 
         assert_eq!(
             mirror.apply(launched(7, "1")),
-            Err(Gap::Version {
+            Err(Gap::Stamp {
                 expected: 6,
                 got: 7
             }),
-            "only a version beyond the next is a gap"
+            "only a stamp beyond the next is a gap"
         );
         assert_eq!(mirror.apply(launched(6, "1")), Ok(Applied { queued: 1 }));
         assert_eq!(mirror.marking_stamp, 6);
@@ -7225,12 +7225,12 @@ mod tests {
     }
 
     /// `dungeon`, a world written here and served by no runner, as a remote
-    /// state gives it at `version`: shaped as the conformance net `levels`
+    /// state gives it at `stamp`: shaped as the conformance net `levels`
     /// (protocol §11), but with no `Leave`, three tokens inside each level
     /// besides its ports', and labels that are bare names. Ada is at the
     /// door and Bram in level 2's lobby: two tokens of one id, minted by
     /// two nets.
-    fn remote_dungeon(version: u64) -> Mirror {
+    fn remote_dungeon(stamp: u64) -> Mirror {
         let hero = |name: &str| json!({"name": name, "type_name": "Hero", "serializable": true});
         let level = |name: &str| {
             json!({"name": name, "type_name": "Level", "subnet": true, "stepping": "inner_first",
@@ -7243,7 +7243,7 @@ mod tests {
         };
         mirror_of(
             "dungeon",
-            version,
+            stamp,
             json!({
                 "places": [hero("Door"), level("Level 1"), level("Level 2"), hero("Outside")],
                 "tie_break": "first_declared",
@@ -7355,7 +7355,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_told_across_a_port_moves_the_version_once_by_the_rule() {
+    fn a_change_told_across_a_port_moves_the_stamp_once_by_the_rule() {
         let mut mirror = remote_dungeon(4);
         let lobby_1 = PlaceId::new(2);
         let put = |id: &str| Told {
@@ -7374,13 +7374,13 @@ mod tests {
         );
         assert_eq!(
             mirror.apply_told(6, &[put("7")], true),
-            Err(Gap::Version {
+            Err(Gap::Stamp {
                 expected: 5,
                 got: 6
             })
         );
         assert_eq!(mirror.tokens_of(lobby_1), []);
-        // Two changes, one version.
+        // Two changes, one stamp.
         let took = Told {
             place: lobby_1,
             id: Some("7".into()),
@@ -7720,7 +7720,7 @@ mod tests {
 
     /// A `held` line, a state notification of the net it is told of,
     /// sets who holds the net and the `coming` of each place it names,
-    /// moving the version by one and queuing no event; a place the net
+    /// moving the stamp by one and queuing no event; a place the net
     /// does not have applies nothing; one that names no place leaves the
     /// room as it is (protocol §7.1, §12.3).
     #[test]
@@ -8417,10 +8417,10 @@ mod tests {
                 add_fresh: bool,
                 with_net: bool,
             },
-            StaleVersion {
+            StaleStamp {
                 back: u64,
             },
-            VersionGap {
+            StampGap {
                 skip: u64,
             },
             UnknownPlace,
@@ -8494,8 +8494,8 @@ mod tests {
                         with_net,
                     }
                 ),
-                (0u64..4).prop_map(|back| MirrorOp::StaleVersion { back }),
-                (0u64..8).prop_map(|skip| MirrorOp::VersionGap { skip }),
+                (0u64..4).prop_map(|back| MirrorOp::StaleStamp { back }),
+                (0u64..8).prop_map(|skip| MirrorOp::StampGap { skip }),
                 Just(MirrorOp::UnknownPlace),
                 Just(MirrorOp::UnknownTransition),
                 Just(MirrorOp::UnknownRoomPlace),
@@ -9119,7 +9119,7 @@ mod tests {
                             };
                             mirror.install_page(pid, page);
                         }
-                        MirrorOp::StaleVersion { back } => {
+                        MirrorOp::StaleStamp { back } => {
                             let stale = mirror.marking_stamp.saturating_sub(back);
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
@@ -9130,7 +9130,7 @@ mod tests {
                             prop_assert_eq!(res, Ok(Applied { queued: 0 }));
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
-                        MirrorOp::VersionGap { skip } => {
+                        MirrorOp::StampGap { skip } => {
                             let expected = mirror.marking_stamp + 1;
                             let got = expected + 1 + skip;
                             let before = snapshot(&mirror);
@@ -9139,7 +9139,7 @@ mod tests {
                                 got,
                                 json!({"place": "A", "id": "888889", "label": "gap"}),
                             ));
-                            prop_assert_eq!(res, Err(Gap::Version { expected, got }));
+                            prop_assert_eq!(res, Err(Gap::Stamp { expected, got }));
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::UnknownPlace => {
