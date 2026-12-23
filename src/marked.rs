@@ -1023,7 +1023,9 @@ mod tests {
         use petritype::{Lent, NetBuilder, TakeArc, TransitionId};
         for name in ["Work", "Own"] {
             let gate = crate::gate::Gate::default();
+            let (began, begun) = std::sync::mpsc::channel();
             let room = |held: Option<crate::gate::Gate>| -> (Net, TransitionId) {
+                let began = began.clone();
                 let mut b = NetBuilder::new();
                 let jobs = b.place::<u32>("Jobs");
                 b.seed(jobs, [1]);
@@ -1034,6 +1036,7 @@ mod tests {
                         (),
                         move |_: Lent<u32>| {
                             if let Some(held) = &held {
+                                let _ = began.send(());
                                 held.wait();
                             }
                         },
@@ -1048,13 +1051,16 @@ mod tests {
             let second = b.subnet_place("Second", idle);
             let jobs = b.place::<u32>("Jobs");
             b.seed(jobs, [1]);
-            let held = gate.clone();
+            let (held, own_began) = (gate.clone(), began.clone());
             let own = b
                 .transition(
                     "Own",
                     (TakeArc::new(jobs).named("job"),),
                     (),
-                    move |_: Lent<u32>| held.wait(),
+                    move |_: Lent<u32>| {
+                        let _ = own_began.send(());
+                        held.wait();
+                    },
                 )
                 .id();
             let mut net = b.build().expect("a house");
@@ -1065,6 +1071,10 @@ mod tests {
             } else {
                 net.fire(own).expect("Own launches");
             }
+            // Cancelled before it began, it would not run at all.
+            begun
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the function runs");
             net.cancel_in_flight();
             let refused = net
                 .subnet_scope(second.id(), |room| room.fire(other))
