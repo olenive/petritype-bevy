@@ -107,6 +107,10 @@
 //! and a step launches its second try, and a cracked bowl's last try
 //! switching `Polish` off. Under the Python runner the module is
 //! `tests.protocol_nets.workshop`.
+//! One more runs under both runners on the conformance net `transit`
+//! (protocol §12.5): a pod whose cabin was built otherwise than its
+//! parameters stand now, shown whole and sent back as it is shown. Under
+//! the Python runner the module is `tests.protocol_nets.transit`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -125,7 +129,7 @@ use petritype_bevy::{
     HistoryDisc, HistoryMode, HistoryToken, InPane, InnerStatus, InnerViewId, InnerWindows, Layout,
     LayoutNode, LayoutRes, NetEvents, OpenInnerWindow, OuterNotes, Pane, PathStep, PressAnswer,
     PressStatus, RecordSettings, ResetNet, RunMode, SidePanel, Stepper, SubnetFlash,
-    ThumbnailPlugin, ToBevy, TokenFilter,
+    ThumbnailPlugin, ToBevy, TokenFilter, TokenValue,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -165,6 +169,8 @@ const KILN_MODULE: &str = "tests.protocol_nets.kiln";
 const DEPOT_MODULE: &str = "tests.protocol_nets.depot";
 /// The Python module carrying the conformance net `workshop` alone.
 const WORKSHOP_MODULE: &str = "tests.protocol_nets.workshop";
+/// The Python module carrying the net of vehicles that hold cabins.
+const TRANSIT_MODULE: &str = "tests.protocol_nets.transit";
 
 /// The Rust runner's example nets, the conformance net `groups` among them,
 /// included by path to build the net in process and lay it out, as the
@@ -883,6 +889,27 @@ fn python_polishes_a_bowl_on_its_second_try() {
         python_runner_for(WORKSHOP_MODULE),
         "polishes_a_bowl_on_its_second_try",
         polishes_a_bowl_on_its_second_try,
+    );
+}
+
+/// On `transit`: a token whose net is saved with what it was built with is
+/// shown so, and a host that sends back what is shown gets the same net.
+#[test]
+fn rust_shows_what_a_net_was_built_with_and_takes_it_back() {
+    run(
+        rust_runner(),
+        "shows_what_a_net_was_built_with_and_takes_it_back",
+        shows_what_a_net_was_built_with_and_takes_it_back,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.transit`.
+#[test]
+fn python_shows_what_a_net_was_built_with_and_takes_it_back() {
+    run(
+        python_runner_for(TRANSIT_MODULE),
+        "shows_what_a_net_was_built_with_and_takes_it_back",
+        shows_what_a_net_was_built_with_and_takes_it_back,
     );
 }
 
@@ -5259,6 +5286,65 @@ fn polishes_a_bowl_on_its_second_try(runner: &Runner) {
         count_in(app, rough) == 1 && transition_state(app, polish) == TransitionState::SwitchedOff
     });
     assert_eq!(read(&mut app, |view| view.counts().failed), 1);
+}
+
+/// A pod whose cabin was built for four and has room for three now: the
+/// value the viewer fetched and shows says both, `built_with` beside
+/// `params` (protocol §12.5). Sent back by the host as it is shown, it is
+/// the same pod again; without `built_with` it is a net of another shape,
+/// which the runner refuses, so that no token comes of it.
+fn shows_what_a_net_was_built_with_and_takes_it_back(runner: &Runner) {
+    fn inject(app: &mut App, token: &Value) {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request("inject", json!({"place": "Depot", "token": token}))
+            .expect("sent");
+    }
+    let mut app = spawn_net(runner, "transit", json!({}));
+    if !live_or_skip(&mut app, "transit") {
+        return;
+    }
+    let depot = place_named(&mut app, "Depot");
+    // Injects `token` and reads the value the inspector shows of it.
+    let shown = |app: &mut App, token: &Value| -> Value {
+        let before = listed(app, depot);
+        inject(app, token);
+        wait_for(app, "the pod at the depot", |app| {
+            listed(app, depot).len() > before.len()
+        });
+        let after = listed(app, depot);
+        assert_eq!(after.len(), before.len() + 1, "one token came: {after:?}");
+        let pod = after[after.len() - 1];
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: depot,
+            token: pod,
+        };
+        wait_for(app, "the pod's value", |app| {
+            remote(app).token_value(pod).is_some()
+        });
+        match remote(app).token_value(pod) {
+            Some(TokenValue::Json(value)) => value.clone(),
+            other => panic!("not JSON: {other:?}"),
+        }
+    };
+    let pod = json!({"name": "Pod Nine", "kind": "Shuttle", "destination": null, "cabin": {
+        "template": "Pod",
+        "marking": {"Seats": ["Kit"], "Doors Open": ["Front"]},
+        "params": {"seats": 4, "capacity": 3},
+        "built_with": {"seats": 4, "capacity": 4},
+        "switched_on": {"Sit": true, "Go To Door": true, "Close Doors": true,
+                        "Clear Announcement": true}}});
+    let first = shown(&mut app, &pod);
+    for part in ["params", "built_with"] {
+        assert_eq!(first["cabin"][part], pod["cabin"][part], "{part}");
+    }
+    let mut otherwise = first.clone();
+    otherwise["cabin"]
+        .as_object_mut()
+        .expect("a cabin")
+        .remove("built_with");
+    inject(&mut app, &otherwise);
+    assert_eq!(shown(&mut app, &first), first, "sent back as it is shown");
 }
 
 fn dries_a_pot_out_of_time(runner: &Runner) {

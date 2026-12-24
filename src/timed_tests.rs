@@ -601,6 +601,134 @@ fn a_net_in_process_moves_its_clock_and_a_refusal_is_told_in_words() {
     );
 }
 
+/// `Look`'s recheck is due while `Look` is switched on and nowhere while it
+/// is off, and the status line says so of the net in process and of the
+/// same net on the Rust runner: `bakery` with only `Look` on, then off and
+/// advanced past the instant, then on again and advanced to what is due.
+#[test]
+fn a_recheck_is_said_to_be_next_due_only_while_its_transition_is_switched_on() {
+    use crate::controls::clock_words;
+
+    let mut net = bakery_net(0.0);
+    let mut remote = live_bakery();
+    let mut both = |net: &mut petritype::Net, method: &str, params: serde_json::Value| {
+        let named = params["transition"].as_str();
+        let transition = named.map(|name| net.transition_named(name).expect("a transition"));
+        match (method, transition) {
+            ("switch_on", Some(transition)) => net.switch_on(transition).expect("on"),
+            ("switch_off", Some(transition)) => net.switch_off(transition).expect("off"),
+            _ => {
+                match params["by"].as_u64() {
+                    Some(seconds) => net.advance_by(Duration::from_secs(seconds)),
+                    None => net.advance(),
+                }
+                .expect("the clock moves");
+            }
+        }
+        // What each frame reads, by which `Look` is asked again.
+        let _ = NetView::of_local(net).enabled();
+        remote.request(method, params).expect("sent");
+        remote.pump();
+        let words = |view: &NetView| clock_words(view.clock(), SystemTime::now());
+        (
+            words(&NetView::of_local(net)),
+            words(&NetView::of_remote(&remote)),
+        )
+    };
+    let said = |words: &str| (Some(words.to_owned()), Some(words.to_owned()));
+    for name in ["Rise", "Stir", "Open", "Look"] {
+        both(&mut net, "switch_off", json!({"transition": name}));
+    }
+    assert_eq!(
+        both(&mut net, "advance", json!({"by": 46_800})),
+        said("clock 19:00 stands still"),
+        "past 18:00, where Look would have been asked again"
+    );
+    both(&mut net, "switch_on", json!({"transition": "Look"}));
+    assert_eq!(
+        both(&mut net, "advance", json!({})),
+        said("clock 07:00 stands still   next due 19:00"),
+        "asked again at 07:00, and next twelve hours on"
+    );
+}
+
+/// E1. An advance that would pass several things due is refused for each,
+/// under both runners: the status line says the runner's whole sentence,
+/// and nothing the answer's `data` tells beside it is left out of it.
+#[test]
+fn under_each_runner_a_refused_advance_says_everything_it_would_pass() {
+    use crate::pane::OuterNotes;
+    use crate::remote::testing::{StillAt, runner_command};
+    use crate::remote::{ChildTransport, Outcome, Phase, Wake};
+
+    let rust = "the clock stands still, and transition \"Rise\" of net \"bakery\" is due to fire \
+                at 2026-12-12T07:00:00.000Z, before the instant asked: advance to that first, and \
+                it happens when its net next chooses; also, transition \"Look\" of net \"bakery\" \
+                is due to be asked again at 2026-12-12T18:00:00.000Z, before the instant asked: it \
+                happens when its net next chooses or is read";
+    let python = "advancing the clock is refused: the clock stands still and transition 'Rise' of \
+                  net 'bakery' is due to fire at 2026-12-12T07:00:00.000Z, before that; advance \
+                  to 2026-12-12T07:00:00.000Z first, and step or fire the net; also, transition \
+                  'Look' of net 'bakery' is due to be asked again at 2026-12-12T18:00:00.000Z, \
+                  before the instant asked; a step or a fire of the net does it";
+    for (runtime, whole) in [("rust", rust), ("python", python)] {
+        let Some(command) = runner_command(runtime, "tests.protocol_nets.bakery") else {
+            eprintln!("skipping: no {runtime} runner in the environment");
+            continue;
+        };
+        let child = ChildTransport::spawn(command).expect("the runner starts");
+        let mut remote = RemoteNet::connect(StillAt(child, SIX), Some("bakery"), json!({}));
+        let (woken, heard) = std::sync::mpsc::channel();
+        remote.set_wake(Wake::new(move || {
+            let _ = woken.send(());
+        }));
+        let settle = |remote: &mut RemoteNet, holds: &mut dyn FnMut(&mut RemoteNet) -> bool| {
+            loop {
+                remote.pump();
+                if holds(remote) {
+                    return;
+                }
+                assert!(
+                    !matches!(remote.phase(), Phase::Closed(_)),
+                    "{runtime}: {}",
+                    remote.status()
+                );
+                heard
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap_or_else(|_| panic!("{runtime}: no line came"));
+            }
+        };
+        settle(&mut remote, &mut |remote| remote.is_live());
+        for (method, params) in [
+            ("switch_off", json!({"transition": "Stir"})),
+            ("switch_off", json!({"transition": "Open"})),
+            ("advance", json!({"by": 46_800})),
+        ] {
+            remote.request(method, params).expect("sent");
+        }
+        let mut refused = Vec::new();
+        settle(&mut remote, &mut |remote| {
+            refused
+                .extend(remote.take_outcomes(|outcome| matches!(outcome, Outcome::ClockError(_))));
+            !refused.is_empty()
+        });
+        let [Outcome::ClockError(error)] = refused.as_slice() else {
+            panic!("{runtime}: not one advance refused: {refused:?}");
+        };
+        assert_eq!(error.code, "due_first", "{runtime}");
+        let mut notes = OuterNotes::default();
+        crate::remote::drive::refused(&mut notes, error);
+        assert_eq!(notes.launch_note(), Some(whole), "{runtime}");
+        let data = error.data.as_ref().expect("its data");
+        let also = data["also"].as_array().expect("the others");
+        assert_eq!(also.len(), 1, "{runtime}: {also:?}");
+        for other in also {
+            let message = other["message"].as_str().expect("a message");
+            assert!(whole.ends_with(message), "{runtime}: {message}");
+        }
+    }
+}
+
 /// E1, E2, E3. A remote net is sent `advance` and `set_clock_rate` while
 /// its connection can move a clock, and a refusal is told on the status
 /// line in the runner's words, those of the net in process but for the

@@ -309,6 +309,13 @@ fn every_route() -> Vec<(&'static str, Value)> {
             "inject",
             json!({"place": "Posts", "port": "Inbox", "token": "Zed", "path": path}),
         ),
+        // A saved net, with what it was built with, goes as it was given.
+        (
+            "inject",
+            json!({"place": "Posts", "token": {
+                "template": "Post", "marking": {"Inbox": []}, "params": {"slots": 3},
+                "built_with": {"slots": 2}, "switched_on": {"Deliver": true}}}),
+        ),
         ("switch_on", json!({"transition": "Dispatch Truck"})),
         ("switch_off", json!({"transition": "Forge"})),
         ("press", json!({"control": "car", "value": "Taxi"})),
