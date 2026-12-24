@@ -24,12 +24,12 @@ use super::wire::ErrorBody;
 use super::{Outcome, RemoteNet};
 use crate::marked::Said;
 use crate::mirror::PetritypeEvent;
-use crate::pane::OuterNotes;
 use crate::reader::NetView;
 use crate::reset::ResetNet;
 use crate::run::{self, Action, FiringPhase, HeldFailures, RunMode, Stepper};
 use crate::selection::Selection;
 use crate::view::{Departing, InPane, PlaceView, TakenBy, Tween};
+use crate::viewer_log::ViewerLog;
 
 /// Activate: `start` on entering the mode, `stop` on leaving it, and back
 /// to idle when the net process stops on its own or refuses to start.
@@ -41,7 +41,7 @@ use crate::view::{Departing, InPane, PlaceView, TakenBy, Tween};
 pub(crate) fn activate(
     mut mode: ResMut<RunMode>,
     mut remote: ResMut<RemoteNet>,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
     mut was: Local<RunMode>,
 ) {
     // Answers to what was sent in earlier frames, read against the mode
@@ -59,7 +59,7 @@ pub(crate) fn activate(
             // An error after the start was made leaves the net running,
             // and the mode with it, until the net says it stopped.
             Outcome::StartError(error) => {
-                refused(&mut notes, &error);
+                refused(&mut log, &error);
                 !(error.may_stand() && remote.running())
             }
             Outcome::ExecutionStopped { reason } => {
@@ -145,7 +145,7 @@ pub(crate) fn step(
     mut mode: ResMut<RunMode>,
     mut stepper: ResMut<Stepper>,
     mut remote: ResMut<RemoteNet>,
-    (mut notes, mut held): (ResMut<OuterNotes>, ResMut<HeldFailures>),
+    (mut log, mut held): (ResMut<ViewerLog>, ResMut<HeldFailures>),
     mut messages: MessageReader<PetritypeEvent>,
     mut asked: Local<Asked>,
     animating: Query<(), (With<Tween>, Without<InPane>)>,
@@ -201,7 +201,7 @@ pub(crate) fn step(
         FiringPhase::Ready => {
             // The answer to a `fire` or `step` someone sent by hand.
             for outcome in outcomes {
-                say(&mut notes, outcome);
+                say(&mut log, outcome);
             }
             let Some(action) = run::next_action(*mode, &stepper) else {
                 return;
@@ -288,7 +288,7 @@ pub(crate) fn step(
                         }
                     }
                     Outcome::LaunchError(error) => {
-                        refused(&mut notes, &error);
+                        refused(&mut log, &error);
                         *mode = RunMode::Idle;
                         if !error.may_stand() {
                             stepper.set_phase(FiringPhase::Ready);
@@ -446,13 +446,13 @@ fn end(stepper: &mut Stepper, event: &NetEvent) {
 }
 
 /// An error a `fire`, a `step`, a `start` or a move of the clock was
-/// answered with: said on the status line, composed where the error's fields
+/// answered with: said on the refusal's line, composed where the error's fields
 /// give a line ([`error_line`](crate::marked::error_line)) and else in the
 /// net's words, as a net in process says it, and logged, one that refuses
 /// every launch, while a function the engine abandoned has not returned or
 /// no thread can be had, as news and any other as a warning, `refused` or,
 /// where what was asked may have been done, `failed`.
-pub(crate) fn refused(notes: &mut OuterNotes, error: &ErrorBody) {
+pub(crate) fn refused(log: &mut ViewerLog, error: &ErrorBody) {
     if matches!(
         error.code.as_str(),
         "function_still_running" | "thread_unavailable"
@@ -461,16 +461,16 @@ pub(crate) fn refused(notes: &mut OuterNotes, error: &ErrorBody) {
     } else {
         warn!("{}: {error}", error.became());
     }
-    notes.note_launch(Said::composed(
+    log.refuse(Said::composed(
         crate::marked::error_line(error),
         error.message.clone(),
     ));
 }
 
 /// Says what an answer no request of the machine waits for came to.
-fn say(notes: &mut OuterNotes, outcome: Outcome) {
+fn say(log: &mut ViewerLog, outcome: Outcome) {
     match outcome {
-        Outcome::LaunchError(error) => refused(notes, &error),
+        Outcome::LaunchError(error) => refused(log, &error),
         Outcome::LaunchBusy(error) => info!("the request was answered busy: {error}"),
         _ => {}
     }
@@ -505,16 +505,16 @@ pub(crate) fn reset(
 /// `advance {}`, or `set_clock_rate {rate}` with the rate asked for, from
 /// the rate the clock has now ([`run::wanted_rate`]). The `clock` and
 /// `enabled` that follow redraw the net; a refusal, `due_first` or
-/// `clock_not_simulated` among them, is said on the status line in the
+/// `clock_not_simulated` among them, is said on the refusal's line in the
 /// net's words.
 pub(crate) fn move_clock(
     mut requests: MessageReader<run::ClockRequest>,
     mut remote: ResMut<RemoteNet>,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
 ) {
     for outcome in remote.take_outcomes(|outcome| matches!(outcome, Outcome::ClockError(_))) {
         if let Outcome::ClockError(error) = outcome {
-            refused(&mut notes, &error);
+            refused(&mut log, &error);
         }
     }
     for &request in requests.read() {

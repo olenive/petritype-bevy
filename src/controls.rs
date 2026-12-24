@@ -106,6 +106,7 @@ use crate::inner_nets::{Holder, InnerNets, InnerNetsMut, Inners, InnersMut, Peek
 use crate::inner_views::{Hovered, InnerWindows, OpensWindows, SidePanel};
 use crate::key_sheet::{self, KeySheet, SHEET_KEY, SheetHeading, SheetRow};
 use crate::legend::{Legend, LegendDraft};
+use crate::log_window;
 use crate::marked::{self, Mark, Marked, Said};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{OuterNotes, Pane, fired_text};
@@ -128,6 +129,7 @@ use crate::view::{
     CountShown, FilteredOut, GhostView, InPane, PlaceView, ReachCellView, TokenOverflow, TokenView,
     TransitionState, TransitionView, ViewIndex,
 };
+use crate::viewer_log::ViewerLog;
 use crate::waiting::WaitReason;
 
 /// The height of the control bar, in logical pixels.
@@ -632,7 +634,14 @@ pub(crate) fn build(app: &mut App) {
                 update_status,
                 // After the history moves, so that a place's tooltip reads
                 // the frame's fold while the drawing follows it.
-                (hover, project_tip, key_tip, picture_tip, status_tip)
+                (
+                    hover,
+                    project_tip,
+                    key_tip,
+                    picture_tip,
+                    status_tip,
+                    log_window::refusal_tip,
+                )
                     .chain()
                     .after(ThumbnailSystems),
             )
@@ -644,6 +653,7 @@ pub(crate) fn build(app: &mut App) {
     thumbnail_panel::build(app);
     player::build(app);
     key_sheet::build(app);
+    log_window::build(app);
 }
 
 /// Spawns the bar along the top of the window, and the hidden tooltip.
@@ -1207,6 +1217,7 @@ pub(crate) struct BarActions<'w> {
     aim: Option<Res<'w, crate::camera::PaneAim>>,
     abandoned: Option<Res<'w, Abandoned>>,
     clock: ClockActions<'w>,
+    log: ResMut<'w, ViewerLog>,
 }
 
 /// What the controls of a simulated clock act on.
@@ -1240,6 +1251,9 @@ impl BarActions<'_> {
             )
         {
             return;
+        }
+        if drives(button) {
+            ViewerLog::clear_refusal(&mut self.log);
         }
         // While a function the engine abandoned has not returned, the net
         // launches nothing: Fire, Step, Repeat Fire and Activate are dim and
@@ -1419,6 +1433,24 @@ impl BarActions<'_> {
             _ => self.history.toggle(),
         }
     }
+}
+
+/// Whether a press of `button` asks something of the net: then the last
+/// refusal's line goes, whatever comes of the press. A button that changes
+/// only the view leaves it to be read.
+fn drives(button: ControlButton) -> bool {
+    matches!(
+        button,
+        ControlButton::Fire
+            | ControlButton::Step
+            | ControlButton::RepeatFire
+            | ControlButton::Activate
+            | ControlButton::Reset
+            | ControlButton::Advance
+            | ControlButton::StandStill
+            | ControlButton::RateSlower
+            | ControlButton::RateFaster
+    )
 }
 
 /// Acts on a button press.
@@ -1767,12 +1799,7 @@ fn update_status(
     .flatten()
     .map(|text| Said::as_is(text.to_owned()))
     .collect();
-    let said: Vec<&Said> = plain
-        .iter()
-        .chain(notes.press_said())
-        .chain(notes.launch_said())
-        .chain(waiting)
-        .collect();
+    let said: Vec<&Said> = plain.iter().chain(waiting).collect();
     let landed = stats
         .last_landing()
         .and_then(|landing| landing.note.as_deref());
@@ -1816,7 +1843,7 @@ pub(crate) struct StatusSentences(pub(crate) Vec<String>);
 /// `children`, one span a piece in its mark's colour ([`marked::colour`]):
 /// a span is changed only where its text or colour differs, and spans are
 /// added or taken away to match the count.
-fn draw_pieces(
+pub(crate) fn draw_pieces(
     commands: &mut Commands,
     entity: Entity,
     children: Option<&Children>,
@@ -1897,10 +1924,9 @@ fn status_tip(
 /// is active, and `notes` what it says before the counts, in order: a
 /// function the engine abandoned that has not returned, one that just went
 /// wrong as it ended, one that just returned, the outer firing that just
-/// touched the inner net the canvas shows, a press of a control the net did
-/// nothing for or refused (`Change: Change is not enabled`, DESIGN §3.11) or
-/// whose firing failed, a launch a net in process refused whatever it would
-/// launch, and what such a net waits for (DESIGN §5). While the canvas
+/// touched the inner net the canvas shows, and what the net waits for
+/// (DESIGN §5); a refusal has its own line under this one
+/// ([`log_window`](crate::log_window)). While the canvas
 /// shows an inner net its firings are counted inner and outer, `fired: 3
 /// inner | 5 outer`. Beside the count, the note the transition function of
 /// the last landing handed back, `landed`, as text: `fired: 3   note: held
@@ -5849,8 +5875,8 @@ mod tests {
     fn a_launch_is_the_nets_choice_launched_whole_beside_a_firing_that_reads() {
         use crate::gate::Gate;
         use crate::mirror::NetRes;
-        use crate::pane::OuterNotes;
         use crate::view::{TokenView, TransitionState, TransitionView};
+        use crate::viewer_log::ViewerLog;
         use petritype::{Lent, NetBuilder, ReadArc, TakeArc};
         let gate = Gate::default();
         let looking = gate.clone();
@@ -5904,7 +5930,7 @@ mod tests {
             .expect("Activate runs");
         assert_eq!(fired(&app), 1, "Change took the light no one reads");
         assert_eq!(
-            app.world().resource::<OuterNotes>().launch_note(),
+            app.world().resource::<ViewerLog>().refusal(),
             None,
             "nothing refused"
         );
@@ -6000,9 +6026,9 @@ mod tests {
     #[test]
     fn a_firing_out_of_time_fails_and_no_step_launches_until_its_function_returns() {
         use crate::mirror::NetRes;
-        use crate::pane::OuterNotes;
         use crate::run::Executor;
         use crate::view::{TransitionState, TransitionView};
+        use crate::viewer_log::ViewerLog;
         use petritype::{Event, FailureKind};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6067,13 +6093,13 @@ mod tests {
                 1,
                 "round {round}: the step is refused"
             );
-            let notes = app.world().resource::<OuterNotes>();
+            let notes = app.world().resource::<ViewerLog>();
             assert_eq!(
-                notes.launch_note(),
+                notes.refusal(),
                 Some("nothing launches until the function of firing 1 of Dry returns"),
                 "round {round}: the refusal is said"
             );
-            let sentence = notes.launch_said().and_then(|said| said.sentence.clone());
+            let sentence = notes.refusal_said().and_then(|said| said.sentence.clone());
             assert!(
                 sentence
                     .as_deref()
@@ -6119,9 +6145,9 @@ mod tests {
     #[test]
     fn a_reset_keeps_the_refusal_while_an_abandoned_function_runs() {
         use crate::mirror::NetRes;
-        use crate::pane::OuterNotes;
         use crate::reset::{NetFactory, ResetNet};
         use crate::run::Executor;
+        use crate::viewer_log::ViewerLog;
         use petritype::FiringId;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6159,8 +6185,8 @@ mod tests {
             );
             let note = app
                 .world()
-                .resource::<OuterNotes>()
-                .launch_note()
+                .resource::<ViewerLog>()
+                .refusal()
                 .map(str::to_owned);
             assert_eq!(
                 note.as_deref(),
@@ -6236,15 +6262,15 @@ mod tests {
                 "{mode:?}"
             );
             assert_eq!(counts_of(&app).launched, 0, "{mode:?}");
-            let said = first_said(&mut app);
+            let said = log_window::refusal_drawn(&mut app);
             assert_eq!(
                 said, "Pack could not launch: no executor took its async transition function",
                 "{mode:?}"
             );
             let sentence = app
                 .world()
-                .resource::<OuterNotes>()
-                .launch_said()
+                .resource::<ViewerLog>()
+                .refusal_said()
                 .and_then(|said| said.sentence.clone())
                 .unwrap_or_default();
             assert!(
@@ -6264,7 +6290,7 @@ mod tests {
         click(&mut app, ControlButton::Fire);
         app.update();
         assert_eq!(counts_of(&app).launched, 0, "refused before it launches");
-        let said = first_said(&mut app);
+        let said = log_window::refusal_drawn(&mut app);
         assert!(
             said.starts_with("a wait for a firing of Pack would block"),
             "{said}"
@@ -6276,7 +6302,7 @@ mod tests {
             app.world().resource::<NetRes>().0.in_flight().is_empty(),
             "nothing in flight"
         );
-        let said = first_said(&mut app);
+        let said = log_window::refusal_drawn(&mut app);
         assert!(
             said.starts_with("a wait for a firing of Pack would block"),
             "{said}"
@@ -6329,7 +6355,7 @@ mod tests {
             "nothing in flight"
         );
         assert_eq!(queue.run(), 0, "nothing handed to the executor");
-        let said = first_said(&mut app);
+        let said = log_window::refusal_drawn(&mut app);
         assert!(
             said.starts_with("a wait for a firing of Pack would block"),
             "{said}"
@@ -6367,7 +6393,7 @@ mod tests {
             app.update();
             app.update();
             assert_eq!(*app.world().resource::<RunMode>(), RunMode::Idle, "{code}");
-            assert_eq!(first_said(&mut app), message, "{code}");
+            assert_eq!(log_window::refusal_drawn(&mut app), message, "{code}");
         }
     }
 
@@ -6405,10 +6431,14 @@ mod tests {
             handle.push(json!({"id": id, "error": error}).to_string());
             app.update();
             app.update();
-            assert_eq!(first_said(&mut app), line);
-            let mut sentences = app.world_mut().query::<&StatusSentences>();
-            let sentences = &sentences.single(app.world()).expect("the line").0;
-            assert_eq!(sentences.as_slice(), [words]);
+            assert_eq!(log_window::refusal_drawn(&mut app), line);
+            let mut sentences = app.world_mut().query::<&log_window::RefusalSentence>();
+            let sentence = sentences
+                .single(app.world())
+                .expect("the line")
+                .0
+                .as_deref();
+            assert_eq!(sentence, Some(words));
             let palette = Theme::default().palette();
             let name = marked::colour(Mark::Name, &palette);
             let mut spans = app.world_mut().query::<(&TextSpan, &TextColor)>();
@@ -6519,6 +6549,59 @@ mod tests {
         assert!(abandoned_of(&app).is_empty(), "returned");
     }
 
+    /// A refusal's line stands while the view alone is changed, and goes at
+    /// the next press, by key or button, of a control that drives the net,
+    /// whatever comes of it; the status line keeps its usual text.
+    #[test]
+    fn a_refusals_line_stands_until_the_next_press_that_drives_the_net() {
+        let refused = "Change: Change is not enabled";
+        let mut app = bar_app(ViewMode::Interactive);
+        app.insert_resource(crate::reset::NetFactory::new(|| {
+            Err::<petritype::Net, _>("no factory here".to_string())
+        }));
+        let tell = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<ViewerLog>()
+                .refuse(refused.to_string());
+            app.update();
+        };
+        tell(&mut app);
+        for key in [
+            KeyCode::KeyT,
+            KeyCode::KeyI,
+            KeyCode::KeyM,
+            KeyCode::KeyG,
+            KeyCode::Minus,
+        ] {
+            press(&mut app, key);
+            assert_eq!(log_window::refusal_drawn(&mut app), refused, "{key:?}");
+        }
+        assert!(first_said(&mut app).starts_with("fired: "));
+        for key in [
+            KeyCode::ArrowRight,
+            KeyCode::KeyS,
+            KeyCode::Space,
+            KeyCode::KeyR,
+        ] {
+            tell(&mut app);
+            press(&mut app, key);
+            assert_eq!(log_window::refusal_drawn(&mut app), "", "{key:?}");
+        }
+        for button in [ControlButton::Fire, ControlButton::Activate] {
+            tell(&mut app);
+            let mut buttons = app
+                .world_mut()
+                .query::<(&ControlButton, &mut Interaction)>();
+            for (each, mut interaction) in buttons.iter_mut(app.world_mut()) {
+                if *each == button {
+                    *interaction = Interaction::Pressed;
+                }
+            }
+            app.update();
+            assert_eq!(log_window::refusal_drawn(&mut app), "", "{button:?}");
+        }
+    }
+
     /// What the status line says first, up to its first gap.
     fn first_said(app: &mut App) -> String {
         let line = text_of::<StatusText>(app).expect("the status line");
@@ -6531,8 +6614,8 @@ mod tests {
     /// mode turns on; a mode already on still turns off.
     #[test]
     fn a_dim_launch_button_starts_nothing_while_an_abandoned_function_runs() {
-        use crate::pane::OuterNotes;
         use crate::run::Executor;
+        use crate::viewer_log::ViewerLog;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         let gate = Arc::new(AtomicBool::new(false));
@@ -6544,8 +6627,8 @@ mod tests {
         assert!(app.world().resource::<Abandoned>().refusing());
         let noted = |app: &App| {
             app.world()
-                .resource::<OuterNotes>()
-                .launch_note()
+                .resource::<ViewerLog>()
+                .refusal()
                 .map(str::to_string)
         };
         assert_eq!(noted(&app), None);
@@ -8186,7 +8269,7 @@ mod tests {
                 assert_eq!(now(&app), before, "a read-only view moves no clock");
             }
             assert_eq!(
-                app.world().resource::<OuterNotes>().launch_note(),
+                app.world().resource::<ViewerLog>().refusal(),
                 None,
                 "{mode:?}: nothing asked, nothing refused"
             );

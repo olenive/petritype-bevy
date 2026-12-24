@@ -49,7 +49,7 @@ use crate::histories::{Histories, NetHistory};
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked, Shield};
 use crate::inner_views::{InnerWindows, OpensWindows, SidePanel};
 use crate::mirror::{LayoutRes, MirrorSystems, placed, taken};
-use crate::pane::{OuterNotes, Pane, fired_text};
+use crate::pane::{Pane, fired_text};
 use crate::reader::{
     ArcSummary, Epoch, FilterSummary, NetEvents, NetReader, NetView, PlaceSummary, ReachSummary,
     ThreadLimit,
@@ -62,6 +62,7 @@ use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{Activities, DrawingSource, History, ThumbnailSystems};
 use crate::view::{FilteredOut, GhostView, InputDoes, TokenOverflow, TransitionView, ViewIndex};
+use crate::viewer_log::ViewerLog;
 
 /// How many of a place's tokens the panel lists.
 const TOKEN_ROWS: usize = 50;
@@ -1071,18 +1072,19 @@ fn press_net_buttons(
 /// Acts on a transition's Launch: launches its oldest reservation, with no
 /// value, in the net the inspector shows ([`NetEvents::launch`]); nothing in
 /// a read-only view, as for every request that changes the net. A refusal,
-/// at once or with a later answer of a remote net, is said on the status
-/// line in the net's words, as a refused press of a control is.
+/// at once or with a later answer of a remote net, is said on the line
+/// under the status line in the net's words, as a refused press of a control is.
 fn press_launch_buttons(
     buttons: Query<(&Interaction, &LaunchButton), Changed<Interaction>>,
     view_mode: Res<ViewMode>,
     mut net: NetEvents,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
 ) {
     let mut refused = net.launch_refusals();
     if !view_mode.is_read_only() {
         for (interaction, button) in &buttons {
             if *interaction == Interaction::Pressed {
+                ViewerLog::clear_refusal(&mut log);
                 refused.extend(net.launch(button.0, button.1));
             }
         }
@@ -1094,7 +1096,7 @@ fn press_launch_buttons(
             "was refused"
         };
         info!("a launch {became}: {}: {}", refusal.code, refusal.message);
-        notes.note_press(crate::marked::Said::composed(refusal.line, refusal.message));
+        log.refuse(crate::marked::Said::composed(refusal.line, refusal.message));
     }
 }
 
@@ -6504,7 +6506,7 @@ mod tests {
                 activate_tween: Duration::ZERO,
             })
             .init_resource::<Theme>()
-            .init_resource::<OuterNotes>()
+            .init_resource::<ViewerLog>()
             .add_systems(
                 Update,
                 (press_launch_buttons, refresh_panel.after(ThumbnailSystems)),

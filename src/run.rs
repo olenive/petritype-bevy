@@ -48,9 +48,9 @@ use petritype::{
 };
 
 use crate::mirror::NetRes;
-use crate::pane::OuterNotes;
 use crate::remote::wire::{ErrorBody, may_stand};
 use crate::view::{Departing, InPane, PlaceFlash, PlaceState, PlaceView, TakenBy, Tween};
+use crate::viewer_log::ViewerLog;
 
 /// What the app is doing with the net.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -571,7 +571,7 @@ impl Launches {
     }
 }
 
-/// What a failed firing does to Repeat Fire and the status line, held
+/// What a failed firing does to Repeat Fire and the refusal's line, held
 /// until the tokens it took are in at its transition on the canvas, as its
 /// flash is (DESIGN §4.4): a failure is drawn in, then back, and said once
 /// it is in. For either source.
@@ -592,8 +592,8 @@ struct HeldFailure {
 enum Then {
     /// Repeat Fire stops, if it is still on, saying why in the log.
     StopRepeatFire(String),
-    /// The status line says this, of a press.
-    NotePress(String),
+    /// The refusal's line says this, of a press.
+    TellPress(String),
 }
 
 impl HeldFailures {
@@ -612,13 +612,13 @@ impl HeldFailures {
         });
     }
 
-    /// The status line says `text` of a press whose firing `firing`, of
+    /// The refusal's line says `text` of a press whose firing `firing`, of
     /// `transition`, failed, once its tokens are in.
-    fn note_press(&mut self, firing: FiringId, transition: TransitionId, text: String) {
+    fn tell_press(&mut self, firing: FiringId, transition: TransitionId, text: String) {
         self.0.push(HeldFailure {
             firing,
             transition: Some(transition),
-            then: Then::NotePress(text),
+            then: Then::TellPress(text),
         });
     }
 }
@@ -628,7 +628,7 @@ impl HeldFailures {
 pub(crate) fn release_failures(
     mut held: ResMut<HeldFailures>,
     mut mode: ResMut<RunMode>,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
     departing: Query<(&Departing, Option<&TakenBy>), Without<InPane>>,
 ) {
     held.0.retain(|each| {
@@ -643,7 +643,7 @@ pub(crate) fn release_failures(
                 *mode = RunMode::Idle;
             }
             Then::StopRepeatFire(why) => debug!("{why}"),
-            Then::NotePress(text) => notes.note_press(text.clone()),
+            Then::TellPress(text) => log.refuse(text.clone()),
         }
         false
     });
@@ -674,13 +674,13 @@ fn stopping(firing: &Firing) -> Option<FiringFailed> {
 /// mode, as a failure stops the core's drivers: its tokens are back where
 /// they were, and the net would choose it again; but not one whose failure
 /// switched its transition off. A press's firing that fails leaves the mode
-/// as it is and says so on the status line, with the control's label and
+/// as it is and says so on the refusal's line, with the control's label and
 /// its failure in the words a runner sends ([`refusal`](crate::said::refusal)),
 /// as a press refused does. The note, and Repeat Fire's stop, wait until the
 /// failure is drawn, once the tokens its firing took are in
 /// ([`HeldFailures`]); Activate stops at once.
 ///
-/// What the catch-up itself meets is said on the status line as a launch
+/// What the catch-up itself meets is said on the refusal's line as a launch
 /// refused is, and stops the mode, as it stops the library's runs: a try due
 /// that the system gives no thread or that no executor takes, which stays
 /// due and is asked for again in every frame, and said once while it is
@@ -694,7 +694,7 @@ pub(crate) fn catch_up(
     mut net: ResMut<NetRes>,
     mut launches: ResMut<Launches>,
     mut held: ResMut<HeldFailures>,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
     mut refused_last: Local<Option<String>>,
 ) {
     // A failure is already in the event log, where the mirror shows it.
@@ -711,7 +711,7 @@ pub(crate) fn catch_up(
             if *mode != RunMode::Idle || last.as_ref() != Some(&words) {
                 refused(
                     &mut mode,
-                    &mut notes,
+                    &mut log,
                     &net.0,
                     &error,
                     "a landing met an error",
@@ -721,7 +721,7 @@ pub(crate) fn catch_up(
         }
         Some(Err(payload)) => {
             let said = crate::said::landing_panicked(payload.as_ref());
-            panicked(&mut mode, &mut notes, &said);
+            panicked(&mut mode, &mut log, &said);
         }
     }
     let here = net.0.id();
@@ -742,7 +742,7 @@ pub(crate) fn catch_up(
                 .iter()
                 .find(|known| known.name() == control)
                 .map_or(control.as_str(), |known| known.label());
-            held.note_press(
+            held.tell_press(
                 firing.id(),
                 firing.transition(),
                 format!(
@@ -813,7 +813,7 @@ pub(crate) struct ClockSleep(pub(crate) bool);
 /// A firing inside is launched and landed in the one call, and is that
 /// frame's. The maximal step's members are those firable when it starts,
 /// which share one priority, and a launch in it lets no other in. A
-/// refusal of every launch is said on the status line and stops the mode
+/// refusal of every launch is said on the refusal's line and stops the mode
 /// ([`refuses_every_launch`]), and so does, with a warning, a choice the
 /// net cannot make (a priority that is not a finite number, a selector
 /// that declines or answers what it was not offered), or a guard, a filter
@@ -824,7 +824,7 @@ pub(crate) fn activate(
     executor: Res<Executor>,
     mut net: ResMut<NetRes>,
     mut launches: ResMut<Launches>,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
     mut sleep: ResMut<ClockSleep>,
 ) {
     if *mode != RunMode::Activate {
@@ -841,7 +841,7 @@ pub(crate) fn activate(
     let chosen = match caught(RUN_ACT, || net.0.fire_with(None, launch)) {
         Ok(chosen) => chosen,
         Err(said) => {
-            panicked(&mut mode, &mut notes, &said);
+            panicked(&mut mode, &mut log, &said);
             return;
         }
     };
@@ -866,7 +866,7 @@ pub(crate) fn activate(
             return;
         }
         Err(error) => {
-            refused(&mut mode, &mut notes, &net.0, &error, "Activate stopped");
+            refused(&mut mode, &mut log, &net.0, &error, "Activate stopped");
             return;
         }
     };
@@ -883,11 +883,11 @@ pub(crate) fn activate(
         std::iter::once(firing).chain(match caught(STEP_ACT, || net.0.step_with(launch)) {
             Ok(Ok(firings)) => firings,
             Ok(Err(error)) => {
-                refused(&mut mode, &mut notes, &net.0, &error, "Activate stopped");
+                refused(&mut mode, &mut log, &net.0, &error, "Activate stopped");
                 Vec::new()
             }
             Err(said) => {
-                panicked(&mut mode, &mut notes, &said);
+                panicked(&mut mode, &mut log, &said);
                 Vec::new()
             }
         });
@@ -899,7 +899,7 @@ pub(crate) fn activate(
 /// Fire, Step and Repeat Fire: one phase of the [`Stepper`] per frame at
 /// most. Fire and Step wait for the net's own firings in flight, Repeat Fire
 /// for those of every net inside as well. A launch refused, or a guard, a filter or a priority function
-/// that panics ([`caught`]), is said on the status line and stops Repeat
+/// that panics ([`caught`]), is said on the refusal's line and stops Repeat
 /// Fire.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
@@ -908,7 +908,7 @@ pub(crate) fn step(
     mut stepper: ResMut<Stepper>,
     (executor, pace, time): (Res<Executor>, Res<Pace>, Res<Time>),
     mut net: ResMut<NetRes>,
-    (mut launches, mut notes): (ResMut<Launches>, ResMut<OuterNotes>),
+    (mut launches, mut log): (ResMut<Launches>, ResMut<ViewerLog>),
     animating: Query<(), With<Tween>>,
     departing: Query<(&Departing, Option<&TakenBy>)>,
     mut places: Query<(Entity, &mut PlaceView), Without<InPane>>,
@@ -955,7 +955,7 @@ pub(crate) fn step(
                 // The net's own code panicked: said as a runner's answer
                 // is, and Repeat Fire stops.
                 Err(said) => {
-                    panicked(&mut mode, &mut notes, &said);
+                    panicked(&mut mode, &mut log, &said);
                     return;
                 }
                 // Refused whatever it would launch, or a choice the net
@@ -966,7 +966,7 @@ pub(crate) fn step(
                         Action::Fire => "Fire fired nothing",
                         Action::Step => "Step fired nothing",
                     };
-                    refused(&mut mode, &mut notes, &net.0, &error, what);
+                    refused(&mut mode, &mut log, &net.0, &error, what);
                     return;
                 }
             };
@@ -1111,13 +1111,13 @@ pub(crate) fn wanted_rate(request: ClockRequest, rate: Option<f64>) -> Option<f6
 
 /// Does what the controls of a simulated clock ask of a net in process:
 /// [`Net::advance`], or [`Net::set_clock_rate`]. A refusal is said on the
-/// status line, as a launch refused is, in the library's words with each net
+/// refusal's line, as a launch refused is, in the library's words with each net
 /// they name named as a runner names it ([`refusal`](crate::said::refusal)),
 /// `due_first` and `clock_not_simulated` among them.
 pub(crate) fn move_clock(
     mut requests: MessageReader<ClockRequest>,
     mut net: ResMut<NetRes>,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
 ) {
     for &request in requests.read() {
         let done = match request {
@@ -1129,7 +1129,7 @@ pub(crate) fn move_clock(
         };
         if let Err(error) = done {
             info!("{error}");
-            notes.note_launch(crate::marked::refusal_said(&net.0, &net.0, &error));
+            log.refuse(crate::marked::refusal_said(&net.0, &net.0, &error));
         }
     }
 }
@@ -1149,13 +1149,13 @@ pub(crate) fn sleeps_for_the_clock(net: &Net) -> bool {
 
 /// A launch of the net's choice that the net refused, which it would
 /// refuse again next frame, so the mode stops, as a runner's running net
-/// stops. Every refusal of `net` is said on the status line in the
+/// stops. Every refusal of `net` is said on the refusal's line in the
 /// library's words as a runner sends them ([`refusal`](crate::said::refusal)),
 /// and logged: one that refuses every launch ([`refuses_every_launch`]) as
 /// news; any other as a warning, after `what`, or, where what the call did
 /// stands or may ([`may_stand`]), a key's failure or a choice the net cannot
 /// make (`NetError::SelectionFailed`) among them, as `failed`.
-fn refused(mode: &mut RunMode, notes: &mut OuterNotes, net: &Net, error: &NetError, what: &str) {
+fn refused(mode: &mut RunMode, log: &mut ViewerLog, net: &Net, error: &NetError, what: &str) {
     if refuses_every_launch(error) {
         info!("{error}");
     } else if may_stand(crate::reader::net_code(error)) {
@@ -1164,7 +1164,7 @@ fn refused(mode: &mut RunMode, notes: &mut OuterNotes, net: &Net, error: &NetErr
     } else {
         warn!("{what}: {error}");
     }
-    notes.note_launch(crate::marked::refusal_said(net, net, error));
+    log.refuse(crate::marked::refusal_said(net, net, error));
     *mode = RunMode::Idle;
 }
 
@@ -1215,11 +1215,11 @@ pub(crate) fn without_panic<T>(
 }
 
 /// A launching call that the net's own code panicked in, `said` in the
-/// Rust runner's words: said on the status line and logged as that
+/// Rust runner's words: said on the refusal's line and logged as that
 /// runner's `net_function_failed` is ([`refused`](crate::remote::drive::refused)),
 /// and the mode stops, as a runner's running net stops.
-fn panicked(mode: &mut RunMode, notes: &mut OuterNotes, said: &str) {
-    crate::remote::drive::refused(notes, &ErrorBody::of("net_function_failed", said));
+fn panicked(mode: &mut RunMode, log: &mut ViewerLog, said: &str) {
+    crate::remote::drive::refused(log, &ErrorBody::of("net_function_failed", said));
     *mode = RunMode::Idle;
 }
 
@@ -1266,7 +1266,7 @@ pub(crate) fn clear_highlights(
 mod tests {
     use super::*;
 
-    /// A launch the net refuses is noted for the status line in the
+    /// A launch the net refuses is noted for the refusal's line in the
     /// library's words as a runner sends them, a net inside named as the
     /// wire names it, and stops the mode.
     #[test]
@@ -1292,11 +1292,11 @@ mod tests {
         let token = cart.tokens(wheels.id()).next().expect("the wheel").0;
         let wheel = cart.nested(wheels.id(), token).expect("its net")[0].1.id();
         let error = cart.fire(None).expect_err("no choice can be made");
-        let (mut mode, mut notes) = (RunMode::Activate, OuterNotes::default());
-        refused(&mut mode, &mut notes, &cart, &error, "Activate stopped");
+        let (mut mode, mut log) = (RunMode::Activate, ViewerLog::default());
+        refused(&mut mode, &mut log, &cart, &error, "Activate stopped");
         assert_eq!(mode, RunMode::Idle);
         assert_eq!(
-            notes.launch_note().map(str::to_string),
+            log.refusal().map(str::to_string),
             Some(format!(
                 "the priority of transition \"Turn\" inside the net with nested_id {wheel} is \
                  NaN, which ranks neither above nor below any other, so no transition can be \
@@ -1339,7 +1339,7 @@ mod tests {
         world.insert_resource(NetRes(first));
         world.init_resource::<RunMode>();
         world.init_resource::<HeldFailures>();
-        world.init_resource::<OuterNotes>();
+        world.init_resource::<ViewerLog>();
         world.init_resource::<Launches>();
         world.resource_mut::<Launches>().own.push(firing);
         world.run_system_once(catch_up).expect("the system runs");
@@ -1493,9 +1493,9 @@ mod tests {
         world.insert_resource(Executor::Blocking);
         world.insert_resource(RunMode::Activate);
         world.init_resource::<HeldFailures>();
-        world.init_resource::<OuterNotes>();
+        world.init_resource::<ViewerLog>();
         world.init_resource::<Launches>();
-        world.init_resource::<OuterNotes>();
+        world.init_resource::<ViewerLog>();
         world
             .run_system_once(|mut net: NetEvents| net.press("reserve", Value::None))
             .expect("the system runs");
@@ -1515,7 +1515,7 @@ mod tests {
             .expect("the system runs");
         assert_eq!(*world.resource::<RunMode>(), RunMode::Idle);
         assert_eq!(
-            world.resource::<OuterNotes>().press_note(),
+            world.resource::<ViewerLog>().refusal(),
             None,
             "not said as the press that reserved it"
         );

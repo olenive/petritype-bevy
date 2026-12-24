@@ -121,7 +121,7 @@ impl Marked {
     }
 }
 
-/// A line the status line shows, and the library's own sentence for it,
+/// A line the status line or the refusal's line shows, and the library's own sentence for it,
 /// which its hover shows: `None` where the line is that sentence, a
 /// finished sentence shown as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -916,7 +916,7 @@ fn abandoned_how(kind: FailureKind) -> &'static str {
     }
 }
 
-/// What the status line says of `error`, a refusal `asked`, a net of the
+/// What the refusal's line says of `error`, a refusal `asked`, a net of the
 /// tree `outer` heads, gave: the line composed from its fields, with the
 /// library's words as a runner sends them ([`refusal`](crate::said::refusal))
 /// on the hover; those words as they are for a refusal no line is composed
@@ -928,7 +928,7 @@ pub(crate) fn refusal_said(outer: &Net, asked: &Net, error: &NetError) -> Said {
     )
 }
 
-/// What the status line says of an answer that is an error, from its
+/// What the refusal's line says of an answer that is an error, from its
 /// fields where the code gives them, the runner's words on the hover: a key
 /// that failed ([`key_failed`]); the words as they are for any other.
 pub(crate) fn error_line(error: &wire::ErrorBody) -> Option<Marked> {

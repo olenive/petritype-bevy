@@ -16,13 +16,13 @@ use petritype::{Clock, Lent, Loan, ManualTime, Net, NetBuilder, Stepping, TakeAr
 
 use crate::gate::{Gate, TaskQueue};
 use crate::mirror::NetRes;
-use crate::pane::OuterNotes;
 use crate::reader::{NetEvents, PressStatus};
 use crate::reset::{NetFactory, ResetNet, reset_net};
 use crate::run::{
     ClockSleep, Executor, Generation, HeldFailures, Launches, RunMode, Stepper, activate, catch_up,
 };
 use crate::view::ViewIndex;
+use crate::viewer_log::ViewerLog;
 
 /// How long a test waits for a function to return before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -151,7 +151,7 @@ fn world(net: Net, mode: RunMode) -> World {
     world.insert_resource(Executor::Threads);
     world.insert_resource(NetRes(net));
     world.init_resource::<Launches>();
-    world.init_resource::<OuterNotes>();
+    world.init_resource::<ViewerLog>();
     world.init_resource::<HeldFailures>();
     world.init_resource::<ClockSleep>();
     world
@@ -163,8 +163,8 @@ fn net(world: &World) -> &Net {
 
 /// What the status line says of the last refusal.
 fn note(world: &World) -> Option<String> {
-    let notes = world.resource::<OuterNotes>();
-    notes.launch_note().map(str::to_string)
+    let notes = world.resource::<ViewerLog>();
+    notes.refusal().map(str::to_string)
 }
 
 /// The line the status line composes of the tank's key that failed.
@@ -172,8 +172,8 @@ const LINE: &str = "key level of token 0 at Tanks failed";
 
 /// What the status line says of the last refusal, and on its hover.
 fn said(world: &World) -> (String, String) {
-    let notes = world.resource::<OuterNotes>();
-    let said = notes.launch_said().expect("something is said");
+    let notes = world.resource::<ViewerLog>();
+    let said = notes.refusal_said().expect("something is said");
     (
         said.line.text(),
         said.sentence.clone().expect("the library's words"),
@@ -195,7 +195,7 @@ fn a_catch_up_whose_landing_fails_a_key_says_so_and_stops_the_mode() {
     assert_eq!(line, LINE);
     assert!(words.contains(SAID) && words.contains("Tanks"), "{words}");
 
-    world.insert_resource(OuterNotes::default());
+    world.insert_resource(ViewerLog::default());
     world.run_system_once(catch_up).expect("the next frame");
     assert_eq!(note(&world), None, "told once");
     *world.resource_mut::<RunMode>() = RunMode::Activate;
@@ -355,7 +355,7 @@ fn a_due_try_no_executor_takes_is_said_once_and_stays_due() {
     let mut catch_up = IntoSystem::into_system(catch_up);
     catch_up.initialize(&mut world);
     let mut frame = |world: &mut World| {
-        world.insert_resource(OuterNotes::default());
+        world.insert_resource(ViewerLog::default());
         catch_up.run((), world).expect("the catch-up runs");
         note(world)
     };

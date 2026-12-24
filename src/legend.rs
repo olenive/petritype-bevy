@@ -38,9 +38,10 @@
 //! sent.
 //! Resting on a row lights the node it acts on, on the canvas
 //! ([`Hovered`], and a ring), and resting on a node lights the rows that
-//! act on it. An answer of `nothing`, and an error, is a note on the
-//! status line for a few seconds, with the control's label
-//! (`Change: Change is not enabled`, [`OuterNotes::press_note`]).
+//! act on it. An answer of `nothing`, and an error, is said on a line of
+//! its own under the status line until the next press, with the control's
+//! label
+//! (`Change: Change is not enabled`, [`ViewerLog::refusal`]).
 //!
 //! The controls are the outer net's: the legend reads them from
 //! [`NetReader::outer`], and stays while the canvas shows an inner net, as
@@ -65,7 +66,6 @@ use crate::filter::FilterBar;
 use crate::inner_views::Hovered;
 use crate::key_sheet::{SheetHeading, SheetRow};
 use crate::mirror::{LayoutRes, MirrorSystems};
-use crate::pane::OuterNotes;
 use crate::pane_render::IsInnerWindow;
 use crate::reader::{ControlInfo, Epoch, NetEvents, NetReader, NetView, PressAnswer, PressStatus};
 use crate::run::ViewMode;
@@ -73,6 +73,7 @@ use crate::selection::Selection;
 use crate::speed::SpeedDraft;
 use crate::theme::{Paint, Palette, Theme};
 use crate::view::ViewIndex;
+use crate::viewer_log::ViewerLog;
 
 /// How much of a widget's colour a dim row keeps, as the bar's dim buttons.
 const DIM: f32 = 0.35;
@@ -643,7 +644,7 @@ pub(crate) struct LegendActions<'w> {
     net: NetEvents<'w>,
     rows: ResMut<'w, LegendRows>,
     draft: ResMut<'w, LegendDraft>,
-    notes: ResMut<'w, OuterNotes>,
+    log: ResMut<'w, ViewerLog>,
     view_mode: Res<'w, ViewMode>,
     abandoned: Res<'w, Abandoned>,
 }
@@ -672,7 +673,12 @@ impl LegendActions<'_> {
     /// `fire` row while a function the engine abandoned has not returned,
     /// whose press would be refused.
     fn send(&mut self, row: usize, value: Value) {
-        if self.read_only() || self.refused(row) {
+        if self.read_only() {
+            return;
+        }
+        // The next press of a control: the last refusal's line goes.
+        ViewerLog::clear_refusal(&mut self.log);
+        if self.refused(row) {
             return;
         }
         let Some(name) = self.control(row).map(|control| control.name.clone()) else {
@@ -683,7 +689,7 @@ impl LegendActions<'_> {
         }
     }
 
-    /// Puts an answer of `nothing`, or an error, on the status line, with
+    /// Puts an answer of `nothing`, or an error, on the refusal's line, with
     /// the control's label: `Change: Change is not enabled`; and one
     /// `pressed` that says why its firing was not waited for.
     fn note(&mut self, answer: PressAnswer) {
@@ -701,9 +707,8 @@ impl LegendActions<'_> {
             (_, PressStatus::Error(code)) => code.clone(),
             _ => "nothing to do".to_string(),
         };
-        self.notes.note_press(
-            crate::marked::Said::composed(answer.line, reason).led(&format!("{label}: ")),
-        );
+        self.log
+            .refuse(crate::marked::Said::composed(answer.line, reason).led(&format!("{label}: ")));
     }
 
     /// Whether a toggle row is on: a `switch` row's transition's switch,
@@ -1435,6 +1440,7 @@ mod tests {
     use crate::camera::{UiPointer, ViewCamera};
     use crate::controls::StatusText;
     use crate::filter_bar::FILTER_BAR_WIDTH;
+    use crate::log_window::refusal_drawn;
     use crate::mirror::{MirrorPlugin, NetRes};
     use crate::remote::testing::{answer, live_city, live_on, no_progress, transition};
     use crate::remote::{RemoteNet, ScriptedHandle};
@@ -1646,8 +1652,8 @@ mod tests {
 
     fn note(app: &App) -> Option<String> {
         app.world()
-            .resource::<OuterNotes>()
-            .press_note()
+            .resource::<ViewerLog>()
+            .refusal()
             .map(str::to_string)
     }
 
@@ -1655,8 +1661,8 @@ mod tests {
     /// line's hover shows, where the note was composed in their place.
     fn press_sentence(app: &App) -> Option<String> {
         app.world()
-            .resource::<OuterNotes>()
-            .press_said()
+            .resource::<ViewerLog>()
+            .refusal_said()
             .and_then(|said| said.sentence.clone())
     }
 
@@ -1918,7 +1924,7 @@ mod tests {
     /// label, never `nothing`; a control that chose to do nothing is noted
     /// with its reason; any other error with its message.
     #[test]
-    fn an_answer_of_nothing_and_an_error_are_noted_on_the_status_line_with_the_label() {
+    fn an_answer_of_nothing_and_an_error_are_said_on_a_line_of_their_own_with_the_label() {
         let (mut app, handle) = remote_legend(five_kinds(), ViewMode::Interactive);
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
             100,
@@ -1936,9 +1942,10 @@ mod tests {
         let said = format!("Change: {refused}");
         assert_eq!(note(&app).as_deref(), Some(said.as_str()));
         app.update();
+        assert_eq!(refusal_drawn(&mut app), said);
         assert!(
-            status(&mut app).starts_with(&format!("{said}   fired: 0")),
-            "{}",
+            status(&mut app).starts_with("fired: 0"),
+            "the status line keeps its usual text: {}",
             status(&mut app)
         );
 
@@ -1956,8 +1963,8 @@ mod tests {
         app.update();
         assert_eq!(note(&app).as_deref(), Some("+ Car: the queue is full"));
 
-        // An error, its message with the control's label; a later
-        // `pressed` leaves it.
+        // An error, its message with the control's label, until the next
+        // press, whatever that comes to.
         digit(&mut app, 4);
         key(&mut app, KeyCode::Enter, Key::Enter);
         let (id, _, params) = handle.sent_requests().pop().expect("a press");
@@ -1970,12 +1977,14 @@ mod tests {
         app.update();
         assert_eq!(note(&app).as_deref(), Some("+ Car: a name, please"));
         press(&mut app, LegendWidget::Press(0));
+        assert_eq!(note(&app), None, "put away by the press, not its answer");
         answer(
             &handle,
             json!({"status": "pressed", "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         app.update();
-        assert_eq!(note(&app).as_deref(), Some("+ Car: a name, please"));
+        assert_eq!(note(&app), None);
+        assert_eq!(refusal_drawn(&mut app), "");
         // A press that was done and failed a key: the key, by its fields.
         press(&mut app, LegendWidget::Press(0));
         let (id, _, _) = handle.sent_requests().pop().expect("a press");
@@ -1988,12 +1997,21 @@ mod tests {
             note(&app).as_deref(),
             Some("Change: key colour of token 1 at Light failed")
         );
-        // Gone after three seconds.
-        for _ in 0..31 {
+        // It stands, however long, until a click on it.
+        for _ in 0..100 {
             app.update();
         }
+        let said = "Change: key colour of token 1 at Light failed";
+        assert_eq!(refusal_drawn(&mut app), said);
+        let world = app.world_mut();
+        let line = world
+            .query_filtered::<Entity, With<crate::log_window::RefusalLine>>()
+            .single(world)
+            .expect("one line");
+        world.entity_mut(line).insert(Interaction::Pressed);
+        app.update();
         assert_eq!(note(&app), None);
-        assert!(status(&mut app).starts_with("fired: 0"));
+        assert_eq!(refusal_drawn(&mut app), "");
     }
 
     /// While the net refuses every launch for a function it abandoned, a
@@ -2366,7 +2384,7 @@ mod tests {
             "{sentence}"
         );
         app.update();
-        assert!(status(&mut app).starts_with(&said), "{}", status(&mut app));
+        assert_eq!(refusal_drawn(&mut app), said);
 
         gate.open();
         let net = &mut app.world_mut().resource_mut::<NetRes>().into_inner().0;
@@ -2479,7 +2497,7 @@ mod tests {
         let said = "Serve now: transition \"Serve\" failed: the till is shut; try later";
         assert_eq!(note(&app).as_deref(), Some(said));
         app.update();
-        assert!(status(&mut app).starts_with(said), "{}", status(&mut app));
+        assert_eq!(refusal_drawn(&mut app), said);
     }
 
     /// A launch control is drawn with the widget of its kind, lit while its
@@ -3200,7 +3218,7 @@ mod tests {
             "{sentence}"
         );
         app.update();
-        assert!(status(&mut app).starts_with(&said), "{}", status(&mut app));
+        assert_eq!(refusal_drawn(&mut app), said);
         assert_eq!(labels(&mut app, PlaceId::new(1)), Vec::<String>::new());
 
         let net = &mut app.world_mut().resource_mut::<NetRes>().into_inner().0;
@@ -3273,8 +3291,8 @@ mod tests {
     /// What the status line says of the last launch refused.
     fn launch_note(app: &App) -> Option<String> {
         app.world()
-            .resource::<OuterNotes>()
-            .launch_note()
+            .resource::<ViewerLog>()
+            .refusal()
             .map(str::to_string)
     }
 
@@ -3316,11 +3334,7 @@ mod tests {
         key(&mut app, KeyCode::ArrowRight, Key::ArrowRight);
         app.update();
         assert_eq!(launch_note(&app), Some(panicked("a firing")));
-        assert!(
-            status(&mut app).starts_with(&panicked("a firing")),
-            "{}",
-            status(&mut app)
-        );
+        assert_eq!(refusal_drawn(&mut app), panicked("a firing"));
         assert_eq!(weighed(&mut app), 0);
         *app.world_mut().resource_mut::<RunMode>() = RunMode::RepeatFire;
         app.update();
@@ -3421,7 +3435,7 @@ mod tests {
         let said = format!("Weigh: {}", panicked("a press of \"weigh\""));
         assert_eq!(note(&app), Some(said.clone()));
         app.update();
-        assert!(status(&mut app).starts_with(&said), "{}", status(&mut app));
+        assert_eq!(refusal_drawn(&mut app), said);
         assert_eq!(weighed(&mut app), 0);
 
         let mut runner = scale_on_runner(&broken);
@@ -4740,6 +4754,36 @@ mod tests {
         key(&mut app, KeyCode::KeyH, Key::Character("h".into()));
         assert_eq!(clicks(&mut app, Some(player)), 0, "open");
         assert_eq!(clicks(&mut app, None), 1, "the canvas again");
+    }
+
+    /// The refusal's line stands whole under the bar, right of the legend,
+    /// whose rows stay in reach, and left of the inspector.
+    #[test]
+    fn the_refusals_line_stands_under_the_bar_beside_the_legend() {
+        use crate::log_window::{RefusalLine, UnderBar};
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout(&mut app);
+        primary_window(&mut app);
+        app.world_mut()
+            .resource_mut::<ViewerLog>()
+            .refuse("Change: Change is not enabled".to_string());
+        app.world_mut().resource_mut::<Inspector>().open = true;
+        // It reads where the legend was laid out last frame.
+        app.update();
+        app.update();
+        let legend = only::<LegendRoot>(&mut app);
+        let legend_at = shown_whole(&mut app, legend).expect("the legend is there");
+        let line = only::<RefusalLine>(&mut app);
+        let line_at = shown_whole(&mut app, line).unwrap_or_else(|why| panic!("{why}"));
+        assert!(
+            near(line_at.min.y, crate::BAR_HEIGHT) && near(line_at.min.x, legend_at.max.x + 8.0),
+            "{line_at:?} beside {legend_at:?}"
+        );
+        let under = only::<UnderBar>(&mut app);
+        let under_at = laid_out(app.world(), under).expect("laid out");
+        let canvas_right = 1280.0 - crate::PanelWidths::default().inspector;
+        assert!(near(under_at.max.x, canvas_right), "{under_at:?}");
     }
 
     #[test]

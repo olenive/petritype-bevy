@@ -31,7 +31,6 @@ use petritype_layout::Layout;
 use crate::arcs::ghost_gap;
 use crate::groups::{ClosedGroups, GroupsAtStart, shown_net};
 use crate::inner_nets::{InnerNets, Inners};
-use crate::marked::Said;
 use crate::mirror::{
     Apply, DirtyPlaces, SlottedTokens, StaleLabel, TakenDiscs, ends_one_of, launched_in, light_up,
     place_tokens, refresh_label, spawn_view, transition_state,
@@ -185,49 +184,9 @@ impl Default for OuterFlash {
 /// The outer firings that touched the inner views lately, for the status
 /// lines of whatever shows them: each view's last touch, named for
 /// [`OUTER_NOTE_DURATION`].
-///
-/// It keeps two more notes, of no inner view, on the canvas's status line
-/// for as long: the answer to the last press of a control the net did
-/// nothing for or refused, or whose firing failed, with the control's label
-/// (`Change: Change is not enabled: no binding`, DESIGN §3.11), and the
-/// last launch a net refused under Fire, Step, Repeat Fire or Activate
-/// whatever it would launch (DESIGN §5). A refusal of a net in process
-/// that says why a transition cannot launch is composed from its fields,
-/// with the library's words on the hover ([`Said`]); any other is in the
-/// words it came in.
 #[derive(Resource, Debug, Default)]
 pub struct OuterNotes {
     notes: HashMap<InnerViewId, OuterNote>,
-    /// The last press's note, while it lasts.
-    press: Option<TimedNote>,
-    /// The last refused launch's note, while it lasts.
-    launch: Option<TimedNote>,
-}
-
-/// A note of the canvas's status line, while it lasts.
-#[derive(Debug, Clone)]
-struct TimedNote {
-    /// What it says.
-    said: Said,
-    /// Its line as text.
-    text: String,
-    /// How long it is said still.
-    left: Timer,
-}
-
-impl TimedNote {
-    fn new(said: Said) -> Self {
-        TimedNote {
-            text: said.line.text(),
-            said,
-            left: Timer::new(OUTER_NOTE_DURATION, TimerMode::Once),
-        }
-    }
-
-    /// The note, unless its time is up.
-    fn lasting(note: &Option<TimedNote>) -> Option<&TimedNote> {
-        note.as_ref().filter(|note| !note.left.is_finished())
-    }
 }
 
 /// One view's last outer touch, while it lasts.
@@ -244,10 +203,7 @@ struct OuterNote {
 impl OuterNotes {
     /// Whether a note still runs: one of them goes when its time is up.
     pub(crate) fn is_running(&self) -> bool {
-        [&self.press, &self.launch]
-            .into_iter()
-            .any(|note| TimedNote::lasting(note).is_some())
-            || self.notes.values().any(|note| !note.left.is_finished())
+        self.notes.values().any(|note| !note.left.is_finished())
     }
 
     /// What a status line says of the last outer touch of `view`, while it
@@ -262,42 +218,6 @@ impl OuterNotes {
             Some(transition) => format!("outer: {transition}"),
             None => "outer: from outside".to_string(),
         })
-    }
-
-    /// What the status line says of the last press of a control the net
-    /// did nothing for or refused, for [`OUTER_NOTE_DURATION`] after it
-    /// was answered: the control's label and the reason, `Change: Change
-    /// is not enabled: no binding`.
-    pub fn press_note(&self) -> Option<&str> {
-        TimedNote::lasting(&self.press).map(|note| note.text.as_str())
-    }
-
-    /// The same, as the status line draws it.
-    pub(crate) fn press_said(&self) -> Option<&Said> {
-        TimedNote::lasting(&self.press).map(|note| &note.said)
-    }
-
-    /// Notes an answer to a press, replacing the last.
-    pub(crate) fn note_press(&mut self, said: impl Into<Said>) {
-        self.press = Some(TimedNote::new(said.into()));
-    }
-
-    /// What the status line says of the last launch a net refused whatever
-    /// it would launch, for [`OUTER_NOTE_DURATION`] after it (`nothing
-    /// launches until the function of firing 1 of Dry returns`).
-    #[cfg(test)]
-    pub(crate) fn launch_note(&self) -> Option<&str> {
-        TimedNote::lasting(&self.launch).map(|note| note.text.as_str())
-    }
-
-    /// The same, as the status line draws it.
-    pub(crate) fn launch_said(&self) -> Option<&Said> {
-        TimedNote::lasting(&self.launch).map(|note| &note.said)
-    }
-
-    /// Notes a refused launch, replacing the last.
-    pub(crate) fn note_launch(&mut self, said: impl Into<Said>) {
-        self.launch = Some(TimedNote::new(said.into()));
     }
 }
 
@@ -646,13 +566,6 @@ pub(crate) fn note_outer_touches(
         if flash.0.is_finished() {
             commands.entity(entity).remove::<OuterFlash>();
         }
-    }
-    let canvas = &mut *notes;
-    for note in [&mut canvas.press, &mut canvas.launch]
-        .into_iter()
-        .flatten()
-    {
-        note.left.tick(time.delta());
     }
     let Some(remote) = inner.get() else {
         return;

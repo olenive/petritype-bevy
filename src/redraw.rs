@@ -38,6 +38,7 @@ use crate::theme::Theme;
 use crate::thumbnail::{Activities, History, HistoryMode, LastSave, RecordSettings};
 use crate::thumbnail_panel::ThumbnailPanel;
 use crate::view::{Flash, GroupFlash, PlaceFlash, SubnetFlash, Tween};
+use crate::viewer_log::ViewerLog;
 
 /// How often a frame is drawn while only a slow glow moves: the activity's
 /// ember, the dim of a stale picture, the history's newest bin, a note
@@ -356,6 +357,7 @@ struct Moving<'w, 's> {
     history: Option<Res<'w, History>>,
     record: Option<Res<'w, RecordSettings>>,
     notes: Option<Res<'w, OuterNotes>>,
+    log: Option<Res<'w, ViewerLog>>,
     abandoned: Option<Res<'w, Abandoned>>,
     key_tip: Option<Res<'w, KeyTipRest>>,
     last_save: Option<Res<'w, LastSave>>,
@@ -437,6 +439,7 @@ impl Moving<'_, '_> {
         );
         note(
             self.notes.as_ref().is_some_and(|notes| notes.is_running())
+                || self.log.as_ref().is_some_and(|log| log.is_changed())
                 || self
                     .abandoned
                     .as_ref()
@@ -854,8 +857,10 @@ mod tests {
         }
     }
 
+    /// A refusal is drawn as it comes and as it goes, and while it stands
+    /// the loop waits: no timer takes it away.
     #[test]
-    fn a_note_on_the_status_line_asks_for_frames_until_it_goes() {
+    fn a_refusal_asks_for_the_frame_that_draws_it_and_none_while_it_stands() {
         let mut app = local();
         app.world_mut().resource_mut::<ThumbnailPanel>().open = false;
         until_idle(&mut app, 30);
@@ -863,13 +868,18 @@ mod tests {
             100,
         )));
         app.world_mut()
-            .resource_mut::<OuterNotes>()
-            .note_press("Change: Change is not enabled".to_string());
-        let frames = until_idle(&mut app, 100);
-        // Three seconds of notes at a tenth of a second a frame, and the
-        // frame after.
-        assert!((30..=33).contains(&frames), "{frames} frames");
-        assert_eq!(app.world().resource::<OuterNotes>().press_note(), None);
+            .resource_mut::<ViewerLog>()
+            .refuse("Change: Change is not enabled".to_string());
+        let seen = watch(&mut app, 100);
+        assert!(asked_for(&seen[..1], "note"), "{:?}", seen[0]);
+        assert!(!asked_for(&seen[2..], "note"), "ten seconds of it");
+        assert_eq!(
+            app.world().resource::<ViewerLog>().refusal(),
+            Some("Change: Change is not enabled")
+        );
+        let mut log = app.world_mut().resource_mut::<ViewerLog>();
+        *log = ViewerLog::default();
+        assert!(asked_for(&watch(&mut app, 1), "note"), "drawn away");
     }
 
     /// While a function the engine abandoned has not returned, the status line

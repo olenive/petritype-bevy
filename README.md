@@ -94,18 +94,23 @@ landing's transition function handed back, the net's marking stamp (`state`;
 in process its state counter), the mode, the firings reserved, between tries
 and in flight, the clock where there is something to say of it (`clock 06:10
 x60`, `next due 06:30`), what the net waits for (`waiting: firing 3 of
-Approve waits for its launch`), a refusal or a failure, and the token filter.
+Approve waits for its launch`), and the token filter.
 A remote net's `next due` is left out from a line that may have made it
 untrue, a switch or a firing, until its wire tells it again. With a firing of
 its own in flight, a net waits only for what has come due in a net a firing
-holds. A key that could not be worked out again as a landing changed the net
-its token carries is said as `key crates of token 3 at Bays failed`; the
-landing stands. That line, what a net waits for, and why a
-transition of a net in process cannot launch are composed from the answer's
-fields, names from the net and Petri net terms each in a colour of their own;
-hovering shows the library's or runner's own words, in which any other
-refusal is shown. While an inner net is shown the line starts with where it
+holds. While an inner net is shown the line starts with where it
 is, `transit > Depot/#17/cabin`, and counts `fired: 3 inner | 5 outer`.
+
+A refusal has a line of its own under the status line: a press, a launch or
+an advance the net refused, with every reason, or a firing a press made that
+failed. It stands until the next press that drives the net, or a click on
+it. A key that could not be worked out again as a landing changed the net its
+token carries is said there too, `key crates of token 3 at Bays failed`; the
+landing stands. That line, what a net waits for, and why a transition of a
+net in process cannot launch are composed from the answer's fields, names
+from the net and Petri net terms each in a colour of their own; hovering
+shows the library's or runner's own words, in which any other refusal is
+shown.
 
 ## Camera and inspector
 
@@ -239,7 +244,7 @@ sliders, selects and text boxes. A press names the control and carries its
 value; the runtime that owns the net runs it (`Net::press` in process,
 `press` on the wire), and what it did comes back as the net's own events.
 A refusal, with every reason it has, or a press that did nothing is said on
-the status line for three seconds. A token whose place declares a style is
+the line under the status line until the next press. A token whose place declares a style is
 drawn in its fill, and a place styled `fill: token` takes the fill of the one
 token it holds.
 

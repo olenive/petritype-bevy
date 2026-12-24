@@ -669,7 +669,7 @@ protocol §5, §6.3 and §7.
   it was told stands past it: a firing holds the net it is due in, or a run
   given an instant left it due. With a firing of the net's own in flight,
   only a wait on a net a firing holds is said, naming that firing.
-- **A status line composed from fields** (the owner, 2026-12-22). What a
+- **Lines composed from fields** (the owner, 2026-12-22). What a
   net waits for, and a net in process's refusal of why a transition cannot
   launch, are composed from the answer's fields, and so is a key that
   failed, the same for either source, a long line cut with where it is last;
@@ -843,7 +843,7 @@ what a net in process does itself (`run.rs`, `reset.rs`, `remote/drive.rs`).
   Switching to it pauses driving where it is, which is why a viewer that must
   never drive sets it before the first frame.
 
-## 6. Inspector, status line, tooltip
+## 6. Inspector, status line, refusal line, tooltip
 
 The inspector (`inspector.rs`), the status line (`controls.rs`,
 `status_line`) and the tooltip describe what the reader gives, in the
@@ -852,6 +852,14 @@ The inspector changes the net in one way only, a transition's Launch;
 switching on and off, `inject` and `set_param` from the inspector stay
 future, a control the net declares being how a net is driven beyond the bar
 (§3.11). The token filter does not apply to the side panel's net.
+
+**A refusal has a line of its own** (the owner, 2026-12-24; `log_window.rs`),
+under the status line, which keeps its usual text: a note of three seconds
+went before it could be read, and the viewer then held no copy. It stands
+until the next press of a control that drives the net, or a click on it; a
+press that changes only the view leaves it to be read. It stands beside the
+legend where the canvas has the room, and never moves the legend's rows, or
+the next click would land on another one.
 
 ## 7. What stays
 

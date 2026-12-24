@@ -336,8 +336,8 @@ fn a_net_in_process_comes_due_by_itself_and_activate_sleeps_until_then() {
     use bevy::prelude::*;
 
     use crate::mirror::NetRes;
-    use crate::pane::OuterNotes;
     use crate::run::{ClockSleep, Executor, Launches, RunMode, activate};
+    use crate::viewer_log::ViewerLog;
 
     let time = ManualTime::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000));
     let mut net = bakery_net(0.0);
@@ -357,7 +357,7 @@ fn a_net_in_process_comes_due_by_itself_and_activate_sleeps_until_then() {
         world.insert_resource(Executor::Blocking);
         world.insert_resource(NetRes(net));
         world.init_resource::<Launches>();
-        world.init_resource::<OuterNotes>();
+        world.init_resource::<ViewerLog>();
         world.init_resource::<ClockSleep>();
         world.run_system_once(activate).expect("runs");
         (
@@ -510,8 +510,8 @@ fn a_net_in_process_moves_its_clock_and_a_refusal_is_told_in_words() {
     use bevy::prelude::*;
 
     use crate::mirror::NetRes;
-    use crate::pane::OuterNotes;
     use crate::run::move_clock;
+    use crate::viewer_log::ViewerLog;
 
     assert_eq!(wanted_rate(ClockRequest::Faster, Some(0.0)), Some(0.5));
     assert_eq!(wanted_rate(ClockRequest::Faster, Some(45.0)), Some(60.0));
@@ -530,17 +530,14 @@ fn a_net_in_process_moves_its_clock_and_a_refusal_is_told_in_words() {
     let moved = |net: petritype::Net, requests: &[ClockRequest]| {
         let mut world = World::new();
         world.insert_resource(NetRes(net));
-        world.init_resource::<OuterNotes>();
+        world.init_resource::<ViewerLog>();
         world.init_resource::<Messages<ClockRequest>>();
         for &request in requests {
             world.write_message(request);
         }
         world.run_system_once(move_clock).expect("runs");
         let net = world.remove_resource::<NetRes>().expect("the net").0;
-        let note = world
-            .resource::<OuterNotes>()
-            .launch_note()
-            .map(str::to_string);
+        let note = world.resource::<ViewerLog>().refusal().map(str::to_string);
         (net, note)
     };
     let (net, note) = moved(
@@ -709,9 +706,9 @@ fn next_due_over_the_wire_is_not_said_after_a_line_that_may_change_it() {
 /// and nothing the answer's `data` tells beside it is left out of it.
 #[test]
 fn under_each_runner_a_refused_advance_says_everything_it_would_pass() {
-    use crate::pane::OuterNotes;
     use crate::remote::testing::{StillAt, runner_command};
     use crate::remote::{ChildTransport, Outcome, Phase, Wake};
+    use crate::viewer_log::ViewerLog;
 
     let rust = "the clock stands still, and transition \"Rise\" of net \"bakery\" is due to fire \
                 at 2026-12-12T07:00:00.000Z, before the instant asked: advance to that first, and \
@@ -768,9 +765,9 @@ fn under_each_runner_a_refused_advance_says_everything_it_would_pass() {
             panic!("{runtime}: not one advance refused: {refused:?}");
         };
         assert_eq!(error.code, "due_first", "{runtime}");
-        let mut notes = OuterNotes::default();
+        let mut notes = ViewerLog::default();
         crate::remote::drive::refused(&mut notes, error);
-        assert_eq!(notes.launch_note(), Some(whole), "{runtime}");
+        assert_eq!(notes.refusal(), Some(whole), "{runtime}");
         let data = error.data.as_ref().expect("its data");
         let also = data["also"].as_array().expect("the others");
         assert_eq!(also.len(), 1, "{runtime}: {also:?}");
@@ -792,16 +789,16 @@ fn a_remote_net_is_sent_the_clocks_requests_and_a_relay_is_offered_no_controls()
     use bevy::prelude::*;
 
     use crate::clock_rate::offered;
-    use crate::pane::OuterNotes;
     use crate::remote::drive::move_clock;
     use crate::remote::{ScriptedTransport, TransportError};
+    use crate::viewer_log::ViewerLog;
 
     let remote = live_bakery();
     assert!(offered(&NetView::of_remote(&remote), false));
     assert!(!offered(&NetView::of_remote(&remote), true), "read-only");
     let mut world = World::new();
     world.insert_resource(remote);
-    world.init_resource::<OuterNotes>();
+    world.init_resource::<ViewerLog>();
     world.init_resource::<Messages<ClockRequest>>();
     world.write_message(ClockRequest::Faster);
     world.write_message(ClockRequest::Advance);
@@ -818,10 +815,7 @@ fn a_remote_net_is_sent_the_clocks_requests_and_a_relay_is_offered_no_controls()
     world.run_system_once(move_clock).expect("runs");
     world.resource_mut::<RemoteNet>().pump();
     world.run_system_once(move_clock).expect("runs");
-    let note = world
-        .resource::<OuterNotes>()
-        .launch_note()
-        .map(str::to_string);
+    let note = world.resource::<ViewerLog>().refusal().map(str::to_string);
     assert_eq!(
         note.as_deref(),
         Some(STIR_OF_BAKERY_DUE),

@@ -21,10 +21,10 @@ use petritype::{
 
 use crate::gate::Gate;
 use crate::mirror::NetRes;
-use crate::pane::OuterNotes;
 use crate::run::{
     ClockSleep, Executor, HeldFailures, Launches, Pace, RunMode, Stepper, activate, catch_up,
 };
+use crate::viewer_log::ViewerLog;
 
 /// How long a test waits for a function to return before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -48,7 +48,7 @@ impl Driven {
         world.insert_resource(executor);
         world.insert_resource(NetRes(net));
         world.init_resource::<Launches>();
-        world.init_resource::<OuterNotes>();
+        world.init_resource::<ViewerLog>();
         world.init_resource::<HeldFailures>();
         world.init_resource::<ClockSleep>();
         Driven(world)
@@ -584,8 +584,8 @@ fn activate_waits_for_an_abandoned_function_where_a_run_does() {
         // On still, and as well where a person turns it on now.
         for _ in 0..2 {
             let note = |driven: &Driven| {
-                let notes = driven.0.resource::<OuterNotes>();
-                notes.launch_note().map(str::to_string)
+                let notes = driven.0.resource::<ViewerLog>();
+                notes.refusal().map(str::to_string)
             };
             if switching_off {
                 for _ in 0..3 {

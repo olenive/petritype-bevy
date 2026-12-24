@@ -460,8 +460,8 @@ fn a_failure_that_switches_its_transition_off_stops_no_mode() {
     use petritype::{Clock, Lent, ManualTime, NetBuilder, TakeArc};
 
     use crate::mirror::NetRes;
-    use crate::pane::OuterNotes;
     use crate::run::{HeldFailures, Launches, RunMode, catch_up};
+    use crate::viewer_log::ViewerLog;
 
     /// `net`'s firing of `transition` between tries on a clock moving from
     /// 08:00, the clock moved on to its next try, and the mode after one
@@ -482,7 +482,7 @@ fn a_failure_that_switches_its_transition_off_stops_no_mode() {
         world.insert_resource(NetRes(net));
         world.init_resource::<Launches>();
         world.init_resource::<HeldFailures>();
-        world.init_resource::<OuterNotes>();
+        world.init_resource::<ViewerLog>();
         world.run_system_once(catch_up).expect("runs");
         let net = &world.resource::<NetRes>().0;
         assert_eq!(net.counts().failed, 1, "its last try failed");

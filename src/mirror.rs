@@ -42,6 +42,7 @@ use crate::view::{
     TokenFill, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
     ViewFilter, ViewIndex,
 };
+use crate::viewer_log::ViewerLog;
 use crate::waiting::Ready;
 
 /// The z a place or transition is drawn at.
@@ -221,6 +222,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<Pace>()
             .init_resource::<Executor>()
             .init_resource::<Stepper>()
+            .init_resource::<ViewerLog>()
             .init_resource::<Launches>()
             .init_resource::<HeldFailures>()
             .init_resource::<run::ClockSleep>()

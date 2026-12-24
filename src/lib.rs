@@ -186,8 +186,9 @@
 //!   one row each with its digit key and a widget by kind. A press names the
 //!   control and carries the value ([`NetEvents::press`]): the net runs it,
 //!   in process or over the wire, and an answer of `nothing` or an error
-//!   ([`PressAnswer`]) is a note on the status line
-//!   ([`OuterNotes::press_note`]). The viewer never executes a control.
+//!   ([`PressAnswer`]) is said on a line of its own under the status line,
+//!   until the next press ([`ViewerLog::refusal`]). The viewer never
+//!   executes a control.
 //! - Tokens may carry keys ([`NetView::keys`], [`PlaceSummary`]'s `keys`,
 //!   each a [`KeySummary`] with its kind and whether a token may lack it),
 //!   and the [`TokenFilter`] draws only the tokens of the shown places whose
@@ -455,6 +456,7 @@ mod inspector;
 mod key_sheet;
 mod legend;
 mod local_views;
+mod log_window;
 mod marked;
 mod mirror;
 pub mod page;
@@ -480,6 +482,7 @@ mod timed_tests;
 #[cfg(test)]
 mod tries_tests;
 mod view;
+mod viewer_log;
 mod waiting;
 
 #[cfg(test)]
@@ -572,6 +575,7 @@ pub use view::{
     TokenFill, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
     ViewFilter, ViewIndex,
 };
+pub use viewer_log::ViewerLog;
 
 /// Mirror a net and draw it: [`MirrorPlugin`], [`ThumbnailPlugin`] and
 /// [`RenderPlugin`] together.

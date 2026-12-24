@@ -584,7 +584,7 @@ pub struct PressAnswer {
     /// in process answered `pressed`, why the net refused to wait for its
     /// firing under [`Executor::Blocking`], if it did.
     pub reason: Option<String>,
-    /// The line the status line shows in place of `reason`, composed from
+    /// The line the refusal's line shows in place of `reason`, composed from
     /// the error's fields: a net in process's refusal of why the control's
     /// transition cannot launch now
     /// ([`refusal_line`](crate::marked::refusal_line)), or from either source
@@ -673,7 +673,7 @@ pub(crate) struct LaunchRefused {
     pub(crate) code: String,
     /// Why, in the net's words.
     pub(crate) message: String,
-    /// The line the status line shows in place of `message`, composed from
+    /// The line the refusal's line shows in place of `message`, composed from
     /// the error's fields: a net in process's refusal of why the transition
     /// cannot launch now ([`refusal_line`](crate::marked::refusal_line)), or
     /// from either source a key that failed
@@ -3806,7 +3806,7 @@ impl NetEvents<'_> {
     /// running as a step's does (under [`Executor::Blocking`] the press
     /// waits for it and lands it, and an answer `pressed` with a reason
     /// says why the net refused that wait), and should the firing fail, the
-    /// status line says so with the control's label once the net has landed
+    /// refusal's line says so with the control's label once the net has landed
     /// it. A fire control whose firing was reserved waits for nothing: the
     /// firing waits for its launch, and what launches it keeps it. A press
     /// in which the net's own code panics is answered in the words the Rust
