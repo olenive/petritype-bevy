@@ -184,21 +184,9 @@ impl Default for OuterFlash {
 /// The outer firings that touched the inner views lately, for the status
 /// lines of whatever shows them: each view's last touch, named for
 /// [`OUTER_NOTE_DURATION`].
-///
-/// It keeps two more notes, of no inner view, on the canvas's status line
-/// for as long: the answer to the last press of a control the net did
-/// nothing for or refused, or whose firing failed, with the control's label
-/// (`Change: transition "Change" is not enabled: no binding`, DESIGN
-/// §3.11), and the last launch a
-/// net in process refused under Fire, Step, Repeat Fire or Activate whatever it
-/// would launch, in the library's words (DESIGN §5).
 #[derive(Resource, Debug, Default)]
 pub struct OuterNotes {
     notes: HashMap<InnerViewId, OuterNote>,
-    /// The last press's note, while it lasts.
-    press: Option<(String, Timer)>,
-    /// The last refused launch's note, while it lasts.
-    launch: Option<(String, Timer)>,
 }
 
 /// One view's last outer touch, while it lasts.
@@ -215,11 +203,7 @@ struct OuterNote {
 impl OuterNotes {
     /// Whether a note still runs: one of them goes when its time is up.
     pub(crate) fn is_running(&self) -> bool {
-        [&self.press, &self.launch]
-            .into_iter()
-            .flatten()
-            .any(|(_, left)| !left.is_finished())
-            || self.notes.values().any(|note| !note.left.is_finished())
+        self.notes.values().any(|note| !note.left.is_finished())
     }
 
     /// What a status line says of the last outer touch of `view`, while it
@@ -234,37 +218,6 @@ impl OuterNotes {
             Some(transition) => format!("outer: {transition}"),
             None => "outer: from outside".to_string(),
         })
-    }
-
-    /// What the status line says of the last press of a control the net
-    /// did nothing for or refused, for [`OUTER_NOTE_DURATION`] after it
-    /// was answered: the control's label and the reason, `Change: Change
-    /// is not enabled`.
-    pub fn press_note(&self) -> Option<&str> {
-        self.press
-            .as_ref()
-            .filter(|(_, left)| !left.is_finished())
-            .map(|(text, _)| text.as_str())
-    }
-
-    /// Notes an answer to a press, replacing the last.
-    pub(crate) fn note_press(&mut self, text: String) {
-        self.press = Some((text, Timer::new(OUTER_NOTE_DURATION, TimerMode::Once)));
-    }
-
-    /// What the status line says of the last launch a net in process
-    /// refused whatever it would launch, for [`OUTER_NOTE_DURATION`] after
-    /// it: the library's words (`... still runs ...`).
-    pub(crate) fn launch_note(&self) -> Option<&str> {
-        self.launch
-            .as_ref()
-            .filter(|(_, left)| !left.is_finished())
-            .map(|(text, _)| text.as_str())
-    }
-
-    /// Notes a refused launch, replacing the last.
-    pub(crate) fn note_launch(&mut self, text: String) {
-        self.launch = Some((text, Timer::new(OUTER_NOTE_DURATION, TimerMode::Once)));
     }
 }
 
@@ -613,13 +566,6 @@ pub(crate) fn note_outer_touches(
         if flash.0.is_finished() {
             commands.entity(entity).remove::<OuterFlash>();
         }
-    }
-    let canvas = &mut *notes;
-    for (_, left) in [&mut canvas.press, &mut canvas.launch]
-        .into_iter()
-        .flatten()
-    {
-        left.tick(time.delta());
     }
     let Some(remote) = inner.get() else {
         return;

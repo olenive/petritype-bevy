@@ -60,10 +60,11 @@ impl FirePhase {
     }
 }
 
-/// A gate a test's body waits at. A firing's body starts at its launch and
-/// the net lands its result at its next launching call or catch-up, the
-/// viewer's every frame: a body that waits here keeps its firing in flight
-/// until the test lets it through. Clones are the same gate.
+/// A gate a test's transition function waits at. A firing's function starts
+/// at its launch and the net lands its result at its next launching call or
+/// catch-up, the viewer's every frame: a function that waits here keeps its
+/// firing in flight until the test lets it through. Clones are the same
+/// gate.
 #[derive(Debug, Clone, Default)]
 pub struct Gate(Arc<(Mutex<u64>, std::sync::Condvar)>);
 
@@ -75,7 +76,7 @@ impl Gate {
         gate
     }
 
-    /// Waits until the gate lets this body through.
+    /// Waits until the gate lets this call through.
     pub fn wait(&self) {
         let (passes, changed) = &*self.0;
         let mut passes = passes
@@ -91,17 +92,17 @@ impl Gate {
         }
     }
 
-    /// Lets `bodies` more bodies through, those waiting first.
-    pub fn let_through(&self, bodies: u64) {
+    /// Lets `calls` more calls through, those waiting first.
+    pub fn let_through(&self, calls: u64) {
         let (passes, changed) = &*self.0;
         let mut passes = passes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *passes = passes.saturating_add(bodies);
+        *passes = passes.saturating_add(calls);
         changed.notify_all();
     }
 
-    /// Opens the gate, for every body waiting and every one to come.
+    /// Opens the gate, for every call waiting and every one to come.
     pub fn open(&self) {
         self.let_through(u64::MAX);
     }
@@ -593,13 +594,15 @@ fn handshake(
     notify(
         handle,
         "load_progress",
-        json!({"step": "build", "message": "building", "marking_version": 0, "running": false}),
+        json!({"step": "build", "message": "building", "marking_stamp": 0,
+               "running": false, "running_stamp": 0}),
     );
     let generation = load["generation"].clone();
     notify(
         handle,
         "reloaded",
-        json!({"generation": generation, "reason": "load", "marking_version": 0, "running": false}),
+        json!({"generation": generation, "reason": "load", "marking_stamp": 0,
+               "running": false, "running_stamp": 0}),
     );
     respond(handle, &id, load);
     update(app);
@@ -614,7 +617,7 @@ fn handshake(
 
 pub fn python_describe() -> Value {
     json!({
-        "protocol_version": 3,
+        "protocol_version": 4,
         "runtime": "python",
         "runtime_version": "0.9.0",
         "nets": [{"name": "parcel-distribution", "description": "Sort, stage and dispatch parcels",
@@ -623,7 +626,7 @@ pub fn python_describe() -> Value {
 }
 
 pub fn python_load(generation: u64) -> Value {
-    json!({"status": "loaded", "generation": generation, "marking_version": 0})
+    json!({"status": "loaded", "generation": generation, "marking_stamp": 0, "running": false, "running_stamp": 0})
 }
 
 /// A Python parcel's label.
@@ -639,7 +642,7 @@ pub fn wire_token(id: u64) -> Value {
 /// A transition as a topology lists it, each field the protocol always
 /// sends at the Rust runner's default.
 pub fn wire_transition(name: &str) -> Value {
-    json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1,
+    json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1,
            "per_thread": 1, "priority": 0.0})
 }
 
@@ -659,10 +662,10 @@ pub fn no_progress() -> Value {
 }
 
 /// The conformance net's state as the Python runner sends it, with the
-/// given tokens listed in Receiving out of `count`, at `version`.
+/// given tokens listed in Receiving out of `count`, at `stamp`.
 pub fn python_state_with(
     generation: u64,
-    version: u64,
+    stamp: u64,
     receiving: impl IntoIterator<Item = u64>,
     count: usize,
 ) -> Value {
@@ -677,12 +680,12 @@ pub fn python_state_with(
     };
     let zero = json!({"reserved": 0, "launched": 0, "landed": 0, "failed": 0});
     json!({
-        "protocol_version": 3,
+        "protocol_version": 4,
         "runtime": "python",
         "net": "parcel-distribution",
         "generation": generation,
-        "marking_version": version,
-        "running": false,
+        "marking_stamp": stamp,
+        "running": false, "running_stamp": 0,
         "topology": {
             "places": [
                 {"name": "Receiving", "type_name": "Parcel", "serializable": true, "port": true},
@@ -691,17 +694,17 @@ pub fn python_state_with(
                 {"name": "Dispatched", "type_name": "Parcel", "serializable": true},
             ],
             "transitions": [
-                {"name": "Sort", "detail": detail("Sort"), "inline": false, "waits_for_launch": false,
+                {"name": "Sort", "detail": detail("Sort"), "runs": "thread", "waits_for_launch": false,
                  "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1, "per_thread": 1,
                  "priority": 0.0},
-                {"name": "Stage", "detail": detail("Stage"), "inline": false, "waits_for_launch": false,
+                {"name": "Stage", "detail": detail("Stage"), "runs": "thread", "waits_for_launch": false,
                  "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1, "per_thread": 1,
                  "priority": 0.0},
-                {"name": "Dispatch Truck", "detail": detail("Dispatch Truck"), "inline": false, "waits_for_launch": false,
+                {"name": "Dispatch Truck", "detail": detail("Dispatch Truck"), "runs": "thread", "waits_for_launch": false,
                  "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1, "per_thread": 1,
                  "priority": 0.0},
                 {"name": "Dispatch Last Truck", "detail": detail("Dispatch Last Truck"),
-                 "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1,
+                 "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false, "auto_concurrency": 1,
                  "per_thread": 1, "priority": 0.0},
             ],
             "arcs": [
@@ -756,7 +759,7 @@ pub fn python_state_with(
         }},
         "progress": {"counts": zero, "last_landed": null,
                      "last_progress_at": null},
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         "an_extra_field": {"ignored": true},
     })
 }
@@ -782,41 +785,41 @@ pub fn live_python() -> (App, ScriptedHandle) {
 }
 
 /// Sort's `launched` as firing `firing`, taking parcel `taken` out of
-/// Receiving, at `version`.
-pub fn sort_launched(version: u64, firing: u64, taken: u64) -> Value {
+/// Receiving, at `stamp`.
+pub fn sort_launched(stamp: u64, firing: u64, taken: u64) -> Value {
     json!({
         "firing": firing,
         "transition": "Sort",
         "launched_at": "2026-12-08T10:00:00.000Z",
         "tokens": [{"arc": "parcel", "place": "Receiving", "id": taken.to_string(),
                     "does": "take"}],
-        "marking_version": version,
-        "running": false,
+        "marking_stamp": stamp,
+        "running": false, "running_stamp": 0,
     })
 }
 
 /// Sort's `landed` for firing `firing`: parcel `taken` passed on into
-/// Sorting as `made`, at `version`.
-pub fn sort_landed(version: u64, firing: u64, made: u64, taken: u64) -> Value {
+/// Sorting as `made`, at `stamp`.
+pub fn sort_landed(stamp: u64, firing: u64, made: u64, taken: u64) -> Value {
     json!({
         "firing": firing,
         "transition": "Sort",
         "produced": [{"arc": "parcel", "place": "Sorting", "id": made.to_string(),
                       "label": parcel(taken), "fill": "#4f8fd9"}],
         "duration_ms": 1.25,
-        "marking_version": version,
-        "running": false,
+        "marking_stamp": stamp,
+        "running": false, "running_stamp": 0,
     })
 }
 
 /// One firing of Sort told whole, as a runner tells a quick one: its
-/// launch at `version` and its landing at `version + 1`, in one batch.
-pub fn sort_fires(handle: &ScriptedHandle, version: u64, firing: u64, taken: u64, made: u64) {
-    notify(handle, "launched", sort_launched(version, firing, taken));
+/// launch at `stamp` and its landing at `stamp + 1`, in one batch.
+pub fn sort_fires(handle: &ScriptedHandle, stamp: u64, firing: u64, taken: u64, made: u64) {
+    notify(handle, "launched", sort_launched(stamp, firing, taken));
     notify(
         handle,
         "landed",
-        sort_landed(version + 1, firing, made, taken),
+        sort_landed(stamp + 1, firing, made, taken),
     );
 }
 
@@ -837,11 +840,11 @@ pub fn parcel_distribution(_: &Params) -> Result<Net, LoadError> {
 
 /// The Rust runner's state machine behind the transport trait: each
 /// request line goes to [`Owner::handle`], and the transport waits, within
-/// the call, for every body the net launched meanwhile to return (told by
-/// [`Owner::wake_on_return`]) or run out of time, feeding the owner each
-/// return and every tick it asks for, so that a request's lines are all
-/// there by the next `receive`. That drains the returns told since, an
-/// abandoned function's among them, into the owner first.
+/// the call, for every transition function the net launched meanwhile to
+/// return (told by [`Owner::wake_on_return`]) or run out of time, feeding
+/// the owner each return and every tick it asks for, so that a request's
+/// lines are all there by the next `receive`. That drains the returns told
+/// since, an abandoned function's among them, into the owner first.
 pub struct OwnerTransport {
     owner: Mutex<Owner>,
     returns: Mutex<std::sync::mpsc::Receiver<()>>,
@@ -849,9 +852,9 @@ pub struct OwnerTransport {
 }
 
 /// How long past the earliest real-time limit the owner is ticked to fail
-/// a firing out of time, so that a body returning at the edge of its time
-/// comes home for the core to judge rather than racing the tick, as the
-/// runner's replay does.
+/// a firing out of time, so that a transition function returning at the
+/// edge of its time comes home for the core to judge rather than racing the
+/// tick, as the runner's replay does.
 const GRACE: Duration = Duration::from_millis(20);
 
 impl OwnerTransport {
@@ -880,9 +883,9 @@ impl OwnerTransport {
 
 impl OwnerTransport {
     /// Hands `input` to the owner, then a tick while it wants one, and
-    /// while a firing of the loaded net is in flight, its body's return as
-    /// it is told, or a tick once the earliest real-time limit has passed;
-    /// keeping the lines it writes.
+    /// while a firing of the loaded net is in flight, its function's return
+    /// as it is told, or a tick once the earliest real-time limit has
+    /// passed; keeping the lines it writes.
     fn feed(&mut self, input: Input) {
         let owner = self.owner.get_mut().expect("the owner is not poisoned");
         let returns = self.returns.get_mut().expect("the channel is not poisoned");
@@ -1120,6 +1123,7 @@ pub fn the_shop_script(
             filter: None,
             reaches: Vec::new(),
             cancels_reserved: false,
+            chosen: false,
         },
     );
 
@@ -1277,6 +1281,7 @@ pub fn the_traffic_light_script(
                 filter: None,
                 reaches: Vec::new(),
                 cancels_reserved: false,
+                chosen: false,
             },
         );
     }

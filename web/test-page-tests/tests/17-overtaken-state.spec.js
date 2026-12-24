@@ -25,9 +25,9 @@ test("17. a step made while the first state is read, its events ahead of the ans
   await expect.poll(() => viewer.requested(mark, stateFetch).length, { timeout: 15000 }).toBe(1);
   expect((await standIn.api("POST", "/execution/step")).status).toBe(200);
   const stepped = await standIn.state();
-  expect(stepped.marking_version).toBeGreaterThan(before.marking_version);
+  expect(stepped.marking_stamp).toBeGreaterThan(before.marking_stamp);
   await viewer.untilStatus("live", 15000);
-  await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 5000 }).toBe(stepped.marking_version);
+  await expect.poll(async () => (await viewer.facts()).marking_version, { timeout: 5000 }).toBe(stepped.marking_stamp);
   const facts = await viewer.facts();
   const reads = viewer.requested(mark, stateFetch).map((read) => ({
     query: [...new URL(read.url).searchParams.keys()],
@@ -35,7 +35,7 @@ test("17. a step made while the first state is read, its events ahead of the ans
     answeredAfterMs: read.answeredAt ? read.answeredAt - read.at : null,
   }));
   keep("overtaken-state", browserName, {
-    versions: { before: before.marking_version, stepped: stepped.marking_version, viewer: facts.marking_version },
+    versions: { before: before.marking_stamp, stepped: stepped.marking_stamp, viewer: facts.marking_version },
     reads,
   });
   // One read of the whole state, the late one: nothing was read again. The

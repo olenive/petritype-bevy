@@ -1,22 +1,23 @@
-// A Rust net that answers nothing while a body runs within a call
-// (`PETRITYPE_OUTSIDE_SILENT_NET`, skipped without it): the server answers
-// a request that waits behind the body `504 timeout` after 15 seconds, and
-// one that would make the seventeenth waiting `503 net_busy` at once. What
-// the viewer's busy rules were built for, met on a real server:
+// A Rust net that answers nothing while a transition function runs within a
+// call (`PETRITYPE_OUTSIDE_SILENT_NET`, skipped without it): the server
+// answers a request that waits behind the transition function
+// `504 timeout` after 15 seconds, and one that would make the seventeenth
+// waiting `503 net_busy` at once. What the viewer's busy rules were built
+// for, met on a real server:
 //
 // 11. a step, its busy words until the landing, a token asked by a person
 //     meanwhile, and no read of the viewer's own;
-// 12. a page hidden and shown while the body runs;
-// 13. a viewer started while a body runs;
+// 12. a page hidden and shown while the transition function runs;
+// 13. a viewer started while a transition function runs;
 // 14. Start, answered only at the first landing, and Stop pressed early in
-//     the next body, answered as the server's bound of 15 s allows and taking
-//     at its landing, with what the button and `running` say;
+//     the next firing, answered as the server's bound of 15 s allows and
+//     taking at its landing, with what the button and `running` say;
 // 15. the cap of sixteen filled by reads of the test's own, a token clicked
 //     and a step pressed meanwhile, the step refused `409` by the control
 //     plane with no `reason`, which leaves the busy time as it was.
 //
-// Each test runs one body of about 40 seconds, one viewer at a time, and
-// leaves the net stopped and reset, waiting for any body to land first,
+// Each test runs one firing of about 40 seconds, one viewer at a time, and
+// leaves the net stopped and reset, waiting for any firing to land first,
 // whatever happened. The reset of 11 says whether a Rust net's marking
 // version starts over.
 
@@ -152,7 +153,7 @@ async function resetByKey(page, viewer, network, context, netId) {
   return {
     status: reset?.status,
     generation: [facts.generation, server.generation],
-    version: [facts.marking_version, server.marking_version],
+    version: [facts.marking_version, server.marking_stamp],
     followed,
     viewer: (await viewer.facts()).marking_version,
   };
@@ -167,7 +168,7 @@ async function goLive(viewer, context, netId, ids) {
   return Math.round(firstNetMs);
 }
 
-test("11. silent net: a step waits out its body, a token a person clicks meanwhile is asked again no sooner than five seconds after each refusal, and the viewer begins no read of its own", async ({
+test("11. silent net: a step waits out its transition function, a token a person clicks meanwhile is asked again no sooner than five seconds after each refusal, and the viewer begins no read of its own", async ({
   page,
   context,
   viewer,
@@ -203,11 +204,11 @@ test("11. silent net: a step waits out its body, a token a person clicks meanwhi
           shot = true;
           await shootCanvas(page, `silent-busy-${browserName}`);
         }
-        return facts.marking_version > before.marking_version && facts.status === "live";
+        return facts.marking_version > before.marking_stamp && facts.status === "live";
       },
       100000,
     );
-    const span = busySpan(changes, before.marking_version);
+    const span = busySpan(changes, before.marking_stamp);
     const spans = await busySpans(page);
     await wait(3000);
     const after = (await read(context, "/execution/state", netId)).body;
@@ -235,7 +236,7 @@ test("11. silent net: a step waits out its body, a token a person clicks meanwhi
         readsOfItsOwnWhileBusy: others.map((entry) => `${entry.method} ${entry.path}`),
         changes: changes.map(said),
         requests,
-        versions: { before: before.marking_version, after: after.marking_version, viewer: facts.marking_version },
+        versions: { before: before.marking_stamp, after: after.marking_stamp, viewer: facts.marking_version },
         reset,
         errors: viewer.errors().map((message) => message.text),
       },
@@ -253,7 +254,7 @@ test("11. silent net: a step waits out its body, a token a person clicks meanwhi
     expect(tokens[0].at - clickedAt, "a person's read goes at once").toBeLessThan(1500);
     for (const waited of waits) expect(waited).toBeGreaterThanOrEqual(FLOOR_MS);
     expect(others, "no read of the viewer's own while busy").toEqual([]);
-    expect(facts.marking_version).toBe(after.marking_version);
+    expect(facts.marking_version).toBe(after.marking_stamp);
     expect(reset.status).toBe(200);
     expect(reset.followed).toBe(true);
   } finally {
@@ -262,7 +263,7 @@ test("11. silent net: a step waits out its body, a token a person clicks meanwhi
   }
 });
 
-test("12. silent net: a page hidden and shown while the body runs closes and reopens its stream, reads the state once after the marker, and catches up after the landing", async ({
+test("12. silent net: a page hidden and shown while the transition function runs closes and reopens its stream, reads the state once after the marker, and catches up after the landing", async ({
   page,
   context,
   viewer,
@@ -287,8 +288,8 @@ test("12. silent net: a page hidden and shown while the body runs closes and reo
     await wait(4000);
     const shownAt = Date.now();
     await viewer.emulateHidden(false);
-    const changes = await follow(viewer, t0, async (facts) => facts.marking_version > before.marking_version && facts.status === "live", 100000);
-    const span = busySpan(changes, before.marking_version);
+    const changes = await follow(viewer, t0, async (facts) => facts.marking_version > before.marking_stamp && facts.status === "live", 100000);
+    const span = busySpan(changes, before.marking_stamp);
     const spans = await busySpans(page);
     // The landing: the end of the last busy span, the frame in which every
     // owed read goes.
@@ -317,7 +318,7 @@ test("12. silent net: a page hidden and shown while the body runs closes and reo
         afterLanding: network.slice(mark).filter((entry) => entry.at >= landedAt && entry.at < landedAt + 2000 && !/\/events$/.test(entry.path)).map((entry) => `${entry.method} ${entry.path.replace(netId, "{net}")} -> ${entry.status ?? "-"}`),
         changes: changes.map(said),
         requests: timed(network, mark, t0),
-        versions: { before: before.marking_version, after: after.marking_version, viewer: facts.marking_version },
+        versions: { before: before.marking_stamp, after: after.marking_stamp, viewer: facts.marking_version },
         reset,
         errors: viewer.errors().map((message) => message.text),
       },
@@ -336,14 +337,14 @@ test("12. silent net: a page hidden and shown while the body runs closes and reo
       expect(states[i - 1].status, "a state read asked again only after a refusal").toBeGreaterThanOrEqual(500);
       expect(states[i].at - states[i - 1].answeredAt, "and no sooner than five seconds after it").toBeGreaterThanOrEqual(FLOOR_MS);
     }
-    expect(facts.marking_version).toBe(after.marking_version);
+    expect(facts.marking_version).toBe(after.marking_stamp);
     expect(facts.status).toBe("live");
   } finally {
     console.log(`  left: ${JSON.stringify(await leaveStopped(context, netId))}`);
   }
 });
 
-test("13. silent net: a viewer started while a body runs says so while its first state read waits, and goes live after the landing without a reload", async ({
+test("13. silent net: a viewer started while a transition function runs says so while its first state read waits, and goes live after the landing without a reload", async ({
   page,
   context,
   viewer,
@@ -358,14 +359,15 @@ test("13. silent net: a viewer started while a body runs says so while its first
   try {
     const before = (await read(context, "/execution/state", netId)).body;
     await nameWorker(context, netId, ids);
-    // The body, begun by another hand: a step of the test's own, not waited for.
+    // The firing, begun by another hand: a step of the test's own, not waited
+    // for.
     const t0 = Date.now();
     const stepping = post(context, "/execution/step", netId);
     await wait(1500);
     const openedAt = Date.now();
     await viewer.open({ theme: "light" });
     const address = page.url();
-    const changes = await follow(viewer, t0, async (facts) => facts.marking_version > before.marking_version && facts.status === "live", 100000);
+    const changes = await follow(viewer, t0, async (facts) => facts.marking_version > before.marking_stamp && facts.status === "live", 100000);
     const step = await stepping;
     await wait(3000);
     const after = (await read(context, "/execution/state", netId)).body;
@@ -383,7 +385,7 @@ test("13. silent net: a viewer started while a body runs says so while its first
         stateReads: states.map((entry) => ({ sent: secondsFrom(t0, entry.at), answered: secondsFrom(t0, entry.answeredAt), status: entry.status ?? null, reason: entry.reason ?? null })),
         requests: timed(network, 0, t0),
         reloaded: page.url() !== address,
-        versions: { before: before.marking_version, after: after.marking_version, viewer: facts.marking_version },
+        versions: { before: before.marking_stamp, after: after.marking_stamp, viewer: facts.marking_version },
         errors: viewer.errors().map((message) => message.text),
       },
       network,
@@ -391,14 +393,14 @@ test("13. silent net: a viewer started while a body runs says so while its first
       ids,
     );
     expect(facts.status).toBe("live");
-    expect(facts.marking_version).toBe(after.marking_version);
+    expect(facts.marking_version).toBe(after.marking_stamp);
     expect(page.url()).toBe(address);
   } finally {
     console.log(`  left: ${JSON.stringify(await leaveStopped(context, netId))}`);
   }
 });
 
-test("14. silent net: Start is answered only at the first landing, Stop pressed early in the next body is answered as the server's bound allows and takes at its landing; what the Activate button and running say throughout", async ({
+test("14. silent net: Start is answered only at the first landing, Stop pressed early in the next firing is answered as the server's bound allows and takes at its landing; what the Activate button and running say throughout", async ({
   page,
   context,
   viewer,
@@ -420,7 +422,7 @@ test("14. silent net: Start is answered only at the first landing, Stop pressed 
     const t0 = Date.now();
     await canvas.click(activate.cx, activate.cy);
     // The button lit or not, and the facts, every two seconds or so, until
-    // the start is answered; then Stop pressed early in the next body,
+    // the start is answered; then Stop pressed early in the next firing,
     // until that is answered and the net shows stopped.
     const timeline = [];
     const look = async (what) => {
@@ -436,7 +438,7 @@ test("14. silent net: Start is answered only at the first landing, Stop pressed 
     }
     const answered = await look("start answered");
     await wait(3000);
-    await look("the next body runs");
+    await look("the next firing runs");
     const stopMark = network.length;
     const stopAt = Date.now();
     await canvas.click(activate.cx, activate.cy);
@@ -466,7 +468,7 @@ test("14. silent net: Start is answered only at the first landing, Stop pressed 
         landedAtS: secondsFrom(t0, landedAt),
         timeline,
         requests: timed(network, mark, t0),
-        after: { server: { running: after?.running, marking_version: after?.marking_version }, viewer: { running: facts.running, marking_version: facts.marking_version, status: facts.status, activate: facts.lit ? "lit" : "idle" } },
+        after: { server: { running: after?.running, marking_stamp: after?.marking_stamp }, viewer: { running: facts.running, marking_version: facts.marking_version, status: facts.status, activate: facts.lit ? "lit" : "idle" } },
         errors: viewer.errors().map((message) => message.text),
       },
       network,
@@ -476,7 +478,7 @@ test("14. silent net: Start is answered only at the first landing, Stop pressed 
     expect(start?.status).toBe(200);
     expect(start.answeredAt - start.at, "start answered at the first landing").toBeGreaterThan(30000);
     expect(stops.length, "the stop sent once").toBe(1);
-    expect(landedAt, "the next body landed").not.toBeNull();
+    expect(landedAt, "the next firing landed").not.toBeNull();
     // The server waits 15 s for a stop as for a step: one sent further from
     // the landing is answered `timeout`, and takes at the landing anyway.
     const wait15 = landedAt - stops[0].at;
@@ -485,13 +487,13 @@ test("14. silent net: Start is answered only at the first landing, Stop pressed 
     expect(after.running).toBe(false);
     expect(facts.running, "the viewer says stopped").toBe(false);
     expect(facts.lit, "and Activate is idle").toBe(false);
-    expect(facts.marking_version).toBe(after.marking_version);
+    expect(facts.marking_version).toBe(after.marking_stamp);
   } finally {
     console.log(`  left: ${JSON.stringify(await leaveStopped(context, netId))}`);
   }
 });
 
-test("15. silent net: with sixteen reads of the test's own waiting behind the body, a token clicked is answered net_busy at once and a step pressed is refused 409 by the control plane, which leaves the busy time as it was: the step is not sent again, the read is asked again no sooner than five seconds after each refusal, and the viewer recovers after the landing", async ({
+test("15. silent net: with sixteen reads of the test's own waiting behind the transition function, a token clicked is answered net_busy at once and a step pressed is refused 409 by the control plane, which leaves the busy time as it was: the step is not sent again, the read is asked again no sooner than five seconds after each refusal, and the viewer recovers after the landing", async ({
   page,
   context,
   viewer,
@@ -509,11 +511,12 @@ test("15. silent net: with sixteen reads of the test's own waiting behind the bo
     const canvas = new Canvas(page);
     const holder = (await canvas.drawing()).places.find((place) => place.tokens.length > 0);
     expect(holder, "a place with a token drawn").toBeTruthy();
-    // The body, begun by a step of the test's own; its own wait ends at 15 s.
+    // The firing, begun by a step of the test's own; its own wait ends at
+    // 15 s.
     const t0 = Date.now();
     const step = await post(context, "/execution/step", netId);
     // Sixteen different reads of the test's own, from one client, waiting
-    // behind the body.
+    // behind the transition function.
     const filledAt = Date.now();
     const filling = Array.from({ length: 16 }, (_, n) =>
       read(context, `/execution/state?token_limit=${n}`, netId, 60000).then(
@@ -538,11 +541,11 @@ test("15. silent net: with sixteen reads of the test's own waiting behind the bo
           shot = true;
           await shootCanvas(page, `silent-cap-${browserName}`);
         }
-        return facts.marking_version > before.marking_version && facts.status === "live";
+        return facts.marking_version > before.marking_stamp && facts.status === "live";
       },
       100000,
     );
-    const span = busySpan(changes, before.marking_version);
+    const span = busySpan(changes, before.marking_stamp);
     const spans = await busySpans(page);
     await wait(4000);
     const fills = await Promise.all(filling);
@@ -580,7 +583,7 @@ test("15. silent net: with sixteen reads of the test's own waiting behind the bo
         busySpansS: spansFrom(spans, t0),
         changes: changes.map(said),
         requests: timed(network, mark, t0),
-        versions: { before: before.marking_version, after: after.marking_version, viewer: facts.marking_version },
+        versions: { before: before.marking_stamp, after: after.marking_stamp, viewer: facts.marking_version },
         errors: viewer.errors().map((message) => message.text),
       },
       network,
@@ -600,7 +603,7 @@ test("15. silent net: with sixteen reads of the test's own waiting behind the bo
     expect(nextWaitMs, "five seconds after its last refusal").toBeGreaterThanOrEqual(FLOOR_MS);
     for (const waited of waits) expect(waited).toBeGreaterThanOrEqual(FLOOR_MS);
     expect(facts.status).toBe("live");
-    expect(facts.marking_version).toBe(after.marking_version);
+    expect(facts.marking_version).toBe(after.marking_stamp);
   } finally {
     console.log(`  left: ${JSON.stringify(await leaveStopped(context, netId))}`);
   }

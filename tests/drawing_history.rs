@@ -2,11 +2,12 @@
 //! beside the mirror under `MinimalPlugins`, its [`HistoryDisc`]s in place
 //! of the live tokens, which it hides with their entities kept.
 //!
-//! Time is driven by hand, a frame exactly [`FRAME`] long; bodies run
-//! inline. The colours, the count texts, the frame and its caption, and the
-//! panes' veils are drawn by `RenderPlugin`'s systems and are tested in the
-//! crate, beside them, as are the journey each kind of entry plans and the
-//! fades in place. Here, the discs moving over a step by event.
+//! Time is driven by hand, a frame exactly [`FRAME`] long; each frame waits
+//! for its transition functions. The colours, the count texts, the frame
+//! and its caption, and the panes' veils are drawn by `RenderPlugin`'s
+//! systems and are tested in the crate, beside them, as are the journey
+//! each kind of entry plans and the fades in place. Here, the discs moving
+//! over a step by event.
 
 mod common;
 

@@ -11,15 +11,15 @@ and a hosting page, version 1.
 
 - `browser.js`, an ES module: the glue that loads the WebAssembly and
   exports the functions below. About 0.12 MB, 0.02 MB compressed.
-- `browser_bg.wasm`, the viewer. About 20.5 MB, 5.7 MB with gzip and
-  3.8 MB with brotli. Serve it as `application/wasm`, or the browser
-  compiles it more slowly and logs a warning.
+- `browser_bg.wasm`, the viewer. About 22 MB, about 6 MB compressed.
+  Serve it as `application/wasm`, or the browser compiles it more slowly
+  and logs a warning.
 - `manifest.json`, which says what was built:
 
   ```json
   {
     "contract_version": 1,
-    "protocol_version": 3,
+    "protocol_version": 4,
     "viewer_commit": "<the commit of petritype-bevy, 40 hexadecimal digits>",
     "viewer_tree_dirty": false,
     "files": [
@@ -183,9 +183,10 @@ start:
 While the last answer from the server said the net is busy, `syncing` and
 `live` are followed by `, the net is busy`: `live, the net is busy`,
 `syncing, the net is busy`. The words go with the next answer or event of
-the net, a `heartbeat` aside, which counts the firings reserved and in
-flight and the abandoned functions, names the firing in flight longest, and
-says nothing of an answer owed. An answer of the net is a success or a
+the net, a `heartbeat` aside, which counts the firings reserved, in
+flight and between tries and the abandoned functions, names the firing in
+flight longest, and says nothing of an answer owed. An answer of the net
+is a success or a
 refusal whose body names a `reason`. A refusal with no `reason`, such as the
 `409` the server gives a `fire` or `step` while another of the net is still
 in progress, is the server's own word, and leaves the words and every wait
@@ -343,21 +344,21 @@ each is drawn; Activate sends `start`, and leaving it `stop`. A `fire` or
 stream. A launch control's press sends `press`, which launches its
 transition's oldest reservation with its widget's value. The inspector's Launch sends
 `launch`, which the server has no route for as built: it is answered
-`unsupported` and the status line says so. A body's note, the text a
-landing carries (`landed`'s `note`), is shown as text on the canvas: on the
-status line beside the count of landings, with the transition's last
-landing in the inspector, and in the history's caption.
+`unsupported` and the status line says so. A transition function's note,
+the text a landing carries (`landed`'s `note`), is shown as text on the
+canvas: on the status line beside the count of landings, with the
+transition's last landing in the inspector, and in the history's caption.
 
 ## Read-only
 
 In a read-only view nothing that changes the net is sent: no `fire`,
 `step`, `launch`, start, stop, reset, inject, switch on, switch off or
 press, from any key, button, row of the legend, or anything else. The
-buttons that would change it are not drawn, and the legend's rows are
-dimmed. What showing the net needs still goes: the state, the tokens, the
-token filter's queries. `set_read_only` switches it at any time; a Fire,
-Step or run under way when the view becomes read-only stops where it is,
-and the net itself goes on as the server runs it.
+bar's buttons that would change it are not drawn; the legend's rows and the
+inspector's Launch are dimmed. What showing the net needs still goes: the
+state, the tokens, the token filter's queries. `set_read_only` switches it
+at any time; a Fire, Step or run under way when the view becomes read-only
+stops where it is, and the net itself goes on as the server runs it.
 
 The bundle offers nothing that means nothing in a page: there is no button
 that opens an inner net in a window of the operating system's, and no

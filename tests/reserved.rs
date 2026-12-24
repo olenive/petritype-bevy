@@ -32,7 +32,7 @@ const RECHECK: TransitionId = TransitionId::new(2);
 
 /// The desk: `Approve` waits for its launch, two firings at most, taking
 /// an order from `Inbox` and reading the rule in `Rules`; `Check` and
-/// `Recheck` read the rule. Every body waits at `gate`.
+/// `Recheck` read the rule. Every transition function waits at `gate`.
 fn desk(gate: &Gate) -> Net {
     let mut b = NetBuilder::new();
     let inbox = b.place::<u32>("Inbox");
@@ -182,8 +182,8 @@ fn a_reserved_token_stays_in_its_place_ringed_and_goes_in_at_its_launch() {
         .launch(APPROVE, LaunchValue::None)
         .expect("Approve launches");
     app.update();
-    // Its body waits at the gate: the token is on its way in to Approve,
-    // not on to Done.
+    // Its transition function waits at the gate: the token is on its way in
+    // to Approve, not on to Done.
     assert!(departing(&mut app, first), "on its way in");
     assert_eq!(read(&mut app, |view| view.reserved_count()), 0);
     assert_eq!(read(&mut app, |view| view.drawn_tokens(INBOX)), [second]);
@@ -292,7 +292,7 @@ fn a_token_two_running_firings_read_is_ringed_as_running_and_counts_them() {
 
 // ----- on the Rust runner ----------------------------------------------------
 
-/// [`desk`] as the runner loads it, its readers' bodies free.
+/// [`desk`] as the runner loads it, its readers' transition functions free.
 fn desk_entry() -> NetEntry {
     NetEntry::new("desk", |_: &Params| Ok(desk(&Gate::opened())))
 }
@@ -611,9 +611,9 @@ fn a_reader_that_joins_late_has_every_reservation_from_the_state() {
 
 /// On the runner, the conformance net `cellar`: `Inspect` reads the bottle
 /// in the cellar's port `Rack`, reserved, then launched and landed. Each of
-/// those lines moves the cellar's version too, a change of the port with
+/// those lines moves the cellar's stamp too, a change of the port with
 /// nothing taken from it (protocol §12.7): the view of the cellar follows
-/// at the version given, and neither net is read again.
+/// at the stamp given, and neither net is read again.
 #[test]
 fn on_the_runner_a_read_at_a_port_moves_the_subnet_at_each_moment_with_no_resync() {
     let owner = SharedOwner(Arc::new(Mutex::new(OwnerTransport::carrying(
@@ -639,21 +639,21 @@ fn on_the_runner_a_read_at_a_port_moves_the_subnet_at_each_moment_with_no_resync
     for _ in 0..3 {
         update(&mut app);
     }
-    let version = |app: &App| {
+    let stamp = |app: &App| {
         app.world()
             .resource::<RemoteNet>()
             .inner_net_view(view)
             .map(|net| net.version())
             .expect("the cellar is live")
     };
-    let (read_at, before) = (epochs(&app, &[view]), version(&app));
+    let (read_at, before) = (epochs(&app, &[view]), stamp(&app));
 
     ask(&mut app, "fire", json!({"transition": "Inspect"}));
     assert_eq!(read(&mut app, |view| view.reserved_count()), 1);
-    assert_eq!(version(&app), before + 1, "the reservation");
+    assert_eq!(stamp(&app), before + 1, "the reservation");
     ask(&mut app, "launch", json!({"transition": "Inspect"}));
     assert_eq!(read(&mut app, |view| view.counts().landed), 1);
-    assert_eq!(version(&app), before + 3, "its launch and its landing");
+    assert_eq!(stamp(&app), before + 3, "its launch and its landing");
     assert_eq!(epochs(&app, &[view]), read_at, "neither net read again");
     assert_agrees(&mut app, &owner, "after the landing");
 }

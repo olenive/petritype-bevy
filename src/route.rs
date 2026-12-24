@@ -130,8 +130,10 @@ pub(crate) fn boundary(layout: &Layout, centre: Vec2, shape: Shape, toward: Vec2
 /// [`Layout::fan`]'s, to one side of the chord or the other, the middle one
 /// of an odd count straight. A curve is [`CURVE_SEGMENTS`] samples of it and
 /// then its end, so `CURVE_SEGMENTS + 1` points, its last segment along its
-/// tangent at the tip, where the arrowhead goes. Several back-arcs between
-/// two nodes share the one bow, which the layout gives no fan of.
+/// tangent at the tip, where the arrowhead goes. Of several back-arcs from
+/// one node to the other, the first bows by [`Layout::bow`] and each next
+/// a quarter of [`node_sep`](Layout::node_sep) further out, the spacing of
+/// the forward ones ([`back_control`]).
 pub(crate) fn arrow(
     layout: &Layout,
     (from, from_shape): (Vec2, Shape),
@@ -141,7 +143,7 @@ pub(crate) fn arrow(
 ) -> Vec<Vec2> {
     let (a, b) = (from.to_array().into(), to.to_array().into());
     let control = if back {
-        (from + to) / 2.0 + layout.bow_side().to_bevy() * layout.bow(a, b)
+        back_control(layout, from, to, fan.nth)
     } else {
         layout.fan(a, b, fan.nth, fan.count).to_bevy()
     };
@@ -162,6 +164,17 @@ pub(crate) fn arrow(
         .collect();
     points.push(end);
     points
+}
+
+/// The control point of the `nth` (from zero) back-arc from the node at
+/// `from` to the node at `to`: off the chord's midpoint to the layout's
+/// [`bow_side`](Layout::bow_side), by its [`bow`](Layout::bow) for the
+/// first, and a quarter of [`node_sep`](Layout::node_sep) further for
+/// each next, so that each is drawn as an arrow of its own.
+pub(crate) fn back_control(layout: &Layout, from: Vec2, to: Vec2, nth: usize) -> Vec2 {
+    let (a, b) = (from.to_array().into(), to.to_array().into());
+    let bow = layout.bow(a, b) + nth as f32 * 0.25 * layout.node_sep;
+    (from + to) / 2.0 + layout.bow_side().to_bevy() * bow
 }
 
 /// The arrow of the `nth` arc joining `place` and `transition` on `side`,
@@ -702,7 +715,7 @@ mod tests {
     }
 
     /// The mirror on [`looped`], headless, with the default pace and `Hub`
-    /// ghosted, built, `Back`'s body waiting at `gate`.
+    /// ghosted, built, `Back`'s transition function waiting at `gate`.
     fn looped_app(gate: &crate::gate::Gate) -> App {
         use crate::mirror::{MirrorPlugin, NetRes};
         use crate::run::Executor;
@@ -1012,7 +1025,7 @@ mod tests {
         oxygen_gated(&crate::gate::Gate::opened())
     }
 
-    /// [`oxygen`], `Bond`'s body waiting at `gate`.
+    /// [`oxygen`], `Bond`'s transition function waiting at `gate`.
     fn oxygen_gated(gate: &crate::gate::Gate) -> petritype::Net {
         use petritype::{Lent, NetBuilder, TakeArc};
         let bonding = gate.clone();
@@ -1312,10 +1325,9 @@ mod tests {
         assert_eq!(arcs[0].1, Fan::LONE);
     }
 
-    /// Each token a firing takes from a shared place travels its own arc's
-    /// arrow, the `k`th token the firing names from the place by the `k`th
-    /// consuming arc: the front radical by `Bond`'s first, the next by its
-    /// second, as the core hands them out.
+    /// Each token a firing takes from a shared place travels the arrow of
+    /// the arc its launch names: the front radical `Bond`'s first, the
+    /// next its second, as the core hands them out.
     #[test]
     fn each_token_taken_from_a_shared_place_travels_its_own_arcs_arrow() {
         use crate::mirror::NetRes;
@@ -1373,6 +1385,286 @@ mod tests {
         gate.open();
     }
 
+    /// A pass between a hob and the dining room, as the kitchen's: `Plate
+    /// Up` takes a dish from `Hob` and puts it into `Pass` with two sides,
+    /// along `sides`, declared first, a list of new tokens, and `plated`,
+    /// passing the dish on. `Taste` takes a check from `Checks` and two
+    /// plates from `Pass`, by `first` and `second`, and passes both back
+    /// along `second_back` and `first_back`, declared in that order. Both
+    /// transition functions wait at `gate`.
+    fn pass_gated(gate: &crate::gate::Gate) -> petritype::Net {
+        use petritype::{Lent, NetBuilder, PassOn, TakeArc};
+        let (plating, tasting) = (gate.clone(), gate.clone());
+        let mut b = NetBuilder::new();
+        let hob = b.place::<String>("Hob");
+        let checks = b.place::<String>("Checks");
+        let pass = b.place::<String>("Pass");
+        b.seed(hob, ["soup".to_owned()]);
+        b.seed(checks, ["table 4".to_owned()]);
+        b.seed(pass, ["stew".to_owned(), "pie".to_owned()]);
+        b.transition(
+            "Plate Up",
+            (TakeArc::new(hob).named("dish"),),
+            (
+                pass.named("sides").count(2),
+                pass.named("plated").passing_on("dish"),
+            ),
+            move |dish: Lent<String>| -> (Vec<String>, PassOn<String>) {
+                plating.wait();
+                let sides = vec![
+                    format!("bread for {}", *dish),
+                    format!("salad for {}", *dish),
+                ];
+                (sides, dish.pass_on())
+            },
+        );
+        b.transition(
+            "Taste",
+            (
+                TakeArc::new(checks).named("check"),
+                TakeArc::new(pass).named("first"),
+                TakeArc::new(pass).named("second"),
+            ),
+            (
+                pass.named("second_back").passing_on("second"),
+                pass.named("first_back").passing_on("first"),
+            ),
+            move |_: Lent<String>,
+                  first: Lent<String>,
+                  second: Lent<String>|
+                  -> (PassOn<String>, PassOn<String>) {
+                tasting.wait();
+                (second.pass_on(), first.pass_on())
+            },
+        );
+        b.build().expect("the net builds")
+    }
+
+    const HOB: PlaceId = PlaceId::new(0);
+    const PASS: PlaceId = PlaceId::new(2);
+    const PLATE_UP: TransitionId = TransitionId::new(0);
+    const TASTE: TransitionId = TransitionId::new(1);
+
+    /// Each token that moves, with the points it moves through.
+    type Paths = Vec<(petritype::TokenId, Vec<Vec2>)>;
+
+    /// Whether `run` lies along `points`, one after the other, as given.
+    fn runs_along(points: &[Vec2], run: &[Vec2]) -> bool {
+        !run.is_empty() && points.windows(run.len()).any(|window| window == run)
+    }
+
+    /// Fires `transition` of the net in `app`, its transition function
+    /// waiting at `gate`, and draws its launch: each token it took, with
+    /// the points it travels in by. Then lets it through and draws its
+    /// landing: each token there, with the points of the move it makes.
+    fn fire_and_land(
+        app: &mut App,
+        gate: &crate::gate::Gate,
+        transition: TransitionId,
+    ) -> (Paths, Paths) {
+        use crate::mirror::NetRes;
+        use crate::view::{Departing, TokenView};
+        let firing = app
+            .world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .fire(transition)
+            .expect("it can fire")
+            .expect("named");
+        app.update();
+        let mut departing = app.world_mut().query::<(&Departing, &Tween)>();
+        let went_in = departing
+            .iter(app.world())
+            .map(|(departing, tween)| (departing.token, tween.points().collect()))
+            .collect();
+        gate.open();
+        app.world_mut()
+            .resource_mut::<NetRes>()
+            .0
+            .wait(&[firing])
+            .expect("of this net");
+        app.update();
+        let mut moving = app.world_mut().query::<(&TokenView, &Tween)>();
+        let came_out = moving
+            .iter(app.world())
+            .map(|(token, tween)| (token.id, tween.points().collect()))
+            .collect();
+        (went_in, came_out)
+    }
+
+    /// The points `token` moves through, of those drawn.
+    fn path_of(paths: &Paths, token: petritype::TokenId) -> &[Vec2] {
+        &paths
+            .iter()
+            .find(|(id, _)| *id == token)
+            .unwrap_or_else(|| panic!("{token:?} moves"))
+            .1
+    }
+
+    /// Two arcs in and two back between one place and one transition,
+    /// `Taste`'s on `Pass`, are four arrows, each apart from the others:
+    /// the two the layout set aside as back-arcs as well as the two drawn
+    /// forward, each drawn as its tokens travel.
+    #[test]
+    fn two_arcs_in_and_two_back_between_one_place_and_one_transition_are_four_arrows() {
+        let mut app = app_on(pass_gated(&crate::gate::Gate::opened()));
+        let layout = app.world().resource::<LayoutRes>().clone();
+        let (pass, taste) = (LayoutNode::Place(PASS), LayoutNode::Transition(TASTE));
+        assert_ne!(
+            layout.is_back_arc(pass, taste),
+            layout.is_back_arc(taste, pass),
+            "one way is a back-arc"
+        );
+        let arrows: Vec<Vec<Vec2>> = [GhostSide::Input, GhostSide::Output]
+            .into_iter()
+            .flat_map(|side| (0..2).map(move |nth| (side, nth)))
+            .map(|(side, nth)| arc_arrow(&layout, PASS, TASTE, side, nth).unwrap())
+            .collect();
+        let drawn: Vec<Vec<Vec2>> = drawn_arcs(&mut app)
+            .into_iter()
+            .map(|(_, _, points)| points)
+            .collect();
+        for (k, arrow) in arrows.iter().enumerate() {
+            assert!(drawn.contains(arrow), "arrow {k} is drawn");
+            let middle = arrow[arrow.len() / 2];
+            for other in &arrows[k + 1..] {
+                let apart = middle.distance(other[other.len() / 2]);
+                assert!(apart > layout.node_sep / 10.0, "arrow {k} apart: {apart}");
+            }
+        }
+    }
+
+    /// A token goes in by the arc that took it and comes back by the arc
+    /// that passes it on, as the firing's events name them: of `Taste`'s
+    /// two plates, the one `first` took goes in by the first arrow from
+    /// `Pass` and back by the second into it, `first_back`, declared after
+    /// `second_back`; the one `second` took the other way about.
+    #[test]
+    fn a_plate_tasted_goes_in_and_back_by_the_arcs_that_took_it_and_pass_it_on() {
+        use crate::mirror::NetRes;
+        let gate = crate::gate::Gate::default();
+        let mut app = app_on(pass_gated(&gate));
+        let layout = app.world().resource::<LayoutRes>().clone();
+        let plates: Vec<petritype::TokenId> = {
+            let net = &app.world().resource::<NetRes>().0;
+            net.tokens(PASS).map(|(token, _)| token).collect()
+        };
+        let (went_in, came_out) = fire_and_land(&mut app, &gate, TASTE);
+        let arrow = |side, nth| arc_arrow(&layout, PASS, TASTE, side, nth).unwrap();
+        // The oldest plate is the first take's, the next the second's.
+        for (plate, (into, back)) in plates.iter().zip([(0, 1), (1, 0)]) {
+            let path = path_of(&went_in, *plate);
+            assert!(
+                runs_along(path, &arrow(GhostSide::Input, into)),
+                "{plate:?} in"
+            );
+            assert!(!runs_along(path, &arrow(GhostSide::Input, 1 - into)));
+            let path = path_of(&came_out, *plate);
+            assert!(
+                runs_along(path, &arrow(GhostSide::Output, back)),
+                "{plate:?} back"
+            );
+            assert!(!runs_along(path, &arrow(GhostSide::Output, 1 - back)));
+        }
+    }
+
+    /// An output arc that carries two tokens, `Plate Up`'s `sides`,
+    /// declared before `plated` into the same place, sends both along its
+    /// own arrow, and the dish passed on goes along `plated`'s.
+    #[test]
+    fn both_tokens_of_an_output_arc_that_carries_two_go_along_its_arrow() {
+        use crate::mirror::NetRes;
+        let gate = crate::gate::Gate::default();
+        let mut app = app_on(pass_gated(&gate));
+        let layout = app.world().resource::<LayoutRes>().clone();
+        let dish = {
+            let net = &app.world().resource::<NetRes>().0;
+            net.tokens(HOB)
+                .map(|(token, _)| token)
+                .next()
+                .expect("a dish")
+        };
+        let before: Vec<petritype::TokenId> = {
+            let net = &app.world().resource::<NetRes>().0;
+            net.tokens(PASS).map(|(token, _)| token).collect()
+        };
+        let (_, came_out) = fire_and_land(&mut app, &gate, PLATE_UP);
+        let arrow = |nth| arc_arrow(&layout, PASS, PLATE_UP, GhostSide::Output, nth).unwrap();
+        assert!(runs_along(path_of(&came_out, dish), &arrow(1)), "the dish");
+        let sides: Vec<&(petritype::TokenId, Vec<Vec2>)> = came_out
+            .iter()
+            .filter(|(token, _)| *token != dish && !before.contains(token))
+            .collect();
+        assert_eq!(sides.len(), 2, "{came_out:?}");
+        for (side, path) in sides {
+            assert!(runs_along(path, &arrow(0)), "{side:?} along sides");
+            assert!(!runs_along(path, &arrow(1)), "{side:?} not along plated");
+        }
+    }
+
+    /// A fridge, as the kitchen's: `Sort` has three arcs on `Fridge`,
+    /// declared as a survey of what is left, at least one, a reset of the
+    /// spoiled food, which its key `fresh` says, and a take of one item,
+    /// the snack; its transition function waits at `gate`. An old ham, milk
+    /// and an old fish to start with.
+    fn fridge_gated(gate: &crate::gate::Gate) -> petritype::Net {
+        use petritype::{Filter, Lent, NetBuilder, ResetArc, SurveyArc, TakeArc};
+        let sorting = gate.clone();
+        let mut b = NetBuilder::new();
+        let fridge = b.place::<String>("Fridge");
+        let log = b.place::<String>("Log");
+        b.key(fridge, "fresh", |item: &String| !item.starts_with("old "));
+        b.seed(fridge, ["old ham", "milk", "old fish"].map(String::from));
+        b.transition(
+            "Sort",
+            (
+                SurveyArc::new(fridge).at_least(1).named("kept"),
+                ResetArc::new(fridge)
+                    .filter(Filter::equal("fresh", false))
+                    .named("spoiled"),
+                TakeArc::new(fridge).named("snack"),
+            ),
+            (log.named("sorted"),),
+            move |kept: Vec<&String>, spoiled: Vec<Lent<String>>, snack: Lent<String>| {
+                sorting.wait();
+                (format!(
+                    "ate {}, threw out {}, kept {}",
+                    *snack,
+                    spoiled.len(),
+                    kept.len()
+                ),)
+            },
+        );
+        b.build().expect("the net builds")
+    }
+
+    /// Of `Sort`'s arcs on `Fridge`, the take of one, declared after an
+    /// arc of all, chooses first and takes the old ham; then the reset
+    /// takes the old fish. Each goes in along its own arc's arrow, the
+    /// ham the third, the take's, and the fish the second, the reset's.
+    #[test]
+    fn the_take_declared_after_a_reset_on_one_place_sends_its_token_along_its_own_arrow() {
+        use crate::mirror::NetRes;
+        let (fridge, sort) = (PlaceId::new(0), TransitionId::new(0));
+        let gate = crate::gate::Gate::default();
+        let mut app = app_on(fridge_gated(&gate));
+        let layout = app.world().resource::<LayoutRes>().clone();
+        let items: Vec<petritype::TokenId> = {
+            let net = &app.world().resource::<NetRes>().0;
+            net.tokens(fridge).map(|(token, _)| token).collect()
+        };
+        let (ham, fish) = (items[0], items[2]);
+        let (went_in, _) = fire_and_land(&mut app, &gate, sort);
+        assert_eq!(went_in.len(), 2, "the ham and the fish: {went_in:?}");
+        let arrow = |nth| arc_arrow(&layout, fridge, sort, GhostSide::Input, nth).unwrap();
+        assert!(runs_along(path_of(&went_in, ham), &arrow(2)), "the snack's");
+        assert!(!runs_along(path_of(&went_in, ham), &arrow(1)));
+        assert!(
+            runs_along(path_of(&went_in, fish), &arrow(1)),
+            "the reset's"
+        );
+    }
+
     /// Over a connection, a topology with two entries that share their
     /// endpoints, as a runner writes two take arcs on one place, is two
     /// arrows; and a `launched` naming two tokens of that place sends the
@@ -1391,8 +1683,8 @@ mod tests {
                    "does": "take"})
         };
         let (remote, handle) = live_on(json!({
-            "protocol_version": 3, "runtime": "python", "net": "oxygen", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "python", "net": "oxygen", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Radicals", "serializable": false, "type_name": "str"},
                            {"name": "Molecules", "serializable": false, "type_name": "str"}],
@@ -1406,7 +1698,7 @@ mod tests {
                 "Radicals": {"count": 2, "tokens": [{"id": "1", "label": "'O1'"},
                                                     {"id": "2", "label": "'O2'"}]},
             }},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
@@ -1443,7 +1735,7 @@ mod tests {
                 "firing": 1, "transition": "Bond",
                 "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "a", "place": "Radicals", "id": "1", "does": "take"},
                            {"arc": "b", "place": "Radicals", "id": "2", "does": "take"}],
-                "marking_version": 4, "running": false}})
+                "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -1490,8 +1782,8 @@ mod tests {
                    "does": does})
         };
         let (remote, handle) = live_on(json!({
-            "protocol_version": 3, "runtime": "python", "net": "oxygen", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "python", "net": "oxygen", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Radicals", "serializable": false, "type_name": "str"},
                            {"name": "Molecules", "serializable": false, "type_name": "str"}],
@@ -1506,7 +1798,7 @@ mod tests {
                                                     {"id": "2", "label": "'O2'"},
                                                     {"id": "3", "label": "'O3'"}]},
             }},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
@@ -1554,7 +1846,7 @@ mod tests {
                 "firing": 1, "transition": "Bond",
                 "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "a", "place": "Radicals", "id": "1", "does": "take"},
                            {"arc": "b", "place": "Radicals", "id": "2", "does": "take"}],
-                "marking_version": 4, "running": false}})
+                "marking_stamp": 4, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -1580,10 +1872,10 @@ mod tests {
 
         handle.push(
             json!({"method": "failed", "params": {
-                "firing": 1, "transition": "Bond", "kind": "body", "error": "boom",
+                "firing": 1, "transition": "Bond", "kind": "transition_function", "error": "boom",
                 "put_back": [{"arc": "a", "place": "Radicals", "id": "1"},
                              {"arc": "b", "place": "Radicals", "id": "2"}],
-                "marking_version": 5, "running": false}})
+                "marking_stamp": 5, "running": false, "running_stamp": 0}})
             .to_string(),
         );
         app.update();
@@ -1728,7 +2020,8 @@ mod tests {
                 let (a, b) = (from.to_array().into(), to.to_array().into());
                 let mid = (from + to) / 2.0;
                 let control = if back {
-                    mid + layout.bow_side().to_bevy() * layout.bow(a, b)
+                    let bow = layout.bow(a, b) + fan.nth as f32 * 0.25 * layout.node_sep;
+                    mid + layout.bow_side().to_bevy() * bow
                 } else {
                     layout.fan(a, b, fan.nth, fan.count).to_bevy()
                 };

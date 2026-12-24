@@ -69,15 +69,15 @@ fn species_token(id: usize) -> Value {
 }
 
 fn rust_describe() -> Value {
-    json!({"protocol_version": 3, "runtime": "rust", "runtime_version": "0.1.0",
+    json!({"protocol_version": 4, "runtime": "rust", "runtime_version": "0.1.0",
            "nets": [{"name": "wildlife", "mode": "manual", "params": []}]})
 }
 
-/// The seed as `get_state` sends it at `version`, each place and
+/// The seed as `get_state` sends it at `stamp`, each place and
 /// transition in the group `group` gives for its name, if any, the groups
 /// declared in the order of their first members. `listed` caps how many
 /// tokens of each place are listed, the counts staying true.
-fn wildlife_state(version: u64, listed: usize, group: fn(&str) -> Option<&'static str>) -> Value {
+fn wildlife_state(stamp: u64, listed: usize, group: fn(&str) -> Option<&'static str>) -> Value {
     let mut marking = serde_json::Map::new();
     for habitat in HABITATS {
         let tokens: Vec<Value> = (0..SEED.len())
@@ -151,14 +151,14 @@ fn wildlife_state(version: u64, listed: usize, group: fn(&str) -> Option<&'stati
         topology["groups"] = json!(groups);
     }
     json!({
-        "protocol_version": 3, "runtime": "rust", "net": "wildlife", "generation": 1,
-        "marking_version": version, "running": false,
+        "protocol_version": 4, "runtime": "rust", "net": "wildlife", "generation": 1,
+        "marking_stamp": stamp, "running": false, "running_stamp": 0,
         "topology": topology,
         "transitions": {},
         "marking": {"places": marking},
         "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                      "last_landed": null, "last_progress_at": null},
-        "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
     })
 }
 
@@ -312,7 +312,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
         "launched",
         json!({"firing": 1, "transition": "Migrate",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "species", "place": "Forest", "id": "0", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
@@ -321,7 +321,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
                "produced": [{"arc": "migrating", "place": "Migrating", "id": "9",
                              "label": label("Robin"),
                              "keys": keys_json("Robin", "Bird", "Insectivore")}],
-               "duration_ms": 0.1, "marking_version": 2, "running": false}),
+               "duration_ms": 0.1, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -335,7 +335,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
         "added",
         json!({"place": "Reef", "id": "10", "label": label("Shark"),
                "keys": {"species": "Shark", "class": "Fish", "diet": "Carnivore", "teeth": [1, 2]},
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let shark = keys_of(&mut app, REEF, 10).expect("the shark has keys");
@@ -347,7 +347,7 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
         "mutated",
         json!({"place": "Reef", "id": "10", "label": label("Great White"),
                "keys": {"species": "Great White", "class": "Fish", "diet": "Carnivore"},
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -359,15 +359,16 @@ fn keys_are_read_from_a_state_a_produced_entry_an_added_and_a_mutated() {
 }
 
 #[test]
-fn hidden_moves_the_version_and_the_count_and_nothing_else() {
+fn hidden_moves_the_stamp_and_the_count_and_nothing_else() {
     let (mut app, handle) = live();
     let before = marking(&mut app);
     let seen = app.world().resource::<Seen>().0.len();
-    for (version, kind) in [(1, "added"), (2, "added"), (3, "mutated"), (4, "removed")] {
+    for (stamp, kind) in [(1, "added"), (2, "added"), (3, "mutated"), (4, "removed")] {
         notify(
             &handle,
             "hidden",
-            json!({"kind": kind, "place": "Forest", "marking_version": version, "running": false}),
+            json!({"kind": kind, "place": "Forest", "marking_stamp": stamp,
+                   "running": false, "running_stamp": 0}),
         );
     }
     update(&mut app);
@@ -380,11 +381,11 @@ fn hidden_moves_the_version_and_the_count_and_nothing_else() {
     assert_eq!(marking(&mut app), before, "nothing of the tokens is told");
     assert_eq!(app.world().resource::<Seen>().0.len(), seen, "no events");
     assert!(take_requests(&handle).is_empty(), "no gap, no resync");
-    // The next version still applies: the hidden ones moved it.
+    // The next stamp still applies: the hidden ones moved it.
     notify(
         &handle,
         "removed",
-        json!({"place": "Forest", "id": "1", "marking_version": 5, "running": false}),
+        json!({"place": "Forest", "id": "1", "marking_stamp": 5, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.count(FOREST)), 2);
@@ -517,13 +518,15 @@ fn tokens_that_arrive_or_change_are_judged_as_they_come() {
         &handle,
         "added",
         json!({"place": "Forest", "id": "10", "label": label("Owl"),
-               "keys": keys_json("Owl", "Bird", "Carnivore"), "marking_version": 1, "running": false}),
+               "keys": keys_json("Owl", "Bird", "Carnivore"), "marking_stamp": 1,
+               "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "added",
         json!({"place": "Forest", "id": "11", "label": label("Trout"),
-               "keys": keys_json("Trout", "Fish", "Carnivore"), "marking_version": 2, "running": false}),
+               "keys": keys_json("Trout", "Fish", "Carnivore"), "marking_stamp": 2,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(drawn(&mut app).contains(&(FOREST, "Owl".into())));
@@ -535,7 +538,7 @@ fn tokens_that_arrive_or_change_are_judged_as_they_come() {
         &handle,
         "mutated",
         json!({"place": "Wetland", "id": "3", "keys": keys_json("Heron", "Reptile", "Carnivore"),
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(!drawn(&mut app).contains(&(WETLAND, "Heron".into())));
@@ -545,7 +548,7 @@ fn tokens_that_arrive_or_change_are_judged_as_they_come() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Forest", "id": "11", "marking_version": 4, "running": false}),
+        json!({"place": "Forest", "id": "11", "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(app.world().resource::<HiddenTokens>().total(), 7);
@@ -667,7 +670,7 @@ fn a_hidden_token_cannot_be_selected_and_one_that_becomes_hidden_is_deselected()
     notify(
         &handle,
         "removed",
-        json!({"place": "Forest", "id": "0", "marking_version": 1, "running": false}),
+        json!({"place": "Forest", "id": "0", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(*app.world().resource::<Selection>(), robin);
@@ -716,7 +719,8 @@ fn distinct_comes_from_the_mirror_and_from_the_process_when_it_knows_less() {
     respond(
         &handle,
         &asked[2].0,
-        json!({"marking_version": 0, "key": "diet",
+        json!({"marking_stamp": 0, "key": "diet",
+               "running": false, "running_stamp": 0,
                "values": ["Insectivore", "Omnivore", "Carnivore", "Herbivore"]}),
     );
     update(&mut app);
@@ -725,7 +729,7 @@ fn distinct_comes_from_the_mirror_and_from_the_process_when_it_knows_less() {
         ["Insectivore", "Omnivore", "Carnivore", "Herbivore"].map(KeyValue::from),
         "the process's answer, in its order"
     );
-    // Asked once per key: open again at the same version, nothing.
+    // Asked once per key: open again at the same stamp, nothing.
     app.world_mut().resource_mut::<FilterBar>().open = false;
     update(&mut app);
     app.world_mut().resource_mut::<FilterBar>().open = true;
@@ -740,7 +744,8 @@ fn distinct_comes_from_the_mirror_and_from_the_process_when_it_knows_less() {
         &handle,
         "added",
         json!({"place": "Reef", "id": "20", "label": label("Coral"),
-               "keys": keys_json("Coral", "Fish", "Filter feeder"), "marking_version": 1, "running": false}),
+               "keys": keys_json("Coral", "Fish", "Filter feeder"), "marking_stamp": 1,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -778,7 +783,7 @@ fn a_query_is_sent_with_names_and_read_in_ids() {
     respond(
         &handle,
         &id,
-        json!({"marking_version": 0, "count": 3, "matches": [
+        json!({"marking_stamp": 0, "count": 3, "running": false, "running_stamp": 0, "matches": [
             {"place": "Forest", "token": species_token(1),
              "json": {"name": "Fox", "class": "Mammal"}},
             {"place": "Tundra", "token": species_token(7)},
@@ -955,10 +960,10 @@ fn a_net_in_process_is_filtered_by_its_own_keys() {
 // ----- the projection ------------------------------------------------------------
 
 /// The seed as a connection projected through `class` one of `classes` reads
-/// it at `version`: only the matching tokens listed, each place with its
+/// it at `stamp`: only the matching tokens listed, each place with its
 /// true `count` and its `matching` (protocol §13.4).
-fn projected_state(version: u64, classes: &[&str]) -> Value {
-    let mut state = wildlife_state(version, usize::MAX, plain);
+fn projected_state(stamp: u64, classes: &[&str]) -> Value {
+    let mut state = wildlife_state(stamp, usize::MAX, plain);
     for habitat in HABITATS {
         let place = &mut state["marking"]["places"][habitat];
         let kept: Vec<Value> = place["tokens"]
@@ -1164,11 +1169,11 @@ fn a_refused_set_filter_ends_the_projection_only_when_it_was_the_latest() {
 #[test]
 fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
     let (mut app, handle) = projected_mammals();
-    // A hidden arrival: the count moves, the version too, nothing is asked.
+    // A hidden arrival: the count moves, the stamp too, nothing is asked.
     notify(
         &handle,
         "hidden",
-        json!({"kind": "added", "place": "Forest", "marking_version": 1, "running": false}),
+        json!({"kind": "added", "place": "Forest", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.version()), 1);
@@ -1184,7 +1189,7 @@ fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Forest", "id": "1", "marking_version": 2, "running": false}),
+        json!({"place": "Forest", "id": "1", "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let requests = take_requests(&handle);
@@ -1207,14 +1212,14 @@ fn under_the_projection_hidden_moves_the_count_and_a_crossing_counts_again() {
     notify(
         &handle,
         "launched",
-        json!({"firing": 1, "transition": "Migrate", "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [], "marking_version": 3,
-               "running": true}),
+        json!({"firing": 1, "transition": "Migrate", "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [], "marking_stamp": 3,
+               "running": true, "running_stamp": 1}),
     );
     notify(
         &handle,
         "landed",
         json!({"firing": 1, "transition": "Migrate", "produced": [], "duration_ms": 0.1,
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let requests = take_requests(&handle);

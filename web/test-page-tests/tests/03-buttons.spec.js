@@ -14,7 +14,7 @@ test("3. Fire and Reset by the viewer's keys change post-office, and the viewer 
 }) => {
   await viewer.live();
   const before = await standIn.state();
-  expect((await viewer.facts()).marking_version).toBe(before.marking_version);
+  expect((await viewer.facts()).marking_version).toBe(before.marking_stamp);
 
   const mark = viewer.netMark();
   const step = /^POST \S+\/execution\/fire$/;
@@ -24,10 +24,10 @@ test("3. Fire and Reset by the viewer's keys change post-office, and the viewer 
     .poll(() => viewer.requested(mark, step).filter((request) => request.status === 200).length, { timeout: 10000 })
     .toBe(1);
   const stepped = await standIn.state();
-  expect(stepped.marking_version).toBeGreaterThan(before.marking_version);
+  expect(stepped.marking_stamp).toBeGreaterThan(before.marking_stamp);
   await expect
     .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
-    .toBe(stepped.marking_version);
+    .toBe(stepped.marking_stamp);
 
   // Reset rebuilds the net: a new generation, which the viewer follows.
   await page.keyboard.press("KeyR");
@@ -43,7 +43,7 @@ test("3. Fire and Reset by the viewer's keys change post-office, and the viewer 
     .poll(async () => (await viewer.facts()).generation, { timeout: 10000 })
     .toBe(reset.generation);
   await viewer.untilStatus("live");
-  keep("buttons-step", browserName, { before: before.marking_version, stepped: stepped.marking_version, reset: reset.generation });
+  keep("buttons-step", browserName, { before: before.marking_stamp, stepped: stepped.marking_stamp, reset: reset.generation });
   expect(viewer.errors()).toEqual([]);
 });
 
@@ -78,7 +78,7 @@ test.describe("on the traffic light", () => {
     expect(rest.running).toBe(false);
     await expect
       .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
-      .toBe(rest.marking_version);
+      .toBe(rest.marking_stamp);
 
     // Repeat Fire, the viewer's own run: Space fires again and again, and
     // Space again ends it.
@@ -95,8 +95,8 @@ test.describe("on the traffic light", () => {
     const final = await standIn.state();
     await expect
       .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
-      .toBe(final.marking_version);
-    keep("buttons-run", browserName, { early, rest: rest.marking_version, repeatSteps, final: final.marking_version });
+      .toBe(final.marking_stamp);
+    keep("buttons-run", browserName, { early, rest: rest.marking_stamp, repeatSteps, final: final.marking_stamp });
     expect(viewer.errors()).toEqual([]);
   });
 });

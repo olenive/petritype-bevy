@@ -244,7 +244,7 @@ impl SidePanel {
 
     /// What its status line says for a remote net: the inner view's line
     /// (where it is, the outer firing that touched it, its firings, its
-    /// version), or why it shows nothing, in one line.
+    /// marking stamp), or why it shows nothing, in one line.
     pub fn status_line(&self, remote: Option<&RemoteNet>, notes: &OuterNotes) -> String {
         self.line(remote.map(Inners::Remote), notes, None)
     }
@@ -421,6 +421,24 @@ pub struct OpenSubnetWindow {
     pub place: PlaceId,
 }
 
+/// Whether the viewer opens windows of the operating system's: on a
+/// desktop it does, and in a page it does not, since a page draws on the
+/// one canvas it was given. Where it does not, nothing offers a window on
+/// an inner net: the bar has no Window button, and a net's row in the
+/// inspector has none.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpensWindows(pub(crate) bool);
+
+#[allow(
+    clippy::derivable_impls,
+    reason = "the same as the derived one only on a target that opens no windows"
+)]
+impl Default for OpensWindows {
+    fn default() -> Self {
+        Self(cfg!(not(target_arch = "wasm32")))
+    }
+}
+
 /// The inner windows open: one per inner net, each holding an inner view
 /// and a [`Pane`] of its own (DESIGN §3.5). A net in process's inner nets
 /// have windows as a remote net's do.
@@ -529,6 +547,7 @@ impl InnerWindows {
 pub(crate) fn build(app: &mut App) {
     app.init_resource::<SidePanel>()
         .init_resource::<InnerWindows>()
+        .init_resource::<OpensWindows>()
         .init_resource::<Hovered>()
         .init_resource::<PaneSlots>()
         .init_resource::<OuterNotes>()
@@ -813,7 +832,7 @@ pub(crate) fn fetch_panel_token(panel: Res<SidePanel>, mut remote: ResMut<Remote
 /// Peeks into the net of the token selected on the canvas that the
 /// inspector chose, the first by default, at whatever level the canvas is:
 /// one `get_state {nested_id, token_limit: 0}`, asked again only when that
-/// net's version has moved past the answer's ([`RemoteNet::peek`]).
+/// net's marking stamp has moved past the answer's ([`RemoteNet::peek`]).
 pub(crate) fn peek_selected(
     selection: Res<Selection>,
     panel: Res<SidePanel>,

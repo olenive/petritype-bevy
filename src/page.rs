@@ -159,8 +159,8 @@ pub fn theme_name(theme: Theme) -> &'static str {
 pub struct PageFacts {
     /// The status text.
     pub status: String,
-    /// The marking version of the net shown.
-    pub marking_version: u64,
+    /// The marking stamp of the net shown.
+    pub marking_stamp: u64,
     /// Its generation, which a reset moves on.
     pub generation: u64,
     /// Whether it runs.
@@ -180,7 +180,7 @@ impl PageFacts {
     pub fn none(status: &str) -> PageFacts {
         PageFacts {
             status: status.to_string(),
-            marking_version: 0,
+            marking_stamp: 0,
             generation: 0,
             running: false,
             places: 0,
@@ -201,7 +201,7 @@ impl PageFacts {
     ) -> PageFacts {
         PageFacts {
             status: remote.status(),
-            marking_version: remote.marking_version(),
+            marking_stamp: remote.marking_stamp(),
             generation: remote.generation(),
             running: remote.running(),
             places: index.places.len(),
@@ -211,11 +211,13 @@ impl PageFacts {
         }
     }
 
-    /// The facts as one line of JSON, the keys in `snake_case`.
+    /// The facts as one line of JSON, the keys in `snake_case` as the
+    /// page's contract names them (`web/EMBEDDING.md`): the marking stamp is
+    /// its `marking_version`.
     pub fn to_json(&self) -> String {
         json!({
             "status": self.status,
-            "marking_version": self.marking_version,
+            "marking_version": self.marking_stamp,
             "generation": self.generation,
             "running": self.running,
             "places": self.places,
@@ -649,14 +651,14 @@ mod tests {
             #[test]
             fn page_facts_to_json_is_single_line_with_exact_eight_keys(
                 status in tricky_string(),
-                (marking_version, generation, frames) in (any::<u64>(), any::<u64>(), any::<u64>()),
+                (marking_stamp, generation, frames) in (any::<u64>(), any::<u64>(), any::<u64>()),
                 places in 0usize..=1_000_000,
                 (running, read_only) in (any::<bool>(), any::<bool>()),
                 theme in theme_strategy(),
             ) {
                 let facts = PageFacts {
                     status: status.clone(),
-                    marking_version,
+                    marking_stamp,
                     generation,
                     running,
                     places,
@@ -673,7 +675,7 @@ mod tests {
                 prop_assert_eq!(obj.get("status").and_then(Value::as_str), Some(status.as_str()));
                 prop_assert_eq!(
                     obj.get("marking_version").and_then(Value::as_u64),
-                    Some(marking_version)
+                    Some(marking_stamp)
                 );
                 prop_assert_eq!(
                     obj.get("generation").and_then(Value::as_u64),

@@ -3,10 +3,12 @@
 //! A [`Net`](petritype::Net) goes in as a resource and comes out as entities:
 //! one per place, transition, arc and token, laid out in ranks the way
 //! Graphviz `dot` would. Systems launch firings when a [`RunMode`] asks for
-//! them, their bodies running off the main thread, land what has returned,
-//! drain the event log and apply the changes to those entities, and animate tokens travelling along the
-//! drawn arcs from place to transition to place. The event log is what
-//! makes this cheap: a frame costs O(changes), never O(state).
+//! them, their transition functions running off the main thread (an async
+//! function as a task of the executor the program gave its net, else of
+//! Bevy's task pool), land what has returned, drain the event log and
+//! apply the changes to those entities, and animate tokens travelling
+//! along the drawn arcs from place to transition to place. The event log
+//! is what makes this cheap: a frame costs O(changes), never O(state).
 //!
 //! ```no_run
 //! use bevy::prelude::*;
@@ -80,7 +82,7 @@
 //!   goes through [`NetView::local`], and anything only a remote one can
 //!   through [`NetView::remote`].
 //! - [`RemoteNet`] is a net in another process, reached through the shared
-//!   protocol, version 3, and is inserted instead of [`NetRes`]. A runtime
+//!   protocol, version 4, and is inserted instead of [`NetRes`]. A runtime
 //!   that reports another version is refused over every transport, and the
 //!   status line says which version it speaks and which this viewer needs.
 //!   [`RemoteNet::connect`] takes a [`Transport`] and the net to load; the
@@ -98,8 +100,9 @@
 //!   command line. [`RemoteNet::attach`] reaches a net inside a program
 //!   that is already running and hosts it with `petritype-runner`'s
 //!   `HostServer`, over a [`TcpTransport`]: there is no `describe` or
-//!   `load`, the program fires its own net and answers reads only, and the
-//!   view is made [`ViewMode::ReadOnly`]. [`ScriptedTransport`] plays the
+//!   `load`, the program fires its own net and answers reads only, so the
+//!   app makes the view [`ViewMode::ReadOnly`], as the `remote` example
+//!   does. [`ScriptedTransport`] plays the
 //!   process in a test. With
 //!   the `http` feature, `RemoteNet::connect_http` reaches a net already
 //!   loaded on a petritype-server worker over `HttpTransport`: requests
@@ -148,22 +151,22 @@
 //!   [`RemoteNet::open_subnet`], [`OpenSubnetWindow`]), at any depth; a
 //!   change of a port told by either net shows in both views. The same for
 //!   a net in process and a remote one, whose notifications give the new
-//!   version of each net a change of a port moves, so that neither view
+//!   marking stamp of each net a change of a port moves, so that neither view
 //!   reads its state again.
 //! - A place's outline follows the libraries' Graphviz drawings
 //!   ([`PlaceLine`]): a port, a place its own net marks, is dotted in every
 //!   view of that net, the loaded net, a token's net and a subnet alike, and
 //!   the other places of a net declared exposed are dashed, in process and over
 //!   a connection. An input arc on a place of nets may name the
-//!   places its body changes in its tokens' nets ([`ArcSummary::Input`]'s
-//!   `reaches`). The arc is drawn as any arc; the place that holds the nets
-//!   has a cell for each place so named, drawn as a port in a box is, its
-//!   name beside it ([`ReachCellView`], where [`Layout::reach_cell`] puts
-//!   it; a port's cells in its box have none), and each
-//!   entry an arrow from the transition into its cell for what the body
-//!   puts and one out of it for what the body removes ([`ReachArrow`]). The
-//!   inspector names the places, each with what the body removes there
-//!   where its entry states it.
+//!   places its transition function changes in its tokens' nets
+//!   ([`ArcSummary::Input`]'s `reaches`). The arc is drawn as any arc; the
+//!   place that holds the nets has a cell for each place so named, drawn as
+//!   a port in a box is, its name beside it ([`ReachCellView`], where
+//!   [`Layout::reach_cell`] puts it; a port's cells in its box have none),
+//!   and each entry an arrow from the transition into its cell for what the
+//!   function puts and one out of it for what the function removes
+//!   ([`ReachArrow`]). The inspector names the places, each with what the
+//!   function removes there where its entry states it.
 //! - A place's limits are read from either source, though not drawn: its
 //!   capacity, minimum and holding ([`PlaceSummary`]), an output arc's
 //!   number and the arc it passes on ([`ArcSummary::Output`]), whether an
@@ -183,8 +186,14 @@
 //!   one row each with its digit key and a widget by kind. A press names the
 //!   control and carries the value ([`NetEvents::press`]): the net runs it,
 //!   in process or over the wire, and an answer of `nothing` or an error
-//!   ([`PressAnswer`]) is a note on the status line
-//!   ([`OuterNotes::press_note`]). The viewer never executes a control.
+//!   ([`PressAnswer`]) is said on a line of its own under the status line,
+//!   until the next press ([`ViewerLog::refusal`]). The viewer never
+//!   executes a control.
+//! - [`ViewerLog`] keeps what the viewer has to tell beside what the nets
+//!   do, headless too: the session's refusals with every reason, the
+//!   connection's changes and the viewer's own warnings ([`LogLine`]), as
+//!   [`LogSettings`] has it, the oldest dropped first past its size. The
+//!   log window shows it ([`LogWindow`]), and [`SaveLog`] writes it.
 //! - Tokens may carry keys ([`NetView::keys`], [`PlaceSummary`]'s `keys`,
 //!   each a [`KeySummary`] with its kind and whether a token may lack it),
 //!   and the [`TokenFilter`] draws only the tokens of the shown places whose
@@ -200,6 +209,10 @@
 //!   the process, and with [`TokenFilter::projected`] the connection is
 //!   projected through the filter ([`RemoteNet::project`]): the process no
 //!   longer tells of the hidden tokens, and the counts stay true.
+//! - A transition's binding function is a [`BindingSummary`], a row of its
+//!   box and of the inspector; each arc it decides ([`InputArc`]'s `chosen`)
+//!   has a double outline round the number or square at its place, one of a
+//!   single token having neither.
 //! - [`ThumbnailPlugin`] keeps the activity of the nets shown, headless
 //!   too: [`Activities`] holds a [`NetActivity`] for the net the canvas
 //!   shows and one for each inner view open beside it, each the
@@ -421,16 +434,22 @@
 #![forbid(unsafe_code)]
 
 mod abandoned;
+#[cfg(test)]
+mod activate_tests;
 mod activity_window;
 mod arcs;
 #[cfg(test)]
 mod batch_tests;
+#[cfg(test)]
+mod binding_tests;
 mod camera;
 mod clock;
 mod clock_rate;
 mod controls;
 mod convert;
 mod dividers;
+#[cfg(test)]
+mod failing_key_tests;
 mod filter;
 mod filter_bar;
 mod groups;
@@ -442,6 +461,8 @@ mod inspector;
 mod key_sheet;
 mod legend;
 mod local_views;
+mod log_window;
+mod marked;
 mod mirror;
 pub mod page;
 mod pane;
@@ -455,6 +476,7 @@ mod render;
 mod reset;
 mod route;
 mod run;
+mod said;
 mod selection;
 mod speed;
 mod theme;
@@ -465,6 +487,7 @@ mod timed_tests;
 #[cfg(test)]
 mod tries_tests;
 mod view;
+mod viewer_log;
 mod waiting;
 
 #[cfg(test)]
@@ -514,13 +537,13 @@ pub use pane_render::{
 pub use petritype_layout::{
     ArrowEnd, Bounds, Direction, GhostSide, Ghosting, GroupBox, Layout, LayoutNode, LayoutPlace,
     LayoutTransition, MergedArrow, PlaceKind, Placement, Point, PortCircle, SubnetBox,
-    TOKEN_CAPACITY,
+    TOKENS_DRAWN,
 };
 pub use reader::{
-    AbandonedFiring, ArcSummary, Capacity, ControlInfo, Epoch, FilterSummary, FiringLimits,
+    AbandonedFiring, ArcSummary, BindingSummary, ControlInfo, Epoch, FilterSummary, FiringLimits,
     GuardSummary, HeldBackSummary, HoldingSummary, InnerNet, KeySummary, LeftBehindSummary,
     LimitPlace, LimitSummary, NetEvents, NetReader, NetView, PlaceSummary, PressAnswer,
-    PressStatus, PrioritySummary, ReachSummary, RoomReservedSummary, TieBreakSummary,
+    PressStatus, PrioritySummary, ReachSummary, RoomReservedSummary, ThreadLimit, TieBreakSummary,
     TransitionSummary,
 };
 pub use redraw::{DrawOnChange, DrawOnChangePlugin, EASED_FRAME, Redraw, SLOW_FRAME};
@@ -535,6 +558,7 @@ pub use remote::{
 };
 // A process to spawn and a socket to open: neither exists in a browser.
 pub use clock_rate::ClockRatePanel;
+pub use log_window::LogWindow;
 #[cfg(not(target_arch = "wasm32"))]
 pub use remote::{ChildTransport, TcpTransport};
 pub use render::{ARC_LAYER, ArcCamera, ArcGizmos, HeldCount, HoldersLit, RenderPlugin};
@@ -556,6 +580,9 @@ pub use view::{
     PlaceFlash, PlaceLine, PlaceState, PlaceView, ReachArrow, ReachCellView, SubnetFlash,
     TokenFill, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
     ViewFilter, ViewIndex,
+};
+pub use viewer_log::{
+    LOG_BYTES, LogKind, LogLine, LogSettings, MOST_LOG_BYTES, SaveLog, ViewerLog,
 };
 
 /// Mirror a net and draw it: [`MirrorPlugin`], [`ThumbnailPlugin`] and

@@ -1,14 +1,15 @@
-// 10: a net busy in a transition body. The stand-in's hook, `POST /busy`,
-// makes the next relayed routes answer as the control plane answers while
-// the net runs a body that does not end: `503 net_busy`, the request not
-// sent, or `504 timeout`, the request taken and going on. Neither is a
-// failure: the viewer keeps what it has, says the net is busy, asks for an
-// owed state no sooner than five seconds after each refusal, or at once
-// when an event of the net ends the busy time (any but a `heartbeat`, which
-// the stand-in does not send), and sends no step again. A step pressed
-// while a step the hook answered `timeout` is still in progress is refused
-// `409` by the stand-in, as by the control plane, with no `reason`: no word
-// of the net, so the busy time and every read owed stay as they were.
+// 10: a net busy in a transition function. The stand-in's hook,
+// `POST /busy`, makes the next relayed routes answer as the control plane
+// answers while the net runs a transition function that does not end:
+// `503 net_busy`, the request not sent, or `504 timeout`, the request taken
+// and going on. Neither is a failure: the viewer keeps what it has, says
+// the net is busy, asks for an owed state no sooner than five seconds after
+// each refusal, or at once when an event of the net ends the busy time (any
+// but a `heartbeat`, which the stand-in does not send), and sends no step
+// again. A step pressed while a step the hook answered `timeout` is still
+// in progress is refused `409` by the stand-in, as by the control plane,
+// with no `reason`: no word of the net, so the busy time and every read
+// owed stay as they were.
 
 const { readDrawing } = require("../lib/drawing.js");
 const { colourStats } = require("../lib/png.js");
@@ -128,13 +129,13 @@ test("10. a step a busy net did not answer is not sent again, what it does arriv
   await page.keyboard.press("ArrowRight");
   await viewer.untilStatus("live, the net is busy", 5000);
   await expect
-    .poll(async () => (await standIn.state()).marking_version, { timeout: 10000 })
-    .toBeGreaterThan(before.marking_version);
+    .poll(async () => (await standIn.state()).marking_stamp, { timeout: 10000 })
+    .toBeGreaterThan(before.marking_stamp);
   const stepped = await standIn.state();
   // The viewer follows it from the stream, and the event ends the words.
   await expect
     .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
-    .toBe(stepped.marking_version);
+    .toBe(stepped.marking_stamp);
   await viewer.untilStatus("live");
   await wait(2000);
   const timedOut = viewer.requested(mark, stepAsk).map((ask) => ask.status ?? null);
@@ -145,7 +146,7 @@ test("10. a step a busy net did not answer is not sent again, what it does arriv
   const again = viewer.netMark();
   await page.keyboard.press("ArrowRight");
   await viewer.untilStatus("live, the net is busy", 5000);
-  expect((await standIn.state()).marking_version).toBe(stepped.marking_version);
+  expect((await standIn.state()).marking_stamp).toBe(stepped.marking_stamp);
   await page.keyboard.press("ArrowRight");
   await expect
     .poll(() => viewer.requested(again, stepAsk).map((ask) => ask.status ?? null), { timeout: 10000 })
@@ -154,11 +155,11 @@ test("10. a step a busy net did not answer is not sent again, what it does arriv
   const final = await standIn.state();
   await expect
     .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
-    .toBe(final.marking_version);
+    .toBe(final.marking_stamp);
   keep("busy-step", browserName, {
-    before: before.marking_version,
-    stepped: stepped.marking_version,
-    final: final.marking_version,
+    before: before.marking_stamp,
+    stepped: stepped.marking_stamp,
+    final: final.marking_stamp,
     timedOut,
     steps: viewer.requested(again, stepAsk).map((ask) => ask.status ?? null),
   });
@@ -200,7 +201,7 @@ test("10. an event of the net ends the busy time, and the state it owes is asked
   const state = await standIn.state();
   await expect
     .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
-    .toBe(state.marking_version);
+    .toBe(state.marking_stamp);
   keep("busy-event", browserName, {
     asks: asks.map((ask) => ({ at: ask.at, answeredAt: ask.answeredAt, status: ask.status })),
     steppedAt,
@@ -253,14 +254,14 @@ test("10. a step refused 409 while another step is in progress is no word of the
 
   // The step lands, its events end the busy time, and the viewer is live.
   await expect
-    .poll(async () => (await standIn.state()).marking_version, { timeout: 10000 })
-    .toBeGreaterThan(before.marking_version);
+    .poll(async () => (await standIn.state()).marking_stamp, { timeout: 10000 })
+    .toBeGreaterThan(before.marking_stamp);
   await viewer.untilStatus("live", 10000);
   await wait(1500);
   const state = await standIn.state();
   await expect
     .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
-    .toBe(state.marking_version);
+    .toBe(state.marking_stamp);
 
   const times = await page.evaluate(() => window.__testPage.statusTimes.slice());
   const spans = [];

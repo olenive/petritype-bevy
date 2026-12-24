@@ -8,17 +8,18 @@
 //! the local machine's (`tests/mirror.rs`) wherever the protocol allows.
 //! A `fire` or `step` is answered at launch (protocol §6.3): the scripts
 //! write a request's `launched` before its answer, and a landing after it
-//! unless the body ended within the request. The last ones run the Rust
-//! runner's state machine in process to the end of the conformance net.
-//! After every update the token entities must be the mirror's tokens.
+//! unless the transition function ended within the request. The last ones
+//! run the Rust runner's state machine in process to the end of the
+//! conformance net. After every update the token entities must be the
+//! mirror's tokens.
 
 mod common;
 
 use common::*;
 use petritype::control::{Action, Value as ControlValue};
 use petritype_bevy::{
-    Capacity, FiringStats, Layout, LayoutRes, NetEvents, PlaceState, PlaceView, PressAnswer,
-    PressStatus, ResetNet, RunMode, Stepper, ToBevy, TokenValue, Tween, ViewMode,
+    FiringStats, Layout, LayoutRes, NetEvents, PlaceState, PlaceView, PressAnswer, PressStatus,
+    ResetNet, RunMode, Stepper, ThreadLimit, ToBevy, TokenValue, Tween, ViewMode,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -115,22 +116,22 @@ fn run_until(
 /// The answer to a `fire` or `step`, written at launch (protocol §6.3):
 /// the firings of Sort it launched, by id, none of them ended yet; none
 /// when nothing could launch.
-fn launch_answer(firings: &[u64], version: u64) -> Value {
+fn launch_answer(firings: &[u64], stamp: u64) -> Value {
     let firings: Vec<Value> = firings
         .iter()
         .map(|firing| json!({"firing": firing, "transition": "Sort"}))
         .collect();
-    json!({"firings": firings, "marking_version": version, "running": false})
+    json!({"firings": firings, "marking_stamp": stamp, "running": false, "running_stamp": 0})
 }
 
 /// The answer to a `fire` whose firing of Sort, `firing`, ended within the
-/// request, as an inline body's does: landed, with what its `landed`
-/// produced, parcel `taken` passed on as `made`, at `version`.
-fn landed_answer(firing: u64, made: u64, taken: u64, version: u64) -> Value {
-    let produced = sort_landed(version, firing, made, taken)["produced"].clone();
+/// request, as an inline transition function's does: landed, with what its
+/// `landed` produced, parcel `taken` passed on as `made`, at `stamp`.
+fn landed_answer(firing: u64, made: u64, taken: u64, stamp: u64) -> Value {
+    let produced = sort_landed(stamp, firing, made, taken)["produced"].clone();
     json!({"firings": [{"firing": firing, "transition": "Sort", "status": "landed",
                         "produced": produced}],
-           "marking_version": version, "running": false})
+           "marking_stamp": stamp, "running": false, "running_stamp": 0})
 }
 
 // ----- Fire, Step and Repeat Fire --------------------------------------------------------
@@ -215,8 +216,8 @@ fn a_token_taken_in_flight_keeps_to_the_arrows() {
             "firing": 2,
             "transition": "Stage",
             "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Sorting", "id": "8", "does": "take"}],
-            "marking_version": 3,
-            "running": false,
+            "marking_stamp": 3,
+            "running": false, "running_stamp": 0,
         }),
     );
     notify(
@@ -228,8 +229,8 @@ fn a_token_taken_in_flight_keeps_to_the_arrows() {
             "produced": [{"arc": "parcel", "place": "Staging Area", "id": "9",
                           "label": parcel(1), "fill": "#4f8fd9"}],
             "duration_ms": 1.0,
-            "marking_version": 4,
-            "running": false,
+            "marking_stamp": 4,
+            "running": false, "running_stamp": 0,
         }),
     );
     update(&mut app);
@@ -284,9 +285,10 @@ fn a_landing_told_after_its_launch_sends_its_tokens_out_at_once() {
     );
 }
 
-/// A Python-shaped Fire whose body, on a thread, returns before the viewer
-/// reads a line: the launch, the answer written at it, and the landing come
-/// in one frame. The firing plays in, then out, and is never drawn running.
+/// A Python-shaped Fire whose transition function, on a thread, returns
+/// before the viewer reads a line: the launch, the answer written at it,
+/// and the landing come in one frame. The firing plays in, then out, and is
+/// never drawn running.
 #[test]
 fn a_python_fire_plays_in_then_out_and_never_runs() {
     let (mut app, handle) = live_python();
@@ -341,7 +343,7 @@ fn a_python_fire_plays_in_then_out_and_never_runs() {
             FirePhase::Settling(SORT),
             FirePhase::Ready,
         ],
-        "a firing landed in the frame of its launch never shows its body running"
+        "a firing landed in the frame of its launch never shows its transition function running"
     );
     assert!(held_while_absorbing >= 5, "the input took its time");
     assert!(moved_after, "then the output travelled");
@@ -355,10 +357,11 @@ fn a_python_fire_plays_in_then_out_and_never_runs() {
     assert!(take_requests(&handle).is_empty(), "no second fire");
 }
 
-/// An inline body holds the runner, which reads nothing until it lands
-/// (protocol §6.3): the net process says nothing for a while, then writes
-/// the launch, the landing and the answer, which carries the firing's end,
-/// in one go. The Fire is still followed, and never drawn running.
+/// An inline transition function holds the runner, which reads nothing
+/// until it lands (protocol §6.3): the net process says nothing for a
+/// while, then writes the launch, the landing and the answer, which carries
+/// the firing's end, in one go. The Fire is still followed, and never drawn
+/// running.
 #[test]
 fn a_fire_answered_frames_later_with_its_notifications_is_still_followed() {
     let (mut app, handle) = live_python();
@@ -370,7 +373,7 @@ fn a_fire_answered_frames_later_with_its_notifications_is_still_followed() {
         assert_eq!(
             fire_phase(&app),
             FirePhase::Requested,
-            "waiting on the body"
+            "waiting on the transition function"
         );
     }
 
@@ -441,7 +444,7 @@ fn a_fire_that_only_reserved_follows_nothing_and_repeat_fire_goes_on() {
         &handle,
         &id,
         json!({"firings": [], "reserved": [{"firing": 1, "transition": "Sort"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(fire_phase(&app), FirePhase::Ready, "nothing followed");
@@ -463,8 +466,8 @@ fn a_fire_that_only_reserved_follows_nothing_and_repeat_fire_goes_on() {
 }
 
 /// A Rust-shaped Fire: the launch and the answer written at it, then the
-/// landing frames later, once the body returns. Absorbed, drawn running
-/// until the landing, then settled.
+/// landing frames later, once the transition function returns. Absorbed,
+/// drawn running until the landing, then settled.
 #[test]
 fn a_rust_shaped_fire_absorbs_runs_and_settles() {
     let (mut app, handle) = live_python();
@@ -494,7 +497,7 @@ fn a_rust_shaped_fire_absorbs_runs_and_settles() {
     assert_eq!(count_departing(&mut app), 0, "absorbed");
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Running);
 
-    // The body runs until the net process says it landed.
+    // The transition function runs until the net process says it landed.
     for _ in 0..5 {
         update(&mut app);
     }
@@ -506,7 +509,7 @@ fn a_rust_shaped_fire_absorbs_runs_and_settles() {
         json!({"firing": 1, "transition": "Sort",
                "produced": [{"arc": "parcel", "place": "Sorting", "id": "8",
                              "label": "Parcel { id: 1 }"}],
-               "duration_ms": 0.5, "marking_version": 2, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     run_until(&mut app, 30, &mut seen, |app| {
         fire_phase(app) == FirePhase::Ready
@@ -557,14 +560,14 @@ fn a_fire_ends_only_with_the_landing_of_its_own_firing() {
         "the other landing did not end the Fire's firing"
     );
 
-    // And another while its body runs.
+    // And another while its transition function runs.
     sort_fires(&handle, 4, 3, 3, 10);
     for _ in 0..5 {
         update(&mut app);
         assert_eq!(
             fire_phase(&app),
             FirePhase::Running(SORT),
-            "the Fire's body still runs"
+            "the Fire's transition function still runs"
         );
     }
     assert!(read(&mut app, |view| view.is_in_flight(SORT)));
@@ -660,14 +663,14 @@ fn a_step_sends_step_and_follows_every_firing_it_launched_until_each_has_landed(
         "launched",
         json!({"firing": 2, "transition": "Stage",
                "launched_at": "2026-12-08T10:00:00.000Z", "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Sorting", "id": "8", "does": "take"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     respond(
         &handle,
         &id,
         json!({"firings": [{"firing": 1, "transition": "Sort"},
                            {"firing": 2, "transition": "Stage"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     let mut seen = vec![phase(&app)];
     let mut absorbing = 0;
@@ -702,18 +705,23 @@ fn a_step_sends_step_and_follows_every_firing_it_launched_until_each_has_landed(
     );
     assert!(absorbing > 0);
 
-    // Stage's body returns first: Sort's still runs, and the Step goes on.
+    // Stage's transition function returns first: Sort's still runs, and the
+    // Step goes on.
     notify(
         &handle,
         "landed",
         json!({"firing": 2, "transition": "Stage",
                "produced": [{"arc": "parcel", "place": "Staging Area", "id": "9",
                              "label": parcel(8)}],
-               "duration_ms": 0.5, "marking_version": 3, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     for _ in 0..5 {
         update(&mut app);
-        assert_eq!(phase(&app), FiringPhase::Running, "Sort's body still runs");
+        assert_eq!(
+            phase(&app),
+            FiringPhase::Running,
+            "Sort's transition function still runs"
+        );
         assert_eq!(followed(&app), [SORT, STAGE]);
     }
     assert_eq!(tokens_of(&mut app, STAGING), [token(9)]);
@@ -760,8 +768,9 @@ struct FailureSeen {
 }
 
 /// Repeat Fire's firing of Sort, taking parcel 3 from the middle of
-/// Receiving, its body on a thread, told `failed` of `kind` once it is
-/// drawn running; and what the canvas showed until the Fire was over.
+/// Receiving, its transition function on a thread, told `failed` of `kind`
+/// once it is drawn running; and what the canvas showed until the Fire was
+/// over.
 fn fail_the_firing_repeat_fire_follows(kind: &str, error: &str) -> FailureSeen {
     let (mut app, handle) = live_python();
     pace(
@@ -792,7 +801,7 @@ fn fail_the_firing_repeat_fire_follows(kind: &str, error: &str) -> FailureSeen {
         "failed",
         json!({"firing": 1, "transition": "Sort", "kind": kind, "error": error,
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "3"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     let mut flashed = false;
     let mut path = Vec::new();
@@ -836,29 +845,37 @@ fn assert_drawn_going_back(seen: &FailureSeen) {
 /// A failed Fire flashes, its token taken from the middle of its place is
 /// drawn going back to where it stood, and the failure stops Repeat Fire,
 /// as it stops a running net: the net would choose the same firing again.
+/// The transition function, the placement function and a function the net
+/// is given failing are alike in this.
 #[test]
 fn a_failed_fire_flashes_puts_the_tokens_back_and_stops_repeat_fire() {
-    let mut seen = fail_the_firing_repeat_fire_follows("body", "boom");
-    assert!(
-        seen.phases.contains(&FirePhase::Settling(SORT)),
-        "{:?}",
-        seen.phases
-    );
-    assert!(seen.flashed, "the failure flashes");
-    assert_drawn_going_back(&seen);
-    assert_eq!(
-        tokens_of(&mut seen.app, RECEIVING),
-        (1..=7).map(token).collect::<Vec<_>>(),
-        "the tokens are back, where they stood"
-    );
-    for _ in 0..5 {
-        update(&mut seen.app);
+    for kind in ["transition_function", "placement_function", "net_function"] {
+        let mut seen = fail_the_firing_repeat_fire_follows(kind, "boom");
+        assert!(
+            seen.phases.contains(&FirePhase::Settling(SORT)),
+            "{kind}: {:?}",
+            seen.phases
+        );
+        assert!(seen.flashed, "{kind}: the failure flashes");
+        assert_drawn_going_back(&seen);
+        assert_eq!(
+            tokens_of(&mut seen.app, RECEIVING),
+            (1..=7).map(token).collect::<Vec<_>>(),
+            "{kind}: the tokens are back, where they stood"
+        );
+        for _ in 0..5 {
+            update(&mut seen.app);
+        }
+        assert_eq!(
+            mode(&seen.app),
+            RunMode::Idle,
+            "{kind}: the failure stopped it"
+        );
+        assert!(
+            take_requests(&seen.handle).is_empty(),
+            "{kind}: and no fire followed"
+        );
     }
-    assert_eq!(mode(&seen.app), RunMode::Idle, "the failure stopped it");
-    assert!(
-        take_requests(&seen.handle).is_empty(),
-        "and no fire followed"
-    );
 }
 
 /// A firing cancelled, as a reset or a load made elsewhere tells it before
@@ -903,9 +920,10 @@ struct InThenBack {
 
 /// Repeat Fire's firing of Sort, taking parcel 3 from the middle of
 /// Receiving, told `failed` of `kind` with its launch, ended within the
-/// request as a body that fails at once does. While its disc is on its way
-/// in, the parcel waits unseen at Sort to come back, Sort is not drawn
-/// failed, the inspector keeps no failure and Repeat Fire is still on.
+/// request as a transition function that fails at once does. While its disc
+/// is on its way in, the parcel waits unseen at Sort to come back, Sort is
+/// not drawn failed, the inspector keeps no failure and Repeat Fire is
+/// still on.
 fn fail_at_launch_the_firing_repeat_fire_follows(kind: &str, error: &str) -> InThenBack {
     let (mut app, handle) = live_python();
     pace(
@@ -943,14 +961,14 @@ fn fail_at_launch_the_firing_repeat_fire_follows(kind: &str, error: &str) -> InT
         "failed",
         json!({"firing": 1, "transition": "Sort", "kind": kind, "error": error,
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "3"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     respond(
         &handle,
         &id,
         json!({"firings": [{"firing": 1, "transition": "Sort", "status": "failed",
                             "kind": kind, "error": error}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     let mut phases = vec![FirePhase::Requested];
     update(&mut app);
@@ -1009,10 +1027,10 @@ fn fail_at_launch_the_firing_repeat_fire_follows(kind: &str, error: &str) -> InT
     }
 }
 
-/// A Fire whose body fails at once, while its token is still on its way
-/// in, is drawn in, then back: the token goes on in to Sort, and only once
-/// it is in does Sort flash, the inspector keep the failure and Repeat Fire
-/// stop; then the token travels back to where it stood.
+/// A Fire whose transition function fails at once, while its token is still
+/// on its way in, is drawn in, then back: the token goes on in to Sort, and
+/// only once it is in does Sort flash, the inspector keep the failure and
+/// Repeat Fire stop; then the token travels back to where it stood.
 #[test]
 fn a_fire_failing_at_once_is_drawn_in_then_back_and_marked_once_its_token_is_in() {
     let InThenBack {
@@ -1020,7 +1038,7 @@ fn a_fire_failing_at_once_is_drawn_in_then_back_and_marked_once_its_token_is_in(
         going_in,
         kept,
         mode: in_mode,
-    } = fail_at_launch_the_firing_repeat_fire_follows("body", "boom");
+    } = fail_at_launch_the_firing_repeat_fire_follows("transition_function", "boom");
     assert!(going_in >= 4, "it took its move to get in: {going_in}");
     assert!(seen.flashed, "in: Sort flashes");
     assert_eq!(kept.as_deref(), Some("boom"), "the inspector keeps it then");
@@ -1058,9 +1076,9 @@ fn a_firing_cancelled_at_once_is_drawn_in_then_back_unflashed() {
     one_request(&seen.handle, "fire");
 }
 
-/// A move in of 300 ms and a body that fails 100 ms into it: the token
-/// keeps its own move and reaches Sort when that move ends, Sort flashes
-/// in that frame and not before, and the token then travels back.
+/// A move in of 300 ms and a transition function that fails 100 ms into it:
+/// the token keeps its own move and reaches Sort when that move ends, Sort
+/// flashes in that frame and not before, and the token then travels back.
 #[test]
 fn a_failure_told_part_way_through_the_move_in_shows_when_the_move_ends() {
     let (mut app, handle) = live_python();
@@ -1086,9 +1104,9 @@ fn a_failure_told_part_way_through_the_move_in_shows_when_the_move_ends() {
     notify(
         &handle,
         "failed",
-        json!({"firing": 1, "transition": "Sort", "kind": "body", "error": "boom",
+        json!({"firing": 1, "transition": "Sort", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "3"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     let mut frames = 0;
     while let Some(tween) = {
@@ -1135,6 +1153,120 @@ fn an_error_answering_fire_goes_idle() {
     assert!(take_requests(&handle).is_empty());
 }
 
+/// What a key that failed is named by, beside `code: "key_failed"`.
+fn failed_key() -> Value {
+    json!({"key": "zone", "place": "Receiving", "token": "3"})
+}
+
+/// Answers `id` with an error of `code`, a key's failure with its `data`.
+fn respond_failed(handle: &ScriptedHandle, id: &str, code: &str) {
+    let mut error = json!({"code": code, "message": "it went wrong after the launch"});
+    if code == "key_failed" {
+        error["data"] = failed_key();
+    }
+    handle.push(json!({"id": id, "error": error}).to_string());
+}
+
+/// An answer that is an error may come after what was asked was done
+/// (protocol §3): a key that failed, the net's own code after a launch, or
+/// anything else after the change. The stepper follows the firing the lines
+/// told to its landing, though the answer names none, and Repeat Fire stops;
+/// after a refusal, which launched nothing, a firing told meanwhile is
+/// another viewer's, and is not followed.
+#[test]
+fn a_firing_launched_before_an_error_is_followed_to_its_landing() {
+    for code in [
+        "key_failed",
+        "net_function_failed",
+        "internal",
+        "not_enabled",
+    ] {
+        let follows = code != "not_enabled";
+        let (mut app, handle) = live_python();
+        pace(&mut app, Duration::from_secs(1), Duration::from_millis(100));
+        set_mode(&mut app, RunMode::RepeatFire);
+        update(&mut app);
+        let (id, _) = one_request(&handle, "fire");
+        notify(&handle, "launched", sort_launched(1, 1, 1));
+        respond_failed(&handle, &id, code);
+        update(&mut app);
+        assert_eq!(mode(&app), RunMode::Idle, "{code}");
+        update(&mut app);
+        update(&mut app);
+        let expected = if follows {
+            FirePhase::Absorbing(SORT)
+        } else {
+            FirePhase::Ready
+        };
+        assert_eq!(fire_phase(&app), expected, "{code}");
+        notify(&handle, "landed", sort_landed(2, 1, 8, 1));
+        let mut seen = Vec::new();
+        run_until(&mut app, 60, &mut seen, |app| {
+            fire_phase(app) == FirePhase::Ready
+        });
+        assert_eq!(
+            seen.contains(&FirePhase::Settling(SORT)),
+            follows,
+            "{code}: {seen:?}"
+        );
+        assert_eq!(mode(&app), RunMode::Idle, "{code}");
+        assert!(take_requests(&handle).is_empty(), "{code}: nothing more");
+    }
+}
+
+/// An error after which nothing was told launched leaves the controls free.
+#[test]
+fn an_error_with_no_launch_told_leaves_the_stepper_ready() {
+    let (mut app, handle) = live_python();
+    request_step(&mut app);
+    update(&mut app);
+    let (id, _) = one_request(&handle, "step");
+    respond_failed(&handle, &id, "net_function_failed");
+    let mut seen = Vec::new();
+    run_until(&mut app, 4, &mut seen, |app| {
+        fire_phase(app) == FirePhase::Ready
+    });
+    request_fire(&mut app);
+    update(&mut app);
+    one_request(&handle, "fire");
+}
+
+/// A `start` answered with an error after it was made leaves the net
+/// running: Activate stays on until the stop, which a run may put after
+/// answers and lines of its own, each saying `running: true`.
+#[test]
+fn a_start_that_failed_and_left_the_net_running_keeps_activate_until_the_stop() {
+    let (mut app, handle) = live_python();
+    set_mode(&mut app, RunMode::Activate);
+    update(&mut app);
+    let (id, _) = one_request(&handle, "start");
+    let mut launched = sort_launched(1, 1, 1);
+    launched["running"] = json!(true);
+    launched["running_stamp"] = json!(1);
+    notify(&handle, "launched", launched);
+    respond_failed(&handle, &id, "internal");
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(mode(&app), RunMode::Activate, "the net runs");
+    let mut landed = sort_landed(2, 1, 8, 1);
+    landed["running"] = json!(true);
+    landed["running_stamp"] = json!(1);
+    notify(&handle, "landed", landed);
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(mode(&app), RunMode::Activate, "before the stop");
+    notify(
+        &handle,
+        "execution_stopped",
+        json!({"reason": "key_failed", "error_type": "KeyRefused", "message": "no zone",
+               "data": failed_key(), "marking_stamp": 2, "running": false, "running_stamp": 2}),
+    );
+    update(&mut app);
+    update(&mut app);
+    assert_eq!(mode(&app), RunMode::Idle);
+    assert!(take_requests(&handle).is_empty(), "nothing to stop");
+}
+
 #[test]
 fn a_step_before_the_connection_is_live_sends_nothing() {
     let (mut app, handle) = scripted(Some("parcel-distribution"));
@@ -1147,12 +1279,13 @@ fn a_step_before_the_connection_is_live_sends_nothing() {
     assert_eq!(fire_phase(&app), FirePhase::Ready);
 }
 
-// ----- the capacity in threads ---------------------------------------------------------
+// ----- the thread limit ----------------------------------------------------------------
 
-/// The conformance net on a capacity of one thread, Stage's body taking
-/// half of one (`per_thread` 2, auto-concurrency 2), read as Sort fired
-/// twice and Stage launched on both parcels (firings 3 and 4): Stage's two
-/// bodies fill the thread, and Sort, firable, waits for a thread.
+/// The conformance net on a thread limit of one, Stage's transition
+/// function taking half of one (`per_thread` 2, auto-concurrency 2), read
+/// as Sort fired twice and Stage launched on both parcels (firings 3 and
+/// 4): Stage's two calls fill the thread, and Sort, firable, waits for a
+/// thread.
 fn sort_waiting_for_a_thread() -> Value {
     let counts = |launched: u64, landed: u64| json!({"reserved": launched, "launched": launched, "landed": landed, "failed": 0});
     let mut state = python_state_with(1, 6, 3..=7, 5);
@@ -1170,15 +1303,15 @@ fn sort_waiting_for_a_thread() -> Value {
         "counts": counts(2, 0)});
     state["progress"] = json!({"counts": counts(4, 2), "last_landed": "Sort",
                                "last_progress_at": "2026-12-08T10:00:00Z"});
-    state["capacity"] = json!({"threads": 1, "in_use": [[2, 2]]});
+    state["threads"] = json!({"limit": 1, "in_use": [[2, 2]]});
     state
 }
 
-/// An `enabled` at `version` with `transitions`' entries and the capacity
-/// of one thread with `in_use` in use.
-fn enabled_with(version: u64, transitions: Value, in_use: Value) -> Value {
-    json!({"transitions": transitions, "capacity": {"threads": 1, "in_use": in_use},
-           "marking_version": version, "running": false})
+/// An `enabled` at `stamp` with `transitions`' entries and the thread
+/// limit of one with `in_use` in use.
+fn enabled_with(stamp: u64, transitions: Value, in_use: Value) -> Value {
+    json!({"transitions": transitions, "threads": {"limit": 1, "in_use": in_use},
+           "marking_stamp": stamp, "running": false, "running_stamp": 0})
 }
 
 /// An `enabled` entry: enabled at degree 1 and firable, waiting for a
@@ -1189,20 +1322,20 @@ fn entry(firable: bool, waiting_for_thread: bool) -> Value {
 }
 
 /// Stage's landing of `firing`: parcel `from` into Staging Area as `made`.
-fn stage_landed(version: u64, firing: u64, made: u64, from: u64) -> Value {
+fn stage_landed(stamp: u64, firing: u64, made: u64, from: u64) -> Value {
     json!({"firing": firing, "transition": "Stage",
            "produced": [{"arc": "parcel", "place": "Staging Area", "id": made.to_string(),
                          "label": parcel(from)}],
-           "duration_ms": 0.5, "marking_version": version, "running": false})
+           "duration_ms": 0.5, "marking_stamp": stamp, "running": false, "running_stamp": 0})
 }
 
 /// A transition the wire says waits for a thread, first in the state and
 /// then by an `enabled` entry, is drawn waiting, waiting for a thread and
-/// not for a token, while firable. The capacity is read from the state and
-/// from each `enabled` that carries it, one whose `transitions` is empty
-/// among them.
+/// not for a token, while firable. The thread limit and the threads in use
+/// are read from the state's `threads` and from each `enabled` that carries
+/// them, one whose `transitions` is empty among them.
 #[test]
-fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read() {
+fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_thread_limit_is_read() {
     let (mut app, handle) = scripted(Some("parcel-distribution"));
     connect(
         &mut app,
@@ -1211,7 +1344,7 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
         python_load(1),
         sort_waiting_for_a_thread(),
     );
-    let capacity = |app: &mut App| read(app, |view| view.capacity());
+    let threads = |app: &mut App| read(app, |view| view.thread_limit());
     let waits = |app: &mut App| {
         read(app, |view| {
             (
@@ -1225,10 +1358,10 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Waiting);
     assert_eq!(waits(&mut app), (true, false), "for a thread, not a token");
     assert_eq!(read(&mut app, |view| view.firable()), [SORT]);
-    assert_eq!(capacity(&mut app), Some(Capacity::new(1, vec![(2, 2)])));
+    assert_eq!(threads(&mut app), Some(ThreadLimit::new(1, vec![(2, 2)])));
 
-    // One of Stage's bodies returns: half the thread is free, which Sort's
-    // body does not fit. No entry changed, so `transitions` is empty.
+    // One of Stage's calls returns: half the thread is free, which Sort's
+    // function does not fit. No entry changed, so `transitions` is empty.
     notify(&handle, "landed", stage_landed(7, 3, 10, 1));
     notify(
         &handle,
@@ -1236,7 +1369,7 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
         enabled_with(7, json!({}), json!([[2, 1]])),
     );
     update(&mut app);
-    assert_eq!(capacity(&mut app), Some(Capacity::new(1, vec![(2, 1)])));
+    assert_eq!(threads(&mut app), Some(ThreadLimit::new(1, vec![(2, 1)])));
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Waiting);
     assert_eq!(waits(&mut app), (true, false));
 
@@ -1252,19 +1385,19 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
         ),
     );
     update(&mut app);
-    assert_eq!(capacity(&mut app), Some(Capacity::new(1, Vec::new())));
+    assert_eq!(threads(&mut app), Some(ThreadLimit::new(1, Vec::new())));
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Enabled);
     assert_eq!(waits(&mut app), (false, false));
 
-    // Another viewer launches Dispatch Truck, whose body takes the thread:
-    // an `enabled` entry says Sort waits again.
+    // Another viewer launches Dispatch Truck, whose transition function
+    // takes the thread: an `enabled` entry says Sort waits again.
     notify(
         &handle,
         "launched",
         json!({"firing": 5, "transition": "Dispatch Truck",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcels", "place": "Staging Area", "id": "10", "does": "take"},
                           {"arc": "parcels", "place": "Staging Area", "id": "11", "does": "take"}],
-               "marking_version": 9, "running": false}),
+               "marking_stamp": 9, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
@@ -1276,7 +1409,7 @@ fn a_transition_waiting_for_a_thread_is_drawn_waiting_and_the_capacity_is_read()
         ),
     );
     update(&mut app);
-    assert_eq!(capacity(&mut app), Some(Capacity::new(1, vec![(1, 1)])));
+    assert_eq!(threads(&mut app), Some(ThreadLimit::new(1, vec![(1, 1)])));
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Waiting);
     assert_eq!(waits(&mut app), (true, false));
     assert_eq!(
@@ -1344,7 +1477,8 @@ fn a_press_of_a_control_that_fires_is_answered_at_launch_or_refused_with_the_rea
         &handle,
         &id,
         json!({"status": "pressed", "firings": [{"firing": 1, "transition": "Sort"}],
-               "marking_version": 1}),
+               "running": false, "running_stamp": 0,
+               "marking_stamp": 1}),
     );
     update(&mut app);
     assert_eq!(
@@ -1472,19 +1606,20 @@ fn a_read_only_connection_refuses_to_send_what_changes_the_net_whoever_asks_and_
 #[test]
 fn activate_sends_start_and_stop_and_follows_the_process() {
     let (mut app, handle) = live_python();
-    let started = json!({"status": "started", "marking_version": 0, "running": true});
-    let stopped = json!({"status": "stopped", "marking_version": 0, "running": false});
+    // Each start and each end of a run changes `running` once.
+    let started = |stamp: u64| json!({"status": "started", "marking_stamp": 0, "running": true, "running_stamp": stamp});
+    let stopped = |stamp: u64| json!({"status": "stopped", "marking_stamp": 0, "running": false, "running_stamp": stamp});
 
     // The process runs to quiescence and stops on its own.
     set_mode(&mut app, RunMode::Activate);
     update(&mut app);
     let (id, params) = one_request(&handle, "start");
     assert_eq!(params, json!({}));
-    respond(&handle, &id, started.clone());
+    respond(&handle, &id, started(1));
     notify(
         &handle,
         "execution_stopped",
-        json!({"reason": "no_enabled_transitions", "marking_version": 0, "running": false}),
+        json!({"reason": "no_enabled_transitions", "marking_stamp": 0, "running": false, "running_stamp": 2}),
     );
     update(&mut app);
     assert_eq!(mode(&app), RunMode::Idle);
@@ -1495,22 +1630,23 @@ fn activate_sends_start_and_stop_and_follows_the_process() {
     set_mode(&mut app, RunMode::Activate);
     update(&mut app);
     let (id, _) = one_request(&handle, "start");
-    respond(&handle, &id, started.clone());
+    respond(&handle, &id, started(3));
     set_mode(&mut app, RunMode::Idle);
     update(&mut app);
     let (id, _) = one_request(&handle, "stop");
-    respond(&handle, &id, stopped.clone());
+    respond(&handle, &id, stopped(4));
     update(&mut app);
 
     // A "24/7" net idles and keeps running.
     set_mode(&mut app, RunMode::Activate);
     update(&mut app);
     let (id, _) = one_request(&handle, "start");
-    respond(&handle, &id, started);
+    respond(&handle, &id, started(5));
     notify(
         &handle,
         "idle",
-        json!({"idle_since": "2026-10-04T10:00:00Z", "marking_version": 0, "running": true}),
+        json!({"idle_since": "2026-10-04T10:00:00Z", "marking_stamp": 0,
+               "running": true, "running_stamp": 5}),
     );
     update(&mut app);
     update(&mut app);
@@ -1519,7 +1655,7 @@ fn activate_sends_start_and_stop_and_follows_the_process() {
     set_mode(&mut app, RunMode::Idle);
     update(&mut app);
     let (id, _) = one_request(&handle, "stop");
-    respond(&handle, &id, stopped);
+    respond(&handle, &id, stopped(6));
     update(&mut app);
     assert!(!remote(&app).running());
 
@@ -1598,17 +1734,17 @@ fn reset_sends_reset_while_live_and_the_reload_rebuilds_the_view() {
         json!({"firing": 2, "transition": "Sort", "kind": "cancelled",
                "error": "cancelled by a reset",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "2"}],
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": 0, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     respond(
         &handle,
         &id,
-        json!({"status": "reset", "generation": 2, "marking_version": 0}),
+        json!({"status": "reset", "generation": 2, "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_state");
@@ -1669,7 +1805,7 @@ fn the_selected_token_is_fetched_once_per_generation() {
         &handle,
         &id,
         json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
-               "kind": "json", "value": value}),
+               "marking_stamp": 0, "running": false, "running_stamp": 0, "kind": "json", "value": value}),
     );
     update(&mut app);
     assert_eq!(
@@ -1687,7 +1823,7 @@ fn the_selected_token_is_fetched_once_per_generation() {
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": 0, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_state");
@@ -1703,13 +1839,61 @@ fn the_selected_token_is_fetched_once_per_generation() {
         &handle,
         &id,
         json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
-               "kind": "text", "text": "Parcel(id=1, deferrals=0)"}),
+               "marking_stamp": 0, "running": false, "running_stamp": 0, "kind": "text", "text": "Parcel(id=1, deferrals=0)"}),
     );
     update(&mut app);
     assert_eq!(
         remote(&app).token_value(token(1)),
         Some(&TokenValue::Text("Parcel(id=1, deferrals=0)".into()))
     );
+}
+
+/// A `mutated` of the selected token: the value read before it is
+/// forgotten in the frame it is heard, and the selection reads the token
+/// again, so the inspector never shows the old value as current.
+#[test]
+fn the_selected_tokens_value_is_read_again_after_it_is_changed_in_place() {
+    let (mut app, handle) = live_python();
+    *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+        place: RECEIVING,
+        token: token(1),
+    };
+    let parcel = |deferrals: u64| {
+        json!({"id": "1", "place": "Receiving", "type_name": "Parcel",
+               "marking_stamp": 0, "running": false, "running_stamp": 0, "kind": "json",
+               "value": {"id": 1, "deferrals": deferrals}})
+    };
+    update(&mut app);
+    let (id, _) = one_request(&handle, "get_token");
+    respond(&handle, &id, parcel(0));
+    update(&mut app);
+    assert_eq!(
+        remote(&app).token_value(token(1)),
+        Some(&TokenValue::Json(json!({"id": 1, "deferrals": 0})))
+    );
+
+    // A caller defers parcel 1, replacing it in place.
+    notify(
+        &handle,
+        "mutated",
+        json!({"place": "Receiving", "id": "1", "label": "Parcel(id=1, deferrals=1)",
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
+    );
+    update(&mut app);
+    assert_eq!(
+        remote(&app).token_value(token(1)),
+        None,
+        "the value from before the change is not kept"
+    );
+    let (id, params) = one_request(&handle, "get_token");
+    assert_eq!(params, json!({"id": "1"}), "asked again");
+    respond(&handle, &id, parcel(1));
+    update(&mut app);
+    assert_eq!(
+        remote(&app).token_value(token(1)),
+        Some(&TokenValue::Json(json!({"id": 1, "deferrals": 1})))
+    );
+    assert!(take_requests(&handle).is_empty(), "asked once");
 }
 
 #[test]
@@ -1735,14 +1919,15 @@ fn a_failed_get_token_is_not_asked_again_in_the_generation() {
 // ----- revision --------------------------------------------------------------------
 
 #[test]
-fn the_revision_moves_with_what_the_version_does_not_say() {
+fn the_revision_moves_with_what_the_stamp_does_not_say() {
     let (mut app, handle) = live_python();
     let before = revision(&app);
 
     notify(
         &handle,
         "heartbeat",
-        json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0, "marking_version": 0, "running": false}),
+        json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0, "marking_stamp": 0,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let after_heartbeat = revision(&app);
@@ -1762,7 +1947,8 @@ fn the_revision_moves_with_what_the_version_does_not_say() {
     respond(
         &handle,
         &id,
-        json!({"id": "8", "place": "Sorting", "type_name": "Parcel", "kind": "json",
+        json!({"id": "8", "place": "Sorting", "type_name": "Parcel",
+               "marking_stamp": 0, "running": false, "running_stamp": 0, "kind": "json",
                "value": {"id": 1}}),
     );
     update(&mut app);
@@ -1772,7 +1958,8 @@ fn the_revision_moves_with_what_the_version_does_not_say() {
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 1, "reason": "resync", "marking_version": 2, "running": false}),
+        json!({"generation": 1, "reason": "resync", "marking_stamp": 2,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(phase(&app), Phase::Syncing);
@@ -1915,7 +2102,7 @@ fn activate_runs_the_rust_runner_to_the_end() {
 // ----- what the wire tells of a firing -------------------------------------------
 
 /// A heartbeat whose counts disagree with the mirror's, written at its
-/// version, of a net with no net inside it, has the state read again; one
+/// stamp, of a net with no net inside it, has the state read again; one
 /// that agrees reads nothing.
 #[test]
 fn a_heartbeat_that_disagrees_with_the_mirror_reads_the_state_again() {
@@ -1924,7 +2111,8 @@ fn a_heartbeat_that_disagrees_with_the_mirror_reads_the_state_again() {
     notify(
         &handle,
         "heartbeat",
-        json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0, "marking_version": 0, "running": false}),
+        json!({"reserved": 0, "in_flight": 0, "between_tries": 0, "abandoned": 0, "marking_stamp": 0,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(take_requests(&handle).is_empty(), "it agrees");
@@ -1934,11 +2122,108 @@ fn a_heartbeat_that_disagrees_with_the_mirror_reads_the_state_again() {
         json!({"reserved": 0, "in_flight": 1, "between_tries": 0, "abandoned": 0,
                "longest": {"firing": 1, "transition": "Sort",
                            "launched_at": "2026-12-08T10:00:00.000Z"},
-               "marking_version": 0, "running": false}),
+               "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (_, params) = one_request(&handle, "get_state");
     assert_eq!(params.get("nested_id"), None, "the loaded net's");
+}
+
+/// A change the net refused is noted `refused`; one answered with an error
+/// after which it stands, or may, is noted `failed` (protocol §3).
+#[test]
+fn a_change_refused_and_one_that_failed_after_it_are_noted_apart() {
+    let (mut app, handle) = live_python();
+    take_requests(&handle);
+    let mut note = |method: &str, params: Value, code: &str| {
+        remote_mut(&mut app).request(method, params).expect("sent");
+        let (id, _) = one_request(&handle, method);
+        respond_failed(&handle, &id, code);
+        update(&mut app);
+        remote(&app).log().last().map(str::to_string)
+    };
+    let words = "it went wrong after the launch";
+    for (code, became) in [
+        ("key_failed", "failed"),
+        ("net_function_failed", "failed"),
+        ("internal", "failed"),
+        ("held_by_firing", "refused"),
+        ("thread_unavailable", "refused"),
+    ] {
+        assert_eq!(
+            note("inject", json!({"place": "Receiving", "token": 4}), code),
+            Some(format!("`inject` {became}: {code}: {words}")),
+        );
+    }
+    // A request that waited for its firings may be answered so after they
+    // launched, a later try refused a thread or an executor (protocol §6.3).
+    for code in ["thread_unavailable", "no_spawner"] {
+        assert_eq!(
+            note("launch", json!({"transition": "Sort", "wait": true}), code),
+            Some(format!("`launch` failed: {code}: {words}")),
+        );
+    }
+}
+
+/// A reset's lines before its `reloaded` may be more than a `failed`
+/// (protocol §6.3): the switch of a transition whose firing it ended, an
+/// `enabled` and a key's failure, all of a net at rest; and a due try may be
+/// told after a run has stopped. Neither upsets what is drawn.
+#[test]
+fn what_comes_before_a_reload_and_after_a_stop_is_read_as_any_line() {
+    let (mut app, handle) = live_python();
+    let at = |mut params: Value, stamp: u64, running: bool, running_stamp: u64| {
+        params["marking_stamp"] = json!(stamp);
+        params["running"] = json!(running);
+        params["running_stamp"] = json!(running_stamp);
+        params
+    };
+    let mut launched = sort_launched(1, 1, 1);
+    launched["running"] = json!(true);
+    launched["running_stamp"] = json!(1);
+    notify(&handle, "launched", launched);
+    let tried = json!({"firing": 1, "transition": "Sort", "try_number": 1,
+                       "kind": "transition_function", "error": "no zone",
+                       "next_try_at": "2026-12-08T10:00:01.000Z"});
+    notify(&handle, "try_failed", at(tried, 2, true, 1));
+    let stop = json!({"reason": "until_reached"});
+    notify(&handle, "execution_stopped", at(stop, 2, false, 2));
+    let again = json!({"firing": 1, "transition": "Sort", "try_number": 2,
+                       "launched_at": "2026-12-08T10:00:01.000Z"});
+    notify(&handle, "try_launched", at(again, 3, false, 2));
+    update(&mut app);
+    assert!(!remote(&app).running());
+    assert!(
+        read(&mut app, |view| view.is_in_flight(SORT)),
+        "a due try launches once the run has stopped"
+    );
+
+    let ended = json!({"firing": 1, "transition": "Sort", "kind": "timed_out", "error": "too slow",
+                       "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}]});
+    notify(&handle, "failed", at(ended, 4, false, 2));
+    let switched = json!({"transition": "Sort", "switched_on": false});
+    notify(&handle, "switched", at(switched, 5, false, 2));
+    let idle = json!({"enabling_degree": 0, "waiting_for_free_token": false, "firable": false,
+                      "waiting_for_thread": false});
+    let enabled = json!({"transitions": {"Sort": idle}});
+    notify(&handle, "enabled", at(enabled, 5, false, 2));
+    let key = json!({"data": failed_key(), "error_type": "KeyRefused", "message": "no zone"});
+    notify(&handle, "key_failed", at(key, 5, false, 2));
+    update(&mut app);
+    assert_eq!(phase(&app), Phase::Live, "no gap");
+    assert!(!read(&mut app, |view| view.is_switched_on(SORT)));
+    take_requests(&handle);
+    let reloaded = json!({"generation": 2, "reason": "reset"});
+    notify(&handle, "reloaded", at(reloaded, 5, false, 2));
+    update(&mut app);
+    let (id, _) = one_request(&handle, "get_state");
+    let mut state = python_state(2);
+    state["marking_stamp"] = json!(5);
+    state["running_stamp"] = json!(2);
+    respond(&handle, &id, state);
+    update(&mut app);
+    assert_eq!(phase(&app), Phase::Live);
+    assert!(read(&mut app, |view| view.is_switched_on(SORT)));
 }
 
 /// A change refused because a firing holds the net it was addressed into

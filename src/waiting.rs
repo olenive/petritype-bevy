@@ -1,8 +1,9 @@
 //! A transition that is enabled and not launching (DESIGN §3.18): drawn in
 //! one look between idle and lit ([`TransitionState::Waiting`]), whatever
 //! the reason, with the reason ([`WaitReason`]) on hover and in the
-//! inspector. What outranks one, whether its priority function or its
-//! timing failed, and when a timed one is due, is the library's answer,
+//! inspector. What outranks one, whether its guard, a filter, its priority
+//! function or its timing failed, and when a timed one is due, is the
+//! library's answer,
 //! never worked out here; only whether the clock's reading has reached that
 //! instant is.
 //!
@@ -14,6 +15,7 @@ use std::fmt;
 use petritype::{FiringId, TransitionId};
 
 use crate::clock::LaunchTime;
+use crate::marked::{Marked, Said, Told};
 use crate::reader::NetView;
 
 /// Why a transition that is enabled is not launching now, as the hover and
@@ -21,9 +23,9 @@ use crate::reader::NetView;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum WaitReason {
     /// A timed transition, enabled and not yet due by the net's clock:
-    /// `waits for the clock, due 06:30`, the library's words
-    /// ([`petritype::WAITS_FOR_CLOCK`]) and the instant as the viewer
-    /// writes one against `reading`, the clock's reading. Told before
+    /// `waits for the clock, due 06:30`, as the libraries say what a net
+    /// waits for, and the instant as the viewer writes one against
+    /// `reading`, the clock's reading. Told before
     /// outranked: what priority holds back once it is due is told then.
     Clock {
         /// The instant it is due.
@@ -39,8 +41,9 @@ pub(crate) enum WaitReason {
     /// Firable, and every token it fits is in use: `waiting for a free
     /// token`.
     FreeToken,
-    /// Firable, its tokens free, and its body does not fit the capacity in
-    /// threads until a body on a thread returns: `waiting for a thread`.
+    /// Firable, its tokens free, and its transition function does not fit
+    /// the thread limit until a function on a thread returns:
+    /// `waiting for a thread`.
     Thread,
     /// Its priority function failed, which makes it not firable and holds
     /// nothing back: `its priority function failed`. No wait: it is not
@@ -50,6 +53,11 @@ pub(crate) enum WaitReason {
     /// back, as a failed priority function does: `its timing failed`. No
     /// wait: it is not drawn waiting.
     TimingFailed,
+    /// Its guard or one of its filters failed as its enabling was worked
+    /// out, no binding found before it, which tells it not enabled and holds
+    /// nothing back: `its guard or a filter failed`. Said of a transition drawn idle, as a failed
+    /// priority function is.
+    EnablingFailed,
 }
 
 /// What holds a transition back by priority, as the library names it: the
@@ -66,13 +74,70 @@ pub(crate) struct Outranker {
     pub(crate) firing: Option<FiringId>,
 }
 
+/// What a net as a whole waits for, as its source answers it: the answer's
+/// words, for people, a runner's as they come and a net in process's with
+/// each net inside named as a runner names it; its fields, the same for
+/// either source, which the status line is composed from; and the instant
+/// it waits for on the clock. Nothing is read from the words.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NetWaits {
+    /// The words.
+    pub(crate) words: String,
+    /// The answer's fields, or `None` where they do not all read, and the
+    /// words are shown as they are.
+    pub(crate) told: Option<Told>,
+    /// The instant of a wait for the clock, or of the clock beside a
+    /// launch; `None` for any other.
+    pub(crate) at: Option<LaunchTime>,
+    /// Whether it is for something that has come due in a net a firing
+    /// holds, which is said whatever is in flight: that firing is, as often
+    /// as not.
+    pub(crate) held: bool,
+}
+
+impl NetWaits {
+    /// The library's answer of `net` ([`Net::waiting`](petritype::Net::waiting)),
+    /// its words as a runner sends them ([`waiting`](crate::said::waiting)).
+    pub(crate) fn of_local(net: &petritype::Net, waiting: &petritype::Waiting) -> Self {
+        let at = match waiting {
+            petritype::Waiting::Clock(clock) => Some(clock.at),
+            petritype::Waiting::Launch(launch) => launch.clock.as_ref().map(|clock| clock.at),
+            _ => None,
+        };
+        NetWaits {
+            words: crate::said::waiting(net, waiting),
+            told: Told::of_local(net, waiting),
+            at,
+            held: matches!(waiting, petritype::Waiting::Clock(clock) if clock.holder.is_some()),
+        }
+    }
+
+    /// What the status line says of it, `reading` the net's clock's
+    /// reading: `waiting: ` and the line composed from its fields, cut
+    /// after `chars` characters, with the words on the hover; or the words
+    /// as they are, cut so too, where its fields do not all read.
+    pub(crate) fn said(&self, reading: LaunchTime, chars: usize) -> Said {
+        let lead = "waiting: ";
+        match &self.told {
+            Some(told) => Said {
+                line: Marked::of_plain(lead).then(told.line(reading).cut(chars)),
+                sentence: Some(format!("{lead}{}", self.words)),
+                full: None,
+            },
+            None => Said::as_is(format!(
+                "{lead}{}",
+                crate::controls::truncate(&self.words, chars)
+            )),
+        }
+    }
+}
+
 impl fmt::Display for WaitReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WaitReason::Clock { due, reading } => write!(
                 f,
-                "{}, {}",
-                petritype::WAITS_FOR_CLOCK,
+                "waits for the clock, {}",
                 crate::clock::due_words(*due, *reading)
             ),
             WaitReason::Outranked(Some(by)) => match by.firing {
@@ -90,6 +155,7 @@ impl fmt::Display for WaitReason {
             WaitReason::Thread => f.write_str("waiting for a thread"),
             WaitReason::PriorityFailed => f.write_str("its priority function failed"),
             WaitReason::TimingFailed => f.write_str("its timing failed"),
+            WaitReason::EnablingFailed => f.write_str("its guard or a filter failed"),
         }
     }
 }
@@ -104,7 +170,7 @@ pub(crate) struct Ready {
     /// one that is not firable is outranked, as the library says, unless
     /// its priority function failed; one that is firable waits for a free
     /// token while every token it fits is in use, or for a thread while its
-    /// body does not fit the capacity in threads.
+    /// transition function does not fit the thread limit.
     pub(crate) waiting: HashMap<TransitionId, WaitReason>,
     /// The enabled transitions whose priority function failed: not
     /// firable, and no wait.
@@ -112,6 +178,10 @@ pub(crate) struct Ready {
     /// The enabled transitions whose timing failed: not firable, and no
     /// wait.
     pub(crate) timing_failed: HashSet<TransitionId>,
+    /// The transitions whose guard or a filter failed as their enabling
+    /// was worked out: not enabled where no binding was found before it,
+    /// and else enabled as for the bindings found.
+    pub(crate) enabling_failed: HashSet<TransitionId>,
 }
 
 impl Ready {
@@ -146,7 +216,7 @@ impl Ready {
                 }
             } else if net.is_waiting_for_free_token(transition) {
                 waiting.insert(transition, WaitReason::FreeToken);
-            } else if net.is_waiting_for_thread(transition) {
+            } else if net.is_waiting_for_thread_at(transition, now) {
                 waiting.insert(transition, WaitReason::Thread);
             }
         }
@@ -155,6 +225,7 @@ impl Ready {
             waiting,
             priority_failed,
             timing_failed,
+            enabling_failed: net.enabling_failures().into_iter().collect(),
         }
     }
 }
@@ -163,13 +234,21 @@ impl Ready {
 /// it is not: what the hover and the inspector say of it.
 pub(crate) fn reason(net: &NetView, transition: TransitionId) -> Option<WaitReason> {
     let mut ready = Ready::of(net);
+    // A guard or a filter that failed once a binding was found leaves the
+    // transition enabled (protocol §5.2): what it waits for goes first.
+    if let Some(why) = ready.waiting.remove(&transition) {
+        return Some(why);
+    }
+    if ready.enabling_failed.contains(&transition) {
+        return Some(WaitReason::EnablingFailed);
+    }
     if ready.priority_failed.contains(&transition) {
         return Some(WaitReason::PriorityFailed);
     }
     if ready.timing_failed.contains(&transition) {
         return Some(WaitReason::TimingFailed);
     }
-    ready.waiting.remove(&transition)
+    None
 }
 
 #[cfg(test)]
@@ -192,14 +271,15 @@ mod tests {
             .collect()
     }
 
-    /// A firable transition whose body does not fit the capacity in
-    /// threads, its tokens free, is drawn waiting, and waits for a thread,
-    /// as the library says; the capacity, the cap and what is in use, is
-    /// read as the inspector shows it. Once the body on the thread has
+    /// A firable transition whose function does not fit the thread limit,
+    /// its tokens free, is drawn waiting, and waits for a thread, as the
+    /// library says; the thread limit and what of it is in use are read as
+    /// the inspector shows them. Once the function on the thread has
     /// landed, it is lit again.
     #[test]
-    fn a_transition_whose_body_does_not_fit_the_capacity_waits_for_a_thread() {
-        // Hold's body waits at the gate, on the one thread of the capacity.
+    fn a_transition_whose_function_does_not_fit_the_thread_limit_waits_for_a_thread() {
+        // Hold's transition function waits at the gate, on the one thread
+        // the thread limit allows.
         let gate = crate::gate::Gate::default();
         let holding = gate.clone();
         let mut b = NetBuilder::new();
@@ -245,13 +325,13 @@ mod tests {
             reason(&view, other).map(|why| why.to_string()).as_deref(),
             Some("waiting for a thread")
         );
-        let capacity = view.capacity().expect("a net in process says it");
-        assert_eq!(capacity, crate::reader::Capacity::new(1, vec![(1, 1)]));
+        let threads = view.thread_limit().expect("a net in process says it");
+        assert_eq!(threads, crate::reader::ThreadLimit::new(1, vec![(1, 1)]));
         assert_eq!(
-            crate::inspector::capacity_rows(&capacity),
+            crate::inspector::thread_limit_rows(&threads),
             [
                 "threads: 1 of 1 in use",
-                "bodies on threads: 1 at 1 per thread"
+                "functions on threads: 1 at 1 per thread"
             ]
         );
 
@@ -263,7 +343,7 @@ mod tests {
         assert!(ready.waiting.is_empty(), "{:?}", ready.waiting);
         assert!(ready.firable.contains(&other));
         assert_eq!(
-            crate::inspector::capacity_rows(&view.capacity().expect("said")),
+            crate::inspector::thread_limit_rows(&view.thread_limit().expect("said")),
             ["threads: 0 of 1 in use"]
         );
     }
@@ -411,8 +491,8 @@ mod tests {
             )
             .id();
         let mut net = b.build().expect("the net builds");
-        // In flight until a call of the net lands it, its body returned or
-        // not.
+        // In flight until a call of the net lands it, its function returned
+        // or not.
         net.fire(look).expect("Look launches").expect("named");
         let view = NetView::of_local(&net);
         assert!(view.is_waiting_for_free_token(change));
@@ -469,6 +549,57 @@ mod tests {
         );
     }
 
+    /// A transition whose guard fails as its enabling is worked out is not
+    /// enabled, as the library tells it, and holds nothing back: drawn idle
+    /// as one whose priority function failed is, and saying that its guard
+    /// or a filter failed, in a net in process. The panic goes no further
+    /// than the library's status.
+    #[test]
+    fn a_transition_whose_guard_fails_is_idle_and_says_so() {
+        use petritype::Guard;
+        let mut b = NetBuilder::new();
+        let odd = b.place::<u32>("Odd");
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(odd, [7]);
+        b.seed(jobs, [1]);
+        let broken = b
+            .transition(
+                "Broken",
+                (TakeArc::new(odd).named("odd"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .guard(Guard::function("broken", ("odd",), |_: &u32| -> bool {
+                panic!("the guard fails")
+            }))
+            .id();
+        let work = b
+            .transition(
+                "Work",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        let net = b.build().expect("the net builds");
+        let view = NetView::of_local(&net);
+        assert_eq!(view.enabling_failures(), [broken]);
+        assert_eq!(view.enabled(), [work], "not enabled");
+        let ready = Ready::of(&view);
+        assert!(ready.waiting.is_empty(), "{:?}", ready.waiting);
+        assert_eq!(ready.enabling_failed, HashSet::from([broken]));
+        assert_eq!(
+            states(&view, &ready, &[broken, work]),
+            [TransitionState::Idle, TransitionState::Enabled]
+        );
+        assert_eq!(reason(&view, broken), Some(WaitReason::EnablingFailed));
+        assert_eq!(reason(&view, work), None);
+        assert_eq!(
+            crate::controls::state_line(TransitionState::Idle, Some(&WaitReason::EnablingFailed)),
+            "its guard or a filter failed"
+        );
+    }
+
     /// The hover and the inspector say a waiting transition's state as why
     /// it waits, and any other state by its name.
     #[test]
@@ -507,7 +638,7 @@ mod tests {
             .iter()
             .zip(declared)
             .map(|(name, priority)| {
-                json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+                json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
                        "auto_concurrency": 1, "per_thread": 1, "priority": priority})
             })
             .collect();
@@ -538,15 +669,15 @@ mod tests {
             .map(|(name, state)| (name.to_string(), state))
             .collect();
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "roll-call", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "roll-call", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {"places": places, "transitions": transitions, "arcs": arcs,
                          "tie_break": "first_declared"},
             "transitions": told,
             "marking": {"places": marking},
             "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                          "last_landed": null, "last_progress_at": null},
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -627,8 +758,8 @@ mod tests {
             ]
         );
 
-        // A firable transition whose body does not fit the capacity in
-        // threads, as the wire tells it.
+        // A firable transition whose function does not fit the thread
+        // limit, as the wire tells it.
         let mut for_a_thread = told(true, false, true, None);
         for_a_thread["waiting_for_thread"] = json!(true);
         let (drawn, said) = reasons(state(
@@ -683,5 +814,265 @@ mod tests {
             ],
             "held by a firing in flight"
         );
+    }
+
+    /// On a runner a transition whose guard or a filter failed says so as
+    /// the wire tells it, `enabling_failed`, and is drawn idle as one whose
+    /// priority function failed is: by the state, and by each `enabled`
+    /// that names it, one that leaves it out ending it.
+    #[test]
+    fn on_a_runner_a_transition_whose_guard_failed_says_so_while_the_wire_tells_it() {
+        use TransitionState::{Enabled, Idle};
+        let mut failed = told(false, false, false, None);
+        failed["enabling_failed"] = json!(true);
+        let (mut remote, handle) = live_on(state(
+            [json!(0.0), json!(0.0), json!(0.0)],
+            [
+                told(true, false, true, None),
+                failed,
+                told(false, false, false, None),
+            ],
+        ));
+        let rush = TransitionId::new(1);
+        let reasons = |remote: &crate::remote::RemoteNet| {
+            let view = NetView::of_remote(remote);
+            let ready = Ready::of(&view);
+            (
+                view.enabling_failures().contains(&rush),
+                states(&view, &ready, &[rush])[0],
+                reason(&view, rush).map(|why| why.to_string()),
+            )
+        };
+        let failing = (true, Idle, Some("its guard or a filter failed".to_string()));
+        assert_eq!(reasons(&remote), failing, "the state's");
+        let tell = |entry: Value, version: u64| {
+            handle.push(
+                json!({"method": "enabled", "params": {"transitions": {"Rush": entry},
+                                                        "marking_stamp": version,
+                                                        "running": false, "running_stamp": 0}})
+                .to_string(),
+            );
+        };
+        tell(
+            json!({"enabling_degree": 1, "waiting_for_free_token": false, "firable": true,
+                   "waiting_for_thread": false}),
+            4,
+        );
+        remote.pump();
+        assert_eq!(reasons(&remote), (false, Enabled, None), "left out");
+        tell(
+            json!({"enabling_degree": 0, "waiting_for_free_token": false, "firable": false,
+                   "waiting_for_thread": false, "enabling_failed": true}),
+            5,
+        );
+        remote.pump();
+        assert_eq!(reasons(&remote), failing, "told again");
+        // Failed once a binding was found: enabled as for that binding, lit
+        // where it is firable and waiting as any where it is outranked.
+        let mut found = json!({"enabling_degree": 1, "waiting_for_free_token": false,
+                               "firable": true, "waiting_for_thread": false,
+                               "enabling_failed": true});
+        tell(found.clone(), 5);
+        remote.pump();
+        assert_eq!(reasons(&remote).1, Enabled, "lit");
+        assert!(NetView::of_remote(&remote).enabled().contains(&rush));
+        found["firable"] = json!(false);
+        found["outranked_by"] = json!({"transition": "Dismiss", "priority": 1.0});
+        tell(found, 5);
+        remote.pump();
+        let outranked = Some("outranked by Dismiss (priority 1)".to_string());
+        assert_eq!(
+            reasons(&remote),
+            (true, TransitionState::Waiting, outranked),
+            "it waits for what outranks it"
+        );
+    }
+
+    /// A transition whose guard fails, served by the Rust runner's state
+    /// machine, is said as the same net in process says it.
+    #[test]
+    fn the_rust_runner_tells_a_guard_that_failed_as_a_net_in_process_does() {
+        use crate::remote::testing::live_carrying;
+        use petritype::Guard;
+        fn broken() -> petritype::Net {
+            let mut b = NetBuilder::new();
+            let odd = b.place::<u32>("Odd");
+            b.seed(odd, [7]);
+            b.transition(
+                "Broken",
+                (TakeArc::new(odd).named("odd"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .guard(Guard::function("broken", ("odd",), |_: &u32| -> bool {
+                panic!("the guard fails")
+            }));
+            b.build().expect("the net builds")
+        }
+        let entry =
+            petritype_runner::NetEntry::new("broken", |_: &petritype_runner::Params| Ok(broken()));
+        let remote = live_carrying(vec![entry], "broken");
+        let net = broken();
+        let broken_id = TransitionId::new(0);
+        let said = |view: &NetView| {
+            (
+                view.enabling_failures().contains(&broken_id),
+                view.enabled(),
+                reason(view, broken_id).map(|why| why.to_string()),
+            )
+        };
+        let local = said(&NetView::of_local(&net));
+        assert_eq!(
+            local,
+            (
+                true,
+                Vec::new(),
+                Some("its guard or a filter failed".to_string())
+            )
+        );
+        assert_eq!(said(&NetView::of_remote(&remote)), local, "the runner's");
+    }
+
+    /// The loaded net's `enabled` telling its `threads` alone, at `version`.
+    fn tell_threads(handle: &crate::remote::ScriptedHandle, threads: Value, version: u64) {
+        handle.push(
+            json!({"method": "enabled", "params": {"transitions": {}, "threads": threads,
+                                                    "marking_stamp": version,
+                                                    "running": false, "running_stamp": 0}})
+            .to_string(),
+        );
+    }
+
+    /// While the loaded net's `threads` says the system refuses a thread,
+    /// every firable transition whose function runs on a thread waits for
+    /// one, drawn waiting and said as one at the thread limit is, whatever
+    /// its own entry says; an inline function, and a transition that is
+    /// not firable, do not. A state says it, and the loaded net's `enabled`,
+    /// carrying `threads` alone, begins and ends it. The inspector says it
+    /// beside what is in use.
+    #[test]
+    fn while_the_system_refuses_a_thread_each_firable_function_on_one_waits() {
+        use TransitionState::{Enabled, Idle, Waiting};
+        let mut refusing = state(
+            [json!(0.0), json!(0.0), json!(0.0)],
+            [
+                told(true, false, true, None),
+                told(true, false, true, None),
+                told(false, false, false, None),
+            ],
+        );
+        refusing["topology"]["transitions"][1]["runs"] = json!("inline");
+        refusing["threads"] = json!({"limit": 4, "in_use": [[1, 1]], "refused": true});
+        let (mut remote, handle) = live_on(refusing);
+        let ids: Vec<TransitionId> = (0..3).map(TransitionId::new).collect();
+        let drawn = |remote: &crate::remote::RemoteNet| {
+            let view = NetView::of_remote(remote);
+            let ready = Ready::of(&view);
+            let said: Vec<Option<String>> = ids
+                .iter()
+                .map(|&id| reason(&view, id).map(|why| why.to_string()))
+                .collect();
+            (states(&view, &ready, &ids), said)
+        };
+        let thread = Some("waiting for a thread".to_string());
+        assert_eq!(
+            drawn(&remote),
+            (
+                vec![Waiting, Enabled, Idle],
+                vec![thread.clone(), None, None]
+            ),
+            "as the state says"
+        );
+        let threads = NetView::of_remote(&remote)
+            .thread_limit()
+            .expect("the state says");
+        assert_eq!(
+            crate::inspector::thread_limit_rows(&threads),
+            [
+                "threads: 1 of 4 in use",
+                "functions on threads: 1 at 1 per thread",
+                "the system refuses a thread"
+            ]
+        );
+
+        tell_threads(&handle, json!({"limit": 4, "in_use": []}), 3);
+        remote.pump();
+        assert_eq!(
+            drawn(&remote),
+            (vec![Enabled, Enabled, Idle], vec![None, None, None]),
+            "the refusal ended"
+        );
+        assert_eq!(
+            crate::inspector::thread_limit_rows(
+                &NetView::of_remote(&remote).thread_limit().expect("said")
+            ),
+            ["threads: 0 of 4 in use"]
+        );
+        tell_threads(
+            &handle,
+            json!({"limit": 4, "in_use": [], "refused": true}),
+            3,
+        );
+        remote.pump();
+        assert_eq!(
+            drawn(&remote),
+            (vec![Waiting, Enabled, Idle], vec![thread, None, None]),
+            "the refusal begun again"
+        );
+    }
+
+    /// A net inside the loaded one goes by the loaded net's word on the
+    /// system's refusal of a thread, its `enabled` included, since its own
+    /// entries are not told again when the refusal alone changes: its
+    /// firable `Sit`, on a thread, waits for one while the refusal holds,
+    /// and is lit once it ends, its state read once only.
+    #[test]
+    fn a_net_inside_waits_for_a_thread_while_the_loaded_net_says_one_is_refused() {
+        use crate::remote::testing::{CABIN, cabin, city, transition_state};
+        use petritype::{PlaceId, TokenId};
+        let (mut remote, handle) = live_on(city(1));
+        let view = remote
+            .open_inner(PlaceId::new(0), TokenId::new(1))
+            .expect("the cabin opens");
+        let mut inside = cabin(1);
+        inside["transitions"] = json!({"Sit": transition_state(1)});
+        assert_eq!(inside["nested_id"], json!(CABIN));
+        crate::remote::testing::answer(&handle, inside);
+        remote.pump();
+        let sit = TransitionId::new(0);
+        let drawn = |remote: &crate::remote::RemoteNet| {
+            let net = remote.inner_net_view(view).expect("the cabin's view");
+            let ready = Ready::of(&net);
+            let said = reason(&net, sit).map(|why| why.to_string());
+            (states(&net, &ready, &[sit])[0], said, net.enabled_key())
+        };
+        let (state, said, before) = drawn(&remote);
+        assert_eq!((state, said), (TransitionState::Enabled, None));
+
+        tell_threads(
+            &handle,
+            json!({"limit": 4, "in_use": [], "refused": true}),
+            3,
+        );
+        remote.pump();
+        let (state, said, refusing) = drawn(&remote);
+        assert_eq!(
+            (state, said.as_deref()),
+            (TransitionState::Waiting, Some("waiting for a thread"))
+        );
+        assert_ne!(refusing, before, "what is drawn is worked out again");
+        assert!(
+            remote
+                .inner_net_view(view)
+                .and_then(|net| net.thread_limit())
+                .is_some_and(|threads| threads.refused),
+            "the inspector of the cabin says it"
+        );
+
+        tell_threads(&handle, json!({"limit": 4, "in_use": []}), 3);
+        remote.pump();
+        let (state, said, _) = drawn(&remote);
+        assert_eq!((state, said), (TransitionState::Enabled, None));
+        assert!(handle.sent_requests().is_empty(), "nothing read again");
     }
 }

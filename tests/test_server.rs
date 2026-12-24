@@ -309,6 +309,13 @@ fn every_route() -> Vec<(&'static str, Value)> {
             "inject",
             json!({"place": "Posts", "port": "Inbox", "token": "Zed", "path": path}),
         ),
+        // A saved net, with what it was built with, goes as it was given.
+        (
+            "inject",
+            json!({"place": "Posts", "token": {
+                "template": "Post", "marking": {"Inbox": []}, "params": {"slots": 3},
+                "built_with": {"slots": 2}, "switched_on": {"Deliver": true}}}),
+        ),
         ("switch_on", json!({"transition": "Dispatch Truck"})),
         ("switch_off", json!({"transition": "Forge"})),
         ("press", json!({"control": "car", "value": "Taxi"})),
@@ -760,7 +767,7 @@ fn the_desktop_viewer_starts_and_stops_the_traffic_light() {
     });
     *app.world_mut().resource_mut::<RunMode>() = RunMode::Idle;
     wait_for(&mut app, "the light to stop", |app| !remote(app).running());
-    // One body may still be on its way home when `stop` is answered.
+    // One firing may still be on its way home when `stop` is answered.
     let mut last = read(&mut app, |view| view.counts().landed);
     for _ in 0..3 {
         std::thread::sleep(Duration::from_millis(150));
@@ -1136,6 +1143,64 @@ fn a_reconnect_resumes_from_its_cursor_and_the_first_connection_is_told_where_th
     assert!(!seen.contains("stream_gap"), "{seen}");
     assert!(!seen.contains(&format!("id: {seq}\n")), "{seen}");
     assert!(seen.contains(&format!("id: {}\n", seq + 1)), "{seen}");
+}
+
+/// Every event of the net says whether it runs with how often that has
+/// changed (protocol §4), in its data and on the envelope around it. A
+/// `stop` is told by its answer alone, and the heartbeat after it says the
+/// stamp that answer gave, and the loaded net's marking stamp though a net
+/// inside, whose own is another, was read last.
+#[test]
+fn every_event_carries_the_stamps_and_a_heartbeat_says_a_stop_the_stream_did_not() {
+    let stand_in = start_holding(Held::PostOffice, Duration::from_secs(3600));
+    let port = stand_in.ports().1;
+    let mut stream = open_stream(&stand_in, stand_in::WORKER_ID, &[bearer()]);
+    stream.read_until("stream_gap");
+    let ask = |method: &str, path: &str| {
+        let answer = exchange(port, method, &net_path(&stand_in, path), &[bearer()], "");
+        assert_eq!(answer.status, 200, "{answer:?}");
+        answer.json()
+    };
+    let runs = |answer: &Value| (answer["running"].clone(), answer["running_stamp"].clone());
+    let started = ask("POST", "/execution/start");
+    assert_eq!(runs(&started), (json!(true), json!(1)));
+    let stopped = ask("POST", "/execution/stop");
+    assert_eq!(runs(&stopped), (json!(false), json!(2)));
+    // At rest: a read lands what has returned.
+    let mut whole = Value::Null;
+    eventually("the firing's landing", || {
+        whole = ask("GET", "/execution/state");
+        whole["progress"]["counts"]["launched"] == whole["progress"]["counts"]["landed"]
+    });
+    let post = &whole["marking"]["places"]["Posts"]["tokens"][0]["nets"][0]["nested_id"];
+    let post = post.as_str().expect("the post's nested id");
+    let inside = ask("GET", &format!("/execution/state?nested_id={post}"));
+    assert_ne!(inside["marking_stamp"], whole["marking_stamp"]);
+
+    // Two heartbeats: the second is written after that read.
+    let mut seen = String::new();
+    for _ in 0..2 {
+        seen += &stream.read_until("\"kind\":\"heartbeat\"");
+        seen += &stream.read_until("\n\n");
+    }
+    let events: Vec<Value> = seen
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str(data).ok())
+        .filter(|event: &Value| event["scope"] == "net" && event["seq"] != 0)
+        .collect();
+    for event in &events {
+        for said in ["marking_stamp", "running", "running_stamp"] {
+            assert!(!event[said].is_null(), "{said}: {event}");
+            assert_eq!(event[said], event["data"][said], "{said}: {event}");
+        }
+    }
+    let beat = events
+        .iter()
+        .rfind(|event| event["kind"] == "heartbeat")
+        .expect("a heartbeat");
+    assert_eq!(runs(beat), runs(&stopped));
+    assert_eq!(beat["marking_stamp"], whole["marking_stamp"], "{beat}");
 }
 
 #[test]

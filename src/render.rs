@@ -12,12 +12,12 @@
 //! the arc declares ([`crate::arcs`]). A place that holds nets has a cell,
 //! drawn as a port in a box is and named beside it where the layout leaves
 //! room, for each place of its nets a reach names,
-//! and each reach entry an arrow into its cell for what the body puts and
-//! one out of it for what the body removes ([`ReachCellView`],
-//! [`ReachArrow`]). A place's outline is solid, dotted for a port of its
-//! own net, dashed for another place of a net declared exposed ([`PlaceLine`]);
-//! a group's frame is dotted. Every colour comes from the [`Theme`]'s
-//! palette.
+//! and each reach entry an arrow into its cell for what the transition
+//! function puts and one out of it for what the function removes
+//! ([`ReachCellView`], [`ReachArrow`]). A place's outline is solid, dotted
+//! for a port of its own net, dashed for another place of a net declared
+//! exposed ([`PlaceLine`]); a group's frame is dotted. Every colour comes
+//! from the [`Theme`]'s palette.
 //!
 //! Arcs are drawn under the nodes and their labels. Bevy draws 2D gizmos
 //! after everything else a camera draws, so the arcs are [`ArcGizmos`] on
@@ -41,7 +41,7 @@ use bevy::prelude::*;
 use bevy::sprite::Anchor;
 use petritype::style::Fill;
 use petritype::{Batch, PlaceId, TokenId};
-use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, Point, PortCircle, TOKEN_CAPACITY};
+use petritype_layout::{Direction, GroupBox, Layout, PlaceKind, Point, PortCircle, TOKENS_DRAWN};
 
 use crate::abandoned::{Abandoned, Within};
 use crate::arcs::{self, arc_colour, draw_arc, mark_visuals};
@@ -49,7 +49,7 @@ use crate::camera::CameraPlugin;
 use crate::controls;
 use crate::convert::ToBevy;
 use crate::dividers::DividerPlugin;
-use crate::filter::{HiddenTokens, count_label, count_text, guard_line, with_held};
+use crate::filter::{HiddenTokens, binding_label, count_label, count_text, guard_line, with_held};
 use crate::filter_bar::FilterBarPlugin;
 use crate::groups::{group_count, history_group_count};
 use crate::history_view::{self, HiddenForHistory, HistoryDisc, InFlightDisc, Motion};
@@ -61,8 +61,8 @@ use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{OuterFlash, Pane};
 use crate::pane_render::{PANE_ARC_LAYER, PaneCamera, PaneHover, PaneRenderPlugin};
 use crate::reader::{
-    Epoch, GuardSummary, HeldInPlace, HeldTally, NetReader, NetView, PrioritySummary,
-    TransitionSummary,
+    BindingSummary, Epoch, GuardSummary, HeldInPlace, HeldTally, NetReader, NetView,
+    PrioritySummary, TransitionSummary,
 };
 use crate::route::{self, Shape};
 use crate::selection::{BADGE_OUTLINE, Selection, badge_disc};
@@ -501,10 +501,10 @@ impl Plugin for RenderPlugin {
                 draw_reserved,
                 (light_holders.after(controls::hover), draw_held_marks).chain(),
                 count_holders,
-                mark_still_running.after(attach_transition_visuals),
+                mark_not_returned.after(attach_transition_visuals),
                 mark_due
                     .after(attach_transition_visuals)
-                    .after(mark_still_running),
+                    .after(mark_not_returned),
             )
                 .after(MirrorSystems::Refresh)
                 .after(history_view::follow_tokens),
@@ -1299,10 +1299,12 @@ pub(crate) struct BoxRow {
 /// petritype-dot have them: its name; its auto-concurrency above 1, `x3`,
 /// as 1 draws nothing; its batch firing as the library's [`Batch`]
 /// writes itself, `batch`, `batch 5..any`, `batch 1..10`, `batch 5..10`;
-/// how many of its bodies share a thread other than 1,
+/// how many of its calls share a thread other than 1,
 /// `10 per thread`; its priority, `priority 5` for a number other than
 /// 0, which draws nothing, or `priority urgency` for a function named
-/// `urgency`; its guard (`[parcel.zone = van.zone]`, [`guard_line`]);
+/// `urgency`; its binding function, `binding heaviest_two` for a designer's,
+/// `binding declaration order`, `binding even shares` or `binding parcels as
+/// much as fits, at least 1, up to <load>` ([`binding_label`]); its guard (`[parcel.zone = van.zone]`, [`guard_line`]);
 /// `reads external state` for one that declares it, with `: the clock`
 /// where it says what and `, rechecked every 1s` where it says how often;
 /// its timing as the library's timing writes itself, `after 5min`, `every
@@ -1315,8 +1317,8 @@ pub(crate) struct BoxRow {
 /// designer's by its name; `switched off when failed` for one whose
 /// failure switches it off; and `waits for launch` for one whose firings
 /// wait for their launch. A length is written as the library writes one
-/// ([`petritype::Timing::length_words`]). The parameters a body reads,
-/// which those drawings add last, are no row here.
+/// ([`petritype::Timing::length_words`]). The parameters a transition
+/// function reads, which those drawings add last, are no row here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn transition_rows(
     name: &str,
@@ -1324,6 +1326,7 @@ pub(crate) fn transition_rows(
     batch: Option<Batch>,
     per_thread: Option<u32>,
     priority: Option<&PrioritySummary>,
+    binding: Option<&BindingSummary>,
     guard: Option<&GuardSummary>,
     external: Option<&petritype::ExternalState>,
     timing: Option<&petritype::Timing>,
@@ -1340,7 +1343,9 @@ pub(crate) fn transition_rows(
     if let Some(firings) = auto_concurrency.filter(|&firings| firings > 1) {
         rows.push(BoxRow {
             text: format!("{TIMES}{firings}"),
-            what: format!("auto-concurrency, up to {firings} firings in flight at once"),
+            what: format!(
+                "auto-concurrency, up to {firings} firings reserved, in flight or between tries at once"
+            ),
             font: ROW_FONT,
             name: "transition auto-concurrency",
         });
@@ -1362,10 +1367,10 @@ pub(crate) fn transition_rows(
             name: "transition batch",
         });
     }
-    if let Some(bodies) = per_thread.filter(|&bodies| bodies != 1) {
+    if let Some(calls) = per_thread.filter(|&calls| calls != 1) {
         rows.push(BoxRow {
-            text: format!("{bodies} per thread"),
-            what: format!("{bodies} of its bodies share one of the run's threads"),
+            text: format!("{calls} per thread"),
+            what: format!("{calls} of its calls share one of the run's threads"),
             font: ROW_FONT,
             name: "transition per thread",
         });
@@ -1381,6 +1386,16 @@ pub(crate) fn transition_rows(
             what: "holds back transitions of lower priority in this net".to_string(),
             font: ROW_FONT,
             name: "transition priority",
+        });
+    }
+    if let Some(binding) = binding {
+        rows.push(BoxRow {
+            text: format!("binding {}", binding_label(binding)),
+            what: "binding function, which says what a firing takes from each arc with a double \
+                   outline at its place"
+                .to_string(),
+            font: ROW_FONT,
+            name: "transition binding function",
         });
     }
     if let Some(guard) = guard {
@@ -1404,8 +1419,8 @@ pub(crate) fn transition_rows(
         }
         rows.push(BoxRow {
             text,
-            what: "its guard, a filter or its priority reads what the net does not hold, so the \
-                   net asks again rather than keeping the answer"
+            what: "its guard, a filter, its priority or its binding function reads what the net \
+                   does not hold, so the net asks again rather than keeping the answer"
                 .to_string(),
             font: ROW_FONT,
             name: "transition reads external state",
@@ -1457,8 +1472,10 @@ pub(crate) fn transition_rows(
     if waits_for_launch {
         rows.push(BoxRow {
             text: "waits for launch".to_string(),
-            what: "a firing chosen is reserved, its tokens taken, and its body runs once it is launched"
-                .to_string(),
+            what:
+                "a firing chosen is reserved, its tokens taken, and its transition function runs \
+                   once it is launched"
+                    .to_string(),
             font: ROW_FONT,
             name: "transition waits for launch",
         });
@@ -1542,6 +1559,7 @@ pub(crate) fn rows_of(summary: &TransitionSummary) -> Vec<BoxRow> {
         summary.batch,
         summary.per_thread,
         summary.priority.as_ref(),
+        summary.binding_function.as_ref(),
         summary.guard.as_ref(),
         summary.reads_external_state.as_ref(),
         summary.timing.as_ref(),
@@ -1581,6 +1599,7 @@ pub(crate) fn transition_visuals(
         || {
             transition_rows(
                 "",
+                None,
                 None,
                 None,
                 None,
@@ -2122,7 +2141,7 @@ fn recolour_materials(
 /// and a unit apart, so with the default layout this is half a unit past
 /// the token's edge.
 pub(crate) fn token_room(layout: &Layout) -> f32 {
-    let slots: Vec<Vec2> = (0..TOKEN_CAPACITY)
+    let slots: Vec<Vec2> = (0..TOKENS_DRAWN)
         .filter_map(|slot| layout.token_offset(slot))
         .map(|offset| offset.to_bevy())
         .collect();
@@ -2784,11 +2803,12 @@ fn draw_outer_flashes(
     }
 }
 
-/// The words under the box of a transition whose abandoned function runs.
-pub(crate) const STILL_RUNNING: &str = "still running";
+/// The words under the box of a transition whose abandoned function has
+/// not returned.
+pub(crate) const NOT_RETURNED: &str = "not returned";
 
 /// How far outside a transition's box the outline of one whose abandoned
-/// function runs is drawn: outside the legend's lit outline.
+/// function has not returned is drawn: outside the legend's lit outline.
 pub(crate) const ABANDONED_GROW: f32 = 8.0;
 /// How far inside a transition's box the outermost line of the outline of
 /// one that is waiting is drawn, and how many lines, a unit apart, make the
@@ -2989,7 +3009,7 @@ fn light_holders(
 /// [`Palette::held_reserved`] for a reservation, so that the two read apart
 /// by more than their colour; and outlines each transition
 /// [`HoldersLit`] names in the colour of the hovered token's ring. A token
-/// not drawn (filtered out, past its place's capacity) is not ringed.
+/// not drawn (filtered out, or past the tokens its place draws) is not ringed.
 #[allow(clippy::too_many_arguments)]
 fn draw_held_marks(
     mut gizmos: Gizmos,
@@ -3092,10 +3112,10 @@ fn count_holders(
     }
 }
 
-/// The words [`STILL_RUNNING`] under a transition's box, a child of its
-/// entity, while its abandoned function runs.
+/// The words [`NOT_RETURNED`] under a transition's box, a child of its
+/// entity, while its abandoned function has not returned.
 #[derive(Component, Debug)]
-pub(crate) struct StillRunningMark;
+pub(crate) struct NotReturnedMark;
 
 /// The line `due 06:30` under the box of a timed transition that waits for
 /// the clock, a child of its entity, while it waits.
@@ -3105,7 +3125,7 @@ pub(crate) struct DueMark;
 /// Puts `due 06:30` ([`crate::clock::due_words`]) under the box of every
 /// transition of the canvas or of a pane (the side panel's, an inner
 /// window's) that waits for the clock, drawn waiting and not yet due by the
-/// clock's reading, where `still running` goes, or under it where that is
+/// clock's reading, where `not returned` goes, or under it where that is
 /// there too; nothing for one that is due. None for one hidden in a closed
 /// group, nor while the canvas's drawing, or the pane, follows the history.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -3126,8 +3146,8 @@ fn mark_due(
         Some(within) => abandoned.transitions(&within),
         None => Vec::new(),
     };
-    // A pane's net, its functions still running and its layout, while it
-    // does not follow the history.
+    // A pane's net, its abandoned functions that have not returned and its
+    // layout, while it does not follow the history.
     let of_pane = |root: Entity| {
         let pane = panes.get(root).ok()?;
         let view = pane.built()?;
@@ -3169,7 +3189,7 @@ fn mark_due(
                     .filter(|due| *due > reading)
                     .map(|due| crate::clock::due_words(due, reading))
             });
-        // Where `still running` goes, or a row under it while it is there.
+        // Where `not returned` goes, or a row under it while it is there.
         let below = -(layout.transition_size.y / 2.0 + 0.6 * ROW_FONT + 4.0)
             - if running { 1.2 * ROW_FONT } else { 0.0 };
         let mark =
@@ -3212,8 +3232,8 @@ pub(crate) fn due_colour(palette: &Palette) -> Color {
 }
 
 /// An outline in the failure colour around the box of every transition of
-/// the canvas whose abandoned function runs, for as long as it runs: until
-/// it returns, the net launches nothing (DESIGN §5). Around a closed
+/// the canvas whose abandoned function has not returned, until it returns:
+/// till then the net launches nothing (DESIGN §5). Around a closed
 /// group's box for one hidden in it; none while the drawing follows the
 /// history, the function being a live thing.
 #[allow(clippy::too_many_arguments)]
@@ -3282,14 +3302,14 @@ pub(crate) fn abandoned_outline<G: GizmoConfigGroup>(
     }
 }
 
-/// Puts [`STILL_RUNNING`] under the box of every transition of the canvas
-/// or of a pane whose abandoned function runs, in the failure colour, and
-/// takes it away when the function returns; none for a transition hidden
-/// in a closed group, nor while the canvas's drawing, or the pane, follows
-/// the history. The box's rows are sized once for the whole net, so the
-/// words go under it, not in it.
+/// Puts [`NOT_RETURNED`] under the box of every transition of the canvas
+/// or of a pane whose abandoned function has not returned, in the failure
+/// colour, and takes it away when the function returns; none for a
+/// transition hidden in a closed group, nor while the canvas's drawing, or
+/// the pane, follows the history. The box's rows are sized once for the
+/// whole net, so the words go under it, not in it.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn mark_still_running(
+fn mark_not_returned(
     mut commands: Commands,
     abandoned: Res<Abandoned>,
     inner: InnerNets,
@@ -3298,10 +3318,10 @@ fn mark_still_running(
     source: DrawingSource,
     (panes, folds): (Query<&Pane>, Option<Res<crate::pane_history::PaneFolds>>),
     transitions: Query<(Entity, &TransitionView, Option<&Children>, Option<&InPane>)>,
-    mut marks: Query<(&mut TextColor, &mut Transform), With<StillRunningMark>>,
+    mut marks: Query<(&mut TextColor, &mut Transform), With<NotReturnedMark>>,
 ) {
-    // The functions still running and the layout, of the canvas's net or
-    // of a pane's.
+    // The abandoned functions that have not returned and the layout, of the
+    // canvas's net or of a pane's.
     let canvas = match Within::canvas(inner.get()) {
         Some(within) if !source.follows_history() => abandoned.transitions(&within),
         _ => Vec::new(),
@@ -3340,13 +3360,13 @@ fn mark_still_running(
         match (wanted, mark) {
             (true, None) => {
                 commands.spawn((
-                    Text2d::new(STILL_RUNNING),
+                    Text2d::new(NOT_RETURNED),
                     TextFont::from_font_size(ROW_FONT),
                     TextColor(colour),
                     Transform::from_xyz(0.0, below, 1.0),
-                    StillRunningMark,
+                    NotReturnedMark,
                     ChildOf(entity),
-                    Name::new("transition still running"),
+                    Name::new("transition not returned"),
                 ));
             }
             (false, Some(mark)) => commands.entity(mark).despawn(),
@@ -3554,7 +3574,7 @@ mod tests {
                 .expect("a firing");
             assert!(
                 fired.outcome().is_some_and(petritype::Outcome::landed),
-                "no body fails"
+                "no transition function fails"
             );
         }
         let door = net.place_named("Door").expect("the door");
@@ -3725,7 +3745,7 @@ mod tests {
         assert!(reach(&assets.nets_ring_mesh) <= room + 1e-4);
         assert!(reach(&assets.token_mesh) <= room + 1e-4);
         // Every two slots of a place are two rooms apart or more.
-        let slots: Vec<Vec2> = (0..TOKEN_CAPACITY)
+        let slots: Vec<Vec2> = (0..TOKENS_DRAWN)
             .map(|k| layout.token_offset(k).expect("a slot").to_bevy())
             .collect();
         for (k, a) in slots.iter().enumerate() {
@@ -3940,8 +3960,8 @@ mod tests {
         use crate::remote::testing::{live_on, no_progress, place, transition};
 
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Eggs"), place("Recipes"), place("Closed"),
                            {"name": "Orders", "type_name": null, "serializable": false, "keys": [{"name": "priority", "kind": "string"}]},
@@ -3984,7 +4004,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = drawn_app_of(
             move |app| {
@@ -4198,9 +4218,9 @@ mod tests {
     }
 
     /// A take or read arc that declares a list of 1 has its number at its
-    /// tail, saying its body gets a list, and one that declares none has
-    /// none, as an inhibitor arc's count of 1 has none (DESIGN §3.10): the
-    /// same net in process and over a connection.
+    /// tail, saying its transition function gets a list, and one that
+    /// declares none has none, as an inhibitor arc's count of 1 has none
+    /// (DESIGN §3.10): the same net in process and over a connection.
     #[test]
     fn a_list_of_1_is_drawn_with_its_number_and_one_token_with_none() {
         use crate::arcs::ArcMark;
@@ -4233,8 +4253,8 @@ mod tests {
             arc
         };
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "pack", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "pack", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Shelf"), place("Crates"), place("Glazes"), place("Rules"),
                            place("Alarms")],
@@ -4249,7 +4269,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let (take, read) = (InputDoes::Take, InputDoes::Read);
         let expected = [
@@ -4327,7 +4347,7 @@ mod tests {
     /// line's colour, where the arc's shape puts it.
     #[test]
     fn numbers_are_in_the_full_colour_and_hollow_marks_are_bands_where_the_shape_puts_them() {
-        use crate::arcs::{ArcMark, HollowMark, least_width, repaint_arc_marks};
+        use crate::arcs::{ArcMark, ArcShape, HollowMark, Tail, least_width, repaint_arc_marks};
         use bevy::mesh::VertexAttributeValues;
 
         /// What a mark is drawn as: an arrowhead, a hollow mark's band, a
@@ -4355,8 +4375,13 @@ mod tests {
         type Spawned = (String, Option<String>, Option<Handle<Mesh>>, Color);
         use Drawn::{Arrow, Band, Filled, Written};
         use Ink::{Full, OfLine, Page};
-        let (head, tail) = ("arc head", "arc tail");
+        let (head, tail, chosen) = ("arc head", "arc tail", "arc chosen");
         let all = |at_least| Count::All { at_least };
+        let (hollow, filled) = (
+            Tail::Square { filled: false },
+            Tail::Square { filled: true },
+        );
+        let two = Tail::Number(2);
         let rows: Vec<(InputArc, Expected)> = vec![
             (
                 InputArc::new(InputDoes::Take, Count::Number(3)),
@@ -4400,6 +4425,40 @@ mod tests {
                 vec![
                     (head, Arrow, OfLine),
                     (tail, Band(HollowMark::Square), OfLine),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Take, all(0)).with_chosen(),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Band(HollowMark::Square), OfLine),
+                    (chosen, Band(HollowMark::Chosen(hollow)), OfLine),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Take, all(1)).with_chosen(),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Filled(arcs::TAIL_BOX), OfLine),
+                    (chosen, Band(HollowMark::Chosen(filled)), OfLine),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Take, all(3)).with_chosen(),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Filled(least_width(3)), Full),
+                    (tail, Written("3"), Page),
+                    (chosen, Band(HollowMark::Chosen(Tail::Least(3))), Full),
+                ],
+            ),
+            (
+                InputArc::new(InputDoes::Take, Count::Number(2)).with_chosen(),
+                vec![
+                    (head, Arrow, OfLine),
+                    (tail, Written("2"), Full),
+                    (chosen, Band(HollowMark::ChosenNumber(two)), Full),
+                    (chosen, Band(HollowMark::Chosen(two)), Full),
                 ],
             ),
         ];
@@ -4535,7 +4594,15 @@ mod tests {
 
                 // Each hollow mark is its band, where the shape puts it.
                 for (name, mesh, at) in placed {
-                    for mark in [HollowMark::Circle, HollowMark::Square] {
+                    for mark in [
+                        HollowMark::Circle,
+                        HollowMark::Square,
+                        HollowMark::Chosen(hollow),
+                        HollowMark::Chosen(filled),
+                        HollowMark::Chosen(Tail::Least(3)),
+                        HollowMark::ChosenNumber(two),
+                        HollowMark::Chosen(two),
+                    ] {
                         if mesh != mesh_of(Band(mark)) {
                             continue;
                         }
@@ -4566,10 +4633,17 @@ mod tests {
                                         < 1e-4
                                 );
                             }
-                            HollowMark::Square => {
+                            HollowMark::Square if !input.chosen => {
                                 assert_eq!(name, tail);
                                 let centre =
                                     Vec2::new(0.0, 100.0 - arcs::TAIL_GAP - arcs::TAIL_BOX / 2.0);
+                                assert!(world_of(Vec2::ZERO).distance(centre) < 1e-4);
+                            }
+                            // All of a chosen arc's marks round one centre.
+                            _ => {
+                                assert_eq!(name == tail, mark == HollowMark::Square);
+                                let shape = ArcShape::of(arc.kind, &points).expect("drawn");
+                                let (_, centre) = shape.tail.expect("a tail");
                                 assert!(world_of(Vec2::ZERO).distance(centre) < 1e-4);
                             }
                         }
@@ -4662,8 +4736,8 @@ mod tests {
             .collect()
     }
 
-    /// The outline of a transition whose abandoned function runs: two
-    /// closed rectangles in the colour given, outside its box.
+    /// The outline of a transition whose abandoned function has not
+    /// returned: two closed rectangles in the colour given, outside its box.
     #[test]
     fn an_abandoned_functions_transition_is_outlined_outside_its_box() {
         let (centre, size) = (Vec2::new(10.0, -5.0), Vec2::new(80.0, 40.0));
@@ -4705,11 +4779,11 @@ mod tests {
         );
     }
 
-    /// `still running` stands under the box of a transition of the canvas
-    /// while its abandoned function runs, in the failure colour, and goes
-    /// once it returns.
+    /// `not returned` stands under the box of a transition of the canvas
+    /// while its abandoned function has not returned, in the failure
+    /// colour, and goes once it returns.
     #[test]
-    fn still_running_stands_under_the_box_while_the_function_runs() {
+    fn not_returned_stands_under_the_box_until_the_function_returns() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
@@ -4749,12 +4823,12 @@ mod tests {
                 activate_tween: Duration::ZERO,
             })
             .init_resource::<Theme>()
-            .add_systems(Update, mark_still_running.after(MirrorSystems::Refresh));
+            .add_systems(Update, mark_not_returned.after(MirrorSystems::Refresh));
         app.update();
         let marks = |app: &mut App| {
             let mut query = app
                 .world_mut()
-                .query_filtered::<(&Text2d, &TextColor, &ChildOf), With<StillRunningMark>>();
+                .query_filtered::<(&Text2d, &TextColor, &ChildOf), With<NotReturnedMark>>();
             query
                 .iter(app.world())
                 .map(|(text, colour, parent)| (text.0.clone(), colour.0, parent.parent()))
@@ -4774,7 +4848,7 @@ mod tests {
         let failed = app.world().resource::<Theme>().palette().transition_failed;
         assert_eq!(
             marks(&mut app),
-            [(STILL_RUNNING.to_string(), failed, box_of)]
+            [("not returned".to_string(), failed, box_of)]
         );
 
         gate.store(true, Ordering::SeqCst);
@@ -5209,6 +5283,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some(guard),
                 None,
                 None,
@@ -5265,6 +5340,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Some(&fits),
                 None,
                 None,
@@ -5290,6 +5366,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Tries::ONE,
                     false
                 )),
@@ -5300,6 +5377,7 @@ mod tests {
         let whats: Vec<String> = transition_rows(
             "Check",
             Some(3),
+            None,
             None,
             None,
             None,
@@ -5317,7 +5395,7 @@ mod tests {
             whats,
             [
                 "the transition's name",
-                "auto-concurrency, up to 3 firings in flight at once",
+                "auto-concurrency, up to 3 firings reserved, in flight or between tries at once",
                 "guard, which must pass for the transition to be enabled",
             ]
         );
@@ -5332,6 +5410,7 @@ mod tests {
                 [transition_rows(
                     "T",
                     Some(12),
+                    None,
                     None,
                     None,
                     None,
@@ -5354,6 +5433,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Some(&fits),
                     None,
                     None,
@@ -5371,6 +5451,7 @@ mod tests {
                 [transition_rows(
                     "A long name",
                     Some(1),
+                    None,
                     None,
                     None,
                     None,
@@ -5411,6 +5492,7 @@ mod tests {
                 None,
                 None,
                 Some(&five),
+                None,
                 Some(&fits),
                 None,
                 None,
@@ -5436,6 +5518,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Tries::ONE,
                 false
             )),
@@ -5451,6 +5534,7 @@ mod tests {
                 None,
                 None,
                 Some(&PrioritySummary::Number(-1.5)),
+                None,
                 None,
                 None,
                 None,
@@ -5475,6 +5559,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Tries::ONE,
                     false
                 )),
@@ -5488,6 +5573,7 @@ mod tests {
             None,
             None,
             Some(&five),
+            None,
             Some(&fits),
             None,
             None,
@@ -5502,7 +5588,7 @@ mod tests {
             whats,
             [
                 "the transition's name",
-                "auto-concurrency, up to 2 firings in flight at once",
+                "auto-concurrency, up to 2 firings reserved, in flight or between tries at once",
                 "holds back transitions of lower priority in this net",
                 "guard, which must pass for the transition to be enabled",
             ]
@@ -5521,6 +5607,7 @@ mod tests {
                     None,
                     None,
                     Some(&urgency),
+                    None,
                     None,
                     None,
                     None,
@@ -5546,6 +5633,7 @@ mod tests {
         let texts = |tries: Tries<'_>, waits_for_launch: bool| -> Vec<String> {
             transition_rows(
                 "Charge",
+                None,
                 None,
                 None,
                 None,
@@ -5631,7 +5719,7 @@ mod tests {
         assert!(texts(Tries::ONE, false).is_empty());
     }
 
-    /// How many of a transition's bodies share one of a run's threads,
+    /// How many of a transition's calls share one of a run's threads,
     /// other than 1, is a row of its box straight after the auto-concurrency
     /// and before the priority, `10 per thread`, which the box makes room
     /// for; at 1, or unsaid, there is no such row. The row says what it is,
@@ -5649,6 +5737,7 @@ mod tests {
                 None,
                 Some(10),
                 Some(&five),
+                None,
                 None,
                 None,
                 None,
@@ -5674,6 +5763,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Tries::ONE,
                 false
             )),
@@ -5689,6 +5779,7 @@ mod tests {
                     None,
                     None,
                     one,
+                    None,
                     None,
                     None,
                     None,
@@ -5711,6 +5802,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Tries::ONE,
             false,
         )
@@ -5721,7 +5813,7 @@ mod tests {
             whats,
             [
                 "the transition's name",
-                "10 of its bodies share one of the run's threads",
+                "10 of its calls share one of the run's threads",
             ]
         );
 
@@ -5742,6 +5834,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                     Tries::ONE,
                     false
                 )]
@@ -5751,7 +5844,7 @@ mod tests {
     }
 
     /// A transition that fires in batches has a row of its box straight
-    /// after the auto-concurrency and before the bodies per thread, written
+    /// after the auto-concurrency and before the calls per thread, written
     /// as the library's batch writes itself, `batch`, `batch 5..any`,
     /// `batch 1..10`, `batch 5..10`, and saying what it is in
     /// petritype-dot's words; one that does not has no such row. The
@@ -5764,6 +5857,7 @@ mod tests {
                 Some(3),
                 batch,
                 Some(10),
+                None,
                 None,
                 None,
                 None,
@@ -6139,8 +6233,8 @@ mod tests {
         assert_eq!(rows_drawn(&mut app), wanted, "in process");
 
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Orders"), place("Plates")],
                 "tie_break": "first_declared",
@@ -6162,7 +6256,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = drawn_app_of(
             move |app| {
@@ -6212,18 +6306,18 @@ mod tests {
             topology[key] = value.clone();
         }
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": topology,
             "transitions": states,
             "marking": {"places": {"Orders": {"count": 0, "tokens": []}}},
             "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                          "last_landed": null, "last_progress_at": null},
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
-    /// How many of a transition's bodies share one of a run's threads,
+    /// How many of a transition's calls share one of a run's threads,
     /// other than 1, is drawn as a row straight after its auto-concurrency
     /// and before its priority, `10 per thread`, alike for a net in process
     /// and a net on a runner, whose topology carries it; 1 draws nothing.
@@ -6284,9 +6378,9 @@ mod tests {
         );
         assert_eq!(rows_drawn(&mut app), wanted, "in process");
 
-        let declared = |name: &str, firings: u32, bodies: u32, priority: f64| {
-            json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
-                   "auto_concurrency": firings, "per_thread": bodies, "priority": priority})
+        let declared = |name: &str, firings: u32, calls: u32, priority: f64| {
+            json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+                   "auto_concurrency": firings, "per_thread": calls, "priority": priority})
         };
         let (remote, _handle) = live_on(whole_state(
             json!([
@@ -6397,7 +6491,7 @@ mod tests {
         };
         let on_a_runner = |extra: serde_json::Value| {
             let declared = |name: &str| {
-                json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+                json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
                        "auto_concurrency": 1, "per_thread": 1, "priority": 0.0})
             };
             let (remote, _handle) = live_on(whole_state(
@@ -6493,11 +6587,11 @@ mod tests {
 
     /// A net drawn in a pane, here the side panel's view of a net a token
     /// carries, is drawn as the canvas draws its net: its caption under it,
-    /// a transition that is enabled and not launching waiting, and `still
-    /// running` under the box of a transition whose abandoned function
-    /// runs; the canvas's net, with a selector, has its own caption.
+    /// a transition that is enabled and not launching waiting, and `not
+    /// returned` under the box of a transition whose abandoned function has
+    /// not returned; the canvas's net, with a selector, has its own caption.
     #[test]
-    fn a_net_in_a_pane_has_its_caption_its_waiting_look_and_its_still_running_mark() {
+    fn a_net_in_a_pane_has_its_caption_its_waiting_look_and_its_not_returned_mark() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -6545,7 +6639,7 @@ mod tests {
         let mut shop = shop.build().expect("the shop builds");
         shop.fire_with(dry, petritype::Launch::WAIT)
             .expect("Dry launches");
-        assert_eq!(shop.abandoned().len(), 1, "Dry's function runs on");
+        assert_eq!(shop.abandoned().len(), 1, "Dry's function has not returned");
         // The jobs come once Dry has timed out, which Glaze would outrank.
         shop.put(jobs, 1);
         shop.put(jobs, 2);
@@ -6573,7 +6667,7 @@ mod tests {
             .expect("the panel's pane");
         let world = app.world_mut();
         world.run_system_once(attach_caption_visuals).unwrap();
-        world.run_system_once(mark_still_running).unwrap();
+        world.run_system_once(mark_not_returned).unwrap();
         let mut captions = world.query_filtered::<(&Text2d, Option<&InPane>), With<NetCaption>>();
         let mut found: Vec<_> = captions
             .iter(world)
@@ -6601,12 +6695,12 @@ mod tests {
         };
         assert_eq!(state(wash), TransitionState::Waiting, "outranked by Glaze");
         assert_eq!(state(glaze), TransitionState::Enabled);
-        let mut marks = world.query_filtered::<(&Text2d, &ChildOf), With<StillRunningMark>>();
+        let mut marks = world.query_filtered::<(&Text2d, &ChildOf), With<NotReturnedMark>>();
         let marks: Vec<_> = marks
             .iter(world)
             .map(|(text, parent)| (text.0.clone(), parent.parent()))
             .collect();
-        assert_eq!(marks, [(STILL_RUNNING.to_string(), boxes[&dry])]);
+        assert_eq!(marks, [("not returned".to_string(), boxes[&dry])]);
         gate.store(true, Ordering::SeqCst);
     }
 
@@ -6622,8 +6716,8 @@ mod tests {
         // empty name at build, so the net comes over a connection, as a
         // runner from before they did could send it.
         let (remote, _handle) = live_on(json!({
-            "protocol_version": 3, "runtime": "python", "net": "walk", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "python", "net": "walk", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "groups": ["Walk/Eat", ""],
                 "places": [
@@ -6640,7 +6734,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let mut app = drawn_app_of(
             move |app| {
@@ -6982,8 +7076,8 @@ mod tests {
         use crate::view::ViewIndex;
         use serde_json::json;
         let state = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "traffic-light", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Light", "serializable": false, "type_name": "Colour", "style": {"fill": "token"}},
@@ -7001,7 +7095,7 @@ mod tests {
                 "Light": {"count": 1, "tokens": [{"id": "1", "label": "\"red\"", "fill": "#ff6347"}]},
                 "Waiting": {"count": 1, "tokens": [{"id": "2", "label": "\"Car 1\"", "fill": "#ff6347"}]},
             }},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let (remote, handle) = live_on(state);
         let mut app = App::new();
@@ -7074,21 +7168,21 @@ mod tests {
             &mut app,
             "added",
             json!({"place": "Light", "id": "3", "label": "\"green\"", "fill": "#32cd32",
-                   "marking_version": 4, "running": false}),
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).0, idle, "two tokens");
         // One again, green.
         notify(
             &mut app,
             "removed",
-            json!({"place": "Light", "id": "1", "marking_version": 5, "running": false}),
+            json!({"place": "Light", "id": "1", "marking_stamp": 5, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).1, Some(tint(0x32, 0xcd, 0x32)));
         // None: the theme's fill.
         notify(
             &mut app,
             "removed",
-            json!({"place": "Light", "id": "3", "marking_version": 6, "running": false}),
+            json!({"place": "Light", "id": "3", "marking_stamp": 6, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).0, idle, "empty");
         // One without a fill: the theme's fill.
@@ -7096,20 +7190,20 @@ mod tests {
             &mut app,
             "added",
             json!({"place": "Light", "id": "4", "label": "\"off\"",
-                   "marking_version": 7, "running": false}),
+                   "marking_stamp": 7, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).0, idle, "a token without a fill");
         // Red again, the material it had: one per colour.
         notify(
             &mut app,
             "removed",
-            json!({"place": "Light", "id": "4", "marking_version": 8, "running": false}),
+            json!({"place": "Light", "id": "4", "marking_stamp": 8, "running": false, "running_stamp": 0}),
         );
         notify(
             &mut app,
             "added",
             json!({"place": "Light", "id": "5", "label": "\"red\"", "fill": "#ff6347",
-                   "marking_version": 9, "running": false}),
+                   "marking_stamp": 9, "running": false, "running_stamp": 0}),
         );
         assert_eq!(fill(&mut app, light).0, red, "one material per colour");
 
@@ -7148,11 +7242,11 @@ mod tests {
         use crate::thumbnail::{Activities, ThumbnailPlugin, cell_palette};
         use crate::view::ViewIndex;
 
-        // `Loop` would pass a token round `Ring` for ever; its body waits at
-        // the gate, so that it stays in flight and keeps Activate running.
-        // `Once` fires once; `Never` waits on an empty `Dry`. The bodies run
-        // on threads: a frame that waits for them lands them within it, and
-        // nothing is in flight when it ends.
+        // `Loop` would pass a token round `Ring` for ever; its transition
+        // function waits at the gate, so that it stays in flight and keeps
+        // Activate running. `Once` fires once; `Never` waits on an empty
+        // `Dry`. The functions run on threads: a frame that waits for them
+        // lands them within it, and nothing is in flight when it ends.
         let gate = crate::gate::Gate::default();
         let circling = gate.clone();
         let mut b = NetBuilder::new();
@@ -8247,8 +8341,8 @@ mod tests {
     }
 
     /// The desk: `Approve` waits for its launch, taking from `Inbox` and
-    /// reading `Rules`; `Check` and `Recheck` read the rule, their bodies
-    /// waiting at `gate`.
+    /// reading `Rules`; `Check` and `Recheck` read the rule, their
+    /// transition functions waiting at `gate`.
     fn desk(gate: &crate::gate::Gate) -> (petritype::Net, [petritype::TransitionId; 3]) {
         use petritype::{Lent, NetBuilder, ReadArc, TakeArc};
 
@@ -8305,6 +8399,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Tries::ONE,
             true,
         );
@@ -8321,12 +8416,14 @@ mod tests {
         );
         assert_eq!(
             rows[2].what,
-            "a firing chosen is reserved, its tokens taken, and its body runs once it is launched"
+            "a firing chosen is reserved, its tokens taken, and its transition function runs once \
+             it is launched"
         );
         assert_eq!(
             texts(&transition_rows(
                 "Approve",
                 Some(2),
+                None,
                 None,
                 None,
                 None,
@@ -8537,8 +8634,8 @@ mod tests {
         use serde_json::json;
 
         let state = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "desk", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "desk", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Inbox", "serializable": true, "type_name": "u32"},
@@ -8564,7 +8661,7 @@ mod tests {
                 "Done": {"count": 0, "tokens": []},
             }},
             "transitions": {}, "progress": no_progress(), "abandoned": [],
-            "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let (remote, handle) = live_on(state);
         let mut app = drawn_app_of(
@@ -8587,7 +8684,7 @@ mod tests {
             json!({"firing": 1, "transition": "Approve", "reserved_at": "2026-12-08T10:00:00.000Z",
                    "tokens": [{"arc": "order", "place": "Inbox", "id": "1", "does": "take"},
                               {"arc": "rule", "place": "Rules", "id": "2", "does": "read"}],
-                   "marking_version": 4, "running": false}),
+                   "marking_stamp": 4, "running": false, "running_stamp": 0}),
         );
         assert_eq!(
             counts(&mut app),
@@ -8598,13 +8695,13 @@ mod tests {
             "launched",
             json!({"firing": 2, "transition": "Check", "launched_at": "2026-12-08T10:00:01.000Z",
                    "tokens": [{"arc": "rule", "place": "Rules", "id": "2", "does": "read"}],
-                   "marking_version": 5, "running": false}),
+                   "marking_stamp": 5, "running": false, "running_stamp": 0}),
         );
         tell(
             &mut app,
             "launched",
             json!({"firing": 1, "transition": "Approve", "launched_at": "2026-12-08T10:00:02.000Z",
-                   "marking_version": 6, "running": false}),
+                   "marking_stamp": 6, "running": false, "running_stamp": 0}),
         );
         assert_eq!(
             counts(&mut app),
@@ -8616,13 +8713,13 @@ mod tests {
             "landed",
             json!({"firing": 1, "transition": "Approve",
                    "produced": [{"arc": "done", "place": "Done", "id": "3", "label": "7"}],
-                   "duration_ms": 0.1, "marking_version": 7, "running": false}),
+                   "duration_ms": 0.1, "marking_stamp": 7, "running": false, "running_stamp": 0}),
         );
         tell(
             &mut app,
             "landed",
             json!({"firing": 2, "transition": "Check", "produced": [], "duration_ms": 0.1,
-                   "marking_version": 8, "running": false}),
+                   "marking_stamp": 8, "running": false, "running_stamp": 0}),
         );
         assert_eq!(counts(&mut app), ["0 tokens", "1 token", "1 token"]);
     }
@@ -8630,8 +8727,8 @@ mod tests {
     /// The cellar: its subnet `Cellar` keeps a bottle in its port `Rack`,
     /// which `Inspect`, inside, reads and waits for its launch; `Taste`,
     /// around it, reads the rack through the port and waits for its launch,
-    /// its body waiting at `gate`. With the subnet place, the window on
-    /// the rack, and the two transitions.
+    /// its transition function waiting at `gate`. With the subnet place,
+    /// the window on the rack, and the two transitions.
     fn cellar(
         gate: &crate::gate::Gate,
     ) -> (
@@ -8828,7 +8925,8 @@ mod tests {
             "the window's count in the subnet place's box"
         );
 
-        // Taste launched, its body held at the gate: one holder runs.
+        // Taste launched, its transition function held at the gate: one
+        // holder runs.
         app.world_mut()
             .resource_mut::<NetRes>()
             .0
@@ -8973,15 +9071,15 @@ mod tests {
     /// Rust runner's state machine, draw their reaches alike (DESIGN §3.16):
     /// a cell for each place a reach of an arc at a place of nets names,
     /// where the layout puts it, and for each entry an arrow from the
-    /// transition into the cell for what the body puts and one out of it
-    /// to the transition for what it removes, ending on the cell's circle.
-    /// In `trays`, `Field`'s cells are `Orders In` and `Shots Out`, in the
-    /// order first named; `Hand Over` only puts, `Collect` only removes, at
-    /// least one, and `Change Order` does both, its two arrows bowed to
-    /// either side of the line between the two. In `transit`, `Arrive`
-    /// removes any number from `Doors Closed` and puts into `Doors Open`
-    /// and `Announcements`, each `Alight` removes one from `Door` and each
-    /// `Board` puts there.
+    /// transition into the cell for what the transition function puts and
+    /// one out of it to the transition for what it removes, ending on the
+    /// cell's circle. In `trays`, `Field`'s cells are `Orders In` and
+    /// `Shots Out`, in the order first named; `Hand Over` only puts,
+    /// `Collect` only removes, at least one, and `Change Order` does both,
+    /// its two arrows bowed to either side of the line between the two. In
+    /// `transit`, `Arrive` removes any number from `Doors Closed` and puts
+    /// into `Doors Open` and `Announcements`, each `Alight` removes one
+    /// from `Door` and each `Board` puts there.
     #[test]
     fn a_reach_is_drawn_at_its_cells_alike_in_process_and_over_the_wire() {
         use crate::mirror::NetRes;

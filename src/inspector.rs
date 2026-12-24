@@ -43,17 +43,18 @@ use crate::camera::{CanvasEdges, INSPECTOR_WIDTH, InspectorRoot, UiPointer};
 use crate::clock::LaunchTime;
 use crate::controls::{BAR_HEIGHT, state_line_of, truncate};
 use crate::convert::ToBevy;
-use crate::filter::{TokenFilter, filter_label, guard_label, key_text, query_text};
+use crate::filter::{TokenFilter, binding_text, filter_label, guard_label, key_text, query_text};
 use crate::groups::{group_count, group_members};
 use crate::histories::{Histories, NetHistory};
 use crate::inner_nets::{InnerNets, InnerNetsMut, Inners, Peeked, Shield};
-use crate::inner_views::{InnerWindows, SidePanel};
+use crate::inner_views::{InnerWindows, OpensWindows, SidePanel};
 use crate::mirror::{LayoutRes, MirrorSystems, placed, taken};
-use crate::pane::{OuterNotes, Pane, fired_text};
+use crate::pane::{Pane, fired_text};
 use crate::reader::{
-    ArcSummary, Capacity, Epoch, FilterSummary, NetEvents, NetReader, NetView, PlaceSummary,
-    ReachSummary,
+    ArcSummary, Epoch, FilterSummary, NetEvents, NetReader, NetView, PlaceSummary, ReachSummary,
+    ThreadLimit,
 };
+use crate::remote::wire::may_stand;
 use crate::remote::{GONE, InnerViewId, RemoteNet, TokenValue, path_text};
 use crate::render::{group_outline, place_outline};
 use crate::run::{Executor, RunMode, ViewMode};
@@ -61,6 +62,7 @@ use crate::selection::{FiringStats, Inspector, Selection};
 use crate::theme::{Paint, Theme};
 use crate::thumbnail::{Activities, DrawingSource, History, ThumbnailSystems};
 use crate::view::{FilteredOut, GhostView, InputDoes, TokenOverflow, TransitionView, ViewIndex};
+use crate::viewer_log::ViewerLog;
 
 /// How many of a place's tokens the panel lists.
 const TOKEN_ROWS: usize = 50;
@@ -112,8 +114,9 @@ struct PanelText;
 /// (DESIGN §3.5), or a transition's oldest reservation.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 enum RowButtons {
-    /// Descend, Window and Panel, for the net numbered so.
-    Net(usize),
+    /// Descend, Window where the viewer opens windows of the operating
+    /// system's (`window`), and Panel, for the net numbered `net`.
+    Net { net: usize, window: bool },
     /// Launch, for the transition of the net of the inner view, or of the
     /// loaded net or the net in process for `None`.
     Launch(Option<InnerViewId>, TransitionId),
@@ -198,10 +201,14 @@ impl RowKind {
         }
     }
 
-    /// The buttons the row carries.
-    fn buttons(self) -> Option<RowButtons> {
+    /// The buttons the row carries: a net's with Window where the viewer
+    /// opens windows of the operating system's (`windows`).
+    fn buttons(self, windows: bool) -> Option<RowButtons> {
         match self {
-            RowKind::Net(net, true) => Some(RowButtons::Net(net)),
+            RowKind::Net(net, true) => Some(RowButtons::Net {
+                net,
+                window: windows,
+            }),
             RowKind::Launch(within, transition) => Some(RowButtons::Launch(within, transition)),
             _ => None,
         }
@@ -240,7 +247,7 @@ struct PanelKey {
     /// included.
     state_line: Option<String>,
     /// What the panel says of a selected transition whose abandoned
-    /// function runs.
+    /// function has not returned.
     still: Option<String>,
     mode: RunMode,
     executor: Executor,
@@ -337,7 +344,12 @@ fn refresh_panel(
     ),
     index: Res<ViewIndex>,
     token_filter: Res<TokenFilter>,
-    (side_panel, inner_nets, panes): (Res<SidePanel>, InnerNets, Query<&Pane>),
+    (side_panel, inner_nets, panes, opens_windows): (
+        Res<SidePanel>,
+        InnerNets,
+        Query<&Pane>,
+        Res<OpensWindows>,
+    ),
     views: Query<&TransitionView>,
     roots: Query<Entity, With<InspectorRoot>>,
     mut rows: Query<(Entity, &PanelRow, &mut Node, &Children), Without<InspectorRoot>>,
@@ -394,7 +406,7 @@ fn refresh_panel(
     let still = match selection {
         Selection::Transition(t) => within
             .as_ref()
-            .and_then(|within| abandoned.still_running(within, t)),
+            .and_then(|within| abandoned.not_returned(within, t)),
         _ => None,
     };
     let chosen = match selection {
@@ -484,6 +496,7 @@ fn refresh_panel(
             &mut rows,
             &mut texts,
             &buttons,
+            opens_windows.0,
         );
         return;
     }
@@ -499,6 +512,7 @@ fn refresh_panel(
             &mut rows,
             &mut texts,
             &buttons,
+            opens_windows.0,
         );
         return;
     }
@@ -540,6 +554,7 @@ fn refresh_panel(
         &mut rows,
         &mut texts,
         &buttons,
+        opens_windows.0,
     );
 }
 
@@ -838,7 +853,9 @@ pub(crate) fn token_fate(
 }
 
 /// Writes `content` into the panel's rows: each row's text, size, colour,
-/// margin and buttons, the rows it needs made and the rest hidden.
+/// margin and buttons, the rows it needs made and the rest hidden. A net's
+/// row has Window where the viewer opens windows of the operating system's
+/// (`windows`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn write_rows(
     commands: &mut Commands,
@@ -848,6 +865,7 @@ fn write_rows(
     rows: &mut Query<(Entity, &PanelRow, &mut Node, &Children), Without<InspectorRoot>>,
     texts: &mut Query<(&mut Text, &mut TextFont, &mut TextColor, &mut Paint), With<PanelText>>,
     buttons: &Query<&RowButtons>,
+    windows: bool,
 ) {
     let palette = theme.palette();
     let mut used = vec![false; content.len()];
@@ -884,7 +902,7 @@ fn write_rows(
         let held = children
             .iter()
             .find_map(|child| buttons.get(child).ok().map(|had| (child, *had)));
-        match (held, wanted.kind.buttons()) {
+        match (held, wanted.kind.buttons(windows)) {
             (Some((_, had)), Some(wanted)) if had == wanted => {}
             (held, wanted) => {
                 if let Some((child, _)) = held {
@@ -928,14 +946,15 @@ fn write_rows(
             },
             ChildOf(row),
         ));
-        if let Some(buttons) = wanted.kind.buttons() {
+        if let Some(buttons) = wanted.kind.buttons(windows) {
             spawn_row_buttons(commands, row, buttons, &palette);
         }
     }
 }
 
 /// The buttons of a row, under its text: a net's Descend, Window and
-/// Panel, or a transition's Launch.
+/// Panel, with no Window where the viewer opens no window of the operating
+/// system's, or a transition's Launch.
 fn spawn_row_buttons(
     commands: &mut Commands,
     row: Entity,
@@ -954,43 +973,50 @@ fn spawn_row_buttons(
             ChildOf(row),
         ))
         .id();
-    let labels: &[&str] = match buttons {
-        RowButtons::Net(_) => &["Descend", "Window", "Panel"],
-        RowButtons::Launch(..) => &["Launch"],
-    };
-    for (k, label) in labels.iter().enumerate() {
-        let mut button = commands.spawn((
-            Button,
-            Node {
-                padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
-                ..default()
-            },
-            BackgroundColor(palette.button_idle),
-            ChildOf(strip),
-        ));
-        match buttons {
-            RowButtons::Net(net) => {
-                button.insert(
-                    [
-                        NetButton::Descend(net),
-                        NetButton::Window(net),
-                        NetButton::Panel(net),
-                    ][k],
-                );
-            }
-            RowButtons::Launch(within, transition) => {
-                button.insert(LaunchButton(within, transition));
+    match buttons {
+        RowButtons::Net { net, window } => {
+            let offered = [
+                (true, "Descend", NetButton::Descend(net)),
+                (window, "Window", NetButton::Window(net)),
+                (true, "Panel", NetButton::Panel(net)),
+            ];
+            for (_, label, button) in offered.into_iter().filter(|(on, _, _)| *on) {
+                spawn_row_button(commands, strip, label, palette).insert(button);
             }
         }
-        button.with_children(|b| {
-            b.spawn((
-                Text::new(*label),
-                TextFont::from_font_size(12.0),
-                TextColor(palette.button_text),
-                Paint::ButtonText,
-            ));
-        });
+        RowButtons::Launch(within, transition) => {
+            spawn_row_button(commands, strip, "Launch", palette)
+                .insert(LaunchButton(within, transition));
+        }
     }
+}
+
+/// One button of a row's strip, with its label; the caller says what it
+/// does.
+fn spawn_row_button<'a>(
+    commands: &'a mut Commands,
+    strip: Entity,
+    label: &str,
+    palette: &crate::theme::Palette,
+) -> EntityCommands<'a> {
+    let mut button = commands.spawn((
+        Button,
+        Node {
+            padding: UiRect::axes(Val::Px(8.0), Val::Px(3.0)),
+            ..default()
+        },
+        BackgroundColor(palette.button_idle),
+        ChildOf(strip),
+    ));
+    button.with_children(|b| {
+        b.spawn((
+            Text::new(label),
+            TextFont::from_font_size(12.0),
+            TextColor(palette.button_text),
+            Paint::ButtonText,
+        ));
+    });
+    button
 }
 
 /// Acts on a net's buttons, for the token selected on the canvas: Descend
@@ -1046,28 +1072,35 @@ fn press_net_buttons(
 /// Acts on a transition's Launch: launches its oldest reservation, with no
 /// value, in the net the inspector shows ([`NetEvents::launch`]); nothing in
 /// a read-only view, as for every request that changes the net. A refusal,
-/// at once or with a later answer of a remote net, is said on the status
-/// line in the net's words, as a refused press of a control is.
+/// at once or with a later answer of a remote net, is said on the line
+/// under the status line in the net's words, as a refused press of a control is.
 fn press_launch_buttons(
     buttons: Query<(&Interaction, &LaunchButton), Changed<Interaction>>,
     view_mode: Res<ViewMode>,
     mut net: NetEvents,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
 ) {
     let mut refused = net.launch_refusals();
     if !view_mode.is_read_only() {
         for (interaction, button) in &buttons {
             if *interaction == Interaction::Pressed {
+                ViewerLog::clear_refusal(&mut log);
                 refused.extend(net.launch(button.0, button.1));
             }
         }
     }
     for refusal in refused {
-        info!(
-            "a launch was refused: {}: {}",
-            refusal.code, refusal.message
+        let became = if may_stand(&refusal.code) {
+            "failed"
+        } else {
+            "was refused"
+        };
+        info!("a launch {became}: {}: {}", refusal.code, refusal.message);
+        log.tell(
+            crate::marked::Said::composed(refusal.line, refusal.message),
+            may_stand(&refusal.code),
+            refusal.within,
         );
-        notes.note_press(refusal.message);
     }
 }
 
@@ -1282,6 +1315,16 @@ fn draw_selection(
 }
 
 /// `yes` or `no`.
+/// How a transition's function runs, in plain words: what of the run's
+/// thread limit it uses, and where.
+fn runs_text(runs: petritype::Runs) -> &'static str {
+    match runs {
+        petritype::Runs::Thread => "on a thread of its own",
+        petritype::Runs::Inline => "inline, on the thread of the call that launches it",
+        petritype::Runs::Async => "async, as a task of an executor, using no thread",
+    }
+}
+
 fn yes_no(flag: bool) -> &'static str {
     if flag { "yes" } else { "no" }
 }
@@ -1295,11 +1338,13 @@ fn token_number(token: TokenId) -> String {
 /// it declares: what it does and how many, `takes one`, `takes a list of
 /// 3`, `reads all` or `inhibits at 2`; its filter as a reader writes it
 /// ([`filter_label`]), `where priority in {"routine"}`; a least above 0,
-/// `at least 2`; the places of its tokens' nets that its body reaches,
-/// each with what the body removes there where its entry states it
-/// ([`reach_text`]), `reaches Orders In, Shots Out (removes 1 or more)`;
-/// and, for an arc that cancels what is reserved in
-/// those nets, the libraries' words for it, `cancels reserved`. An arc that
+/// `at least 2`; the places of its tokens' nets that its transition
+/// function reaches, each with what the function removes there where its
+/// entry states it ([`reach_text`]),
+/// `reaches Orders In, Shots Out (removes 1 or more)`; for an arc
+/// that cancels what is reserved in those nets, the libraries' words for
+/// it, `cancels reserved`; and, for one whose tokens its transition's
+/// binding function chooses, `chosen by its binding function`. An arc that
 /// takes or reads one token without a list is `one`, one that declares a
 /// list of a number `a list of` it, a 1 included, and an inhibitor's count
 /// of 1 `one`.
@@ -1308,7 +1353,7 @@ fn input_arc_text(
     count: Count,
     filter: Option<&FilterSummary>,
     reaches: &[ReachSummary],
-    cancels_reserved: bool,
+    (cancels_reserved, chosen): (bool, bool),
 ) -> String {
     let verb = match does {
         InputDoes::Take => "takes",
@@ -1337,14 +1382,18 @@ fn input_arc_text(
     if cancels_reserved {
         text.push_str(", cancels reserved");
     }
+    if chosen {
+        text.push_str(", chosen by its binding function");
+    }
     text
 }
 
 /// One entry of an arc's reach as the panel says it: the place's name,
-/// then, where the entry states a removal, what the body removes there, in
-/// the rules' words: an exact number, `Door (removes 1)`; a least and a
-/// most, `Log (removes 0 to 2)`; a least alone, `Shots Out (removes 1 or
-/// more)`; or none needed, `Doors Closed (removes any number)`.
+/// then, where the entry states a removal, what the transition function
+/// removes there, in the rules' words: an exact number, `Door (removes 1)`;
+/// a least and a most, `Log (removes 0 to 2)`; a least alone,
+/// `Shots Out (removes 1 or more)`; or none needed,
+/// `Doors Closed (removes any number)`.
 fn reach_text(reach: &ReachSummary) -> String {
     let Some(removal) = reach.removes else {
         return reach.place.clone();
@@ -1369,30 +1418,34 @@ fn reach_text(reach: &ReachSummary) -> String {
     format!("{} (removes {removes})", reach.place)
 }
 
-/// What the panel says of a net's capacity in threads: the cap and how
-/// much of it is in use, `threads: 1.5 of 4 in use`, and, while a body is on
-/// a thread, how many at each share of a thread, `bodies on threads: 1 at 1
-/// per thread, 2 at 4 per thread`.
-pub(crate) fn capacity_rows(capacity: &Capacity) -> Vec<String> {
-    let used = format!("{:.3}", capacity.threads_in_use());
+/// What the panel says of a net's thread limit: how much of it is in use,
+/// `threads: 1.5 of 4 in use`; while a function runs on a thread, how many
+/// at each share of a thread, `functions on threads: 1 at 1 per thread, 2
+/// at 4 per thread`; and while the system refuses a thread, so that every
+/// function on a thread waits for one, `the system refuses a thread`.
+pub(crate) fn thread_limit_rows(threads: &ThreadLimit) -> Vec<String> {
+    let used = format!("{:.3}", threads.threads_in_use());
     let used = used.trim_end_matches('0').trim_end_matches('.');
-    let mut rows = vec![format!("threads: {used} of {} in use", capacity.threads)];
-    if !capacity.in_use.is_empty() {
-        let shares: Vec<String> = capacity
+    let mut rows = vec![format!("threads: {used} of {} in use", threads.limit)];
+    if !threads.in_use.is_empty() {
+        let shares: Vec<String> = threads
             .in_use
             .iter()
-            .map(|(per_thread, bodies)| format!("{bodies} at {per_thread} per thread"))
+            .map(|(per_thread, calls)| format!("{calls} at {per_thread} per thread"))
             .collect();
-        rows.push(format!("bodies on threads: {}", shares.join(", ")));
+        rows.push(format!("functions on threads: {}", shares.join(", ")));
+    }
+    if threads.refused {
+        rows.push("the system refuses a thread".to_string());
     }
     rows
 }
 
 /// Everything the panel says, row by row: about the net `net` views, the
 /// canvas's or, with `inner`, the side panel's inner view's. A selected
-/// transition's state is said as `state_line`, and `still` under it
-/// while its abandoned function runs. `views` are the source's inner
-/// views, and `chosen` the net of a selected token the side panel shows.
+/// transition's state is said as `state_line`, and `still` under it while its
+/// abandoned function has not returned. `views` are the source's inner views,
+/// and `chosen` the net of a selected token the side panel shows.
 #[allow(clippy::too_many_arguments)]
 fn panel_rows(
     net: &NetView,
@@ -1447,8 +1500,8 @@ fn panel_rows(
             rows.push(body(encapsulated_row(net).to_string()));
             rows.extend(shield_row(canvas_shield(views)).map(body));
             rows.push(body(format!("fired: {}", net.counts().landed)));
-            if let Some(capacity) = net.capacity() {
-                rows.extend(capacity_rows(&capacity).into_iter().map(body));
+            if let Some(threads) = net.thread_limit() {
+                rows.extend(thread_limit_rows(&threads).into_iter().map(body));
             }
             // What only a net in process can say.
             let local = net.local();
@@ -1627,6 +1680,7 @@ fn panel_rows(
                         filter,
                         reaches,
                         cancels_reserved,
+                        chosen,
                     } if p == place => {
                         takers.push(format!(
                             "{name} to {}: {}",
@@ -1636,7 +1690,7 @@ fn panel_rows(
                                 count,
                                 filter.as_ref(),
                                 &reaches,
-                                cancels_reserved
+                                (cancels_reserved, chosen)
                             )
                         ));
                     }
@@ -1673,9 +1727,16 @@ fn panel_rows(
                 format!("Transition: {}", info.name),
             ));
             // Its guard in the drawing's words, without the brackets the
-            // drawing sets it in under the name.
+            // drawing sets it in under the name; its binding function, with
+            // the arcs it names; and its placement function by its name.
             if let Some(guard) = &info.guard {
                 rows.push(body(format!("guard: {}", guard_label(guard))));
+            }
+            if let Some(binding) = &info.binding_function {
+                rows.push(body(format!("binding: {}", binding_text(binding))));
+            }
+            if let Some(placement) = &info.placement_function {
+                rows.push(body(format!("placement: {placement}")));
             }
             if let Some(state) = state_line {
                 rows.push(body(format!("state: {state}")));
@@ -1699,6 +1760,9 @@ fn panel_rows(
                 None => {}
             }
             rows.push(body(format!("switched on: {}", yes_no(info.switched_on))));
+            if let Some(runs) = info.runs {
+                rows.push(body(format!("function runs: {}", runs_text(runs))));
+            }
             // Lengths since an instant of the net are counted on its clock.
             let now = net.reading();
             // A timed transition enabled: since when, the start its due
@@ -1747,40 +1811,58 @@ fn panel_rows(
                     .map_or_else(|| "none".to_string(), |e| truncate(e, BLOCK_CHARS))
             )));
 
+            // Each arc of the transition by its name, in declaration order:
+            // an input from its place, its inhibitor arcs last among them,
+            // and an output to its place. Two arcs on one place each show
+            // their own.
+            let mut inputs = Vec::new();
+            let mut outputs = Vec::new();
+            for arc in net.arcs() {
+                match arc {
+                    ArcSummary::Input {
+                        name,
+                        place,
+                        transition: t,
+                        does,
+                        count,
+                        filter,
+                        reaches,
+                        cancels_reserved,
+                        chosen,
+                    } if t == transition => {
+                        inputs.push(format!(
+                            "{name} from {}: {}",
+                            place_name(place),
+                            input_arc_text(
+                                does,
+                                count,
+                                filter.as_ref(),
+                                &reaches,
+                                (cancels_reserved, chosen)
+                            )
+                        ));
+                    }
+                    ArcSummary::Output {
+                        name,
+                        transition: t,
+                        place,
+                        ..
+                    } if t == transition => {
+                        outputs.push(format!("{name} to {}", place_name(place)));
+                    }
+                    _ => {}
+                }
+            }
             rows.push(Row::new(RowKind::Heading, "Inputs"));
             if info.inputs.is_empty() {
                 rows.push(body("none".to_string()));
             }
-            // Each input arc of the transition, in declaration order, its
-            // inhibitor arcs last, by its name, from its place: two arcs on
-            // one place each show their own.
-            for arc in net.arcs() {
-                if let ArcSummary::Input {
-                    name,
-                    place,
-                    transition: t,
-                    does,
-                    count,
-                    filter,
-                    reaches,
-                    cancels_reserved,
-                } = arc
-                    && t == transition
-                {
-                    rows.push(body(format!(
-                        "{name} from {}: {}",
-                        place_name(place),
-                        input_arc_text(does, count, filter.as_ref(), &reaches, cancels_reserved)
-                    )));
-                }
-            }
+            rows.extend(inputs.into_iter().map(body));
             rows.push(Row::new(RowKind::Heading, "Outputs"));
             if info.outputs.is_empty() {
                 rows.push(body("none".to_string()));
             }
-            for &place in &info.outputs {
-                rows.push(body(place_name(place).to_string()));
-            }
+            rows.extend(outputs.into_iter().map(body));
             if let Some(params) = &info.params {
                 rows.push(Row::new(RowKind::Heading, "Params"));
                 if params.is_empty() {
@@ -2233,10 +2315,10 @@ pub(crate) fn firing_times_text(times: crate::reader::FiringTimes, now: LaunchTi
     text
 }
 
-/// What the inspector says of a transition's last landing seen: `last
-/// landing: firing 7`, then the note its body handed back, as text, `note:
-/// held for the parade`, when it handed one; `last landing: none` before
-/// any.
+/// What the inspector says of a transition's last landing seen:
+/// `last landing: firing 7`, then the note its transition function handed
+/// back, as text, `note: held for the parade`, when it handed one;
+/// `last landing: none` before any.
 fn landing_rows(landing: Option<&crate::selection::Landing>) -> Vec<String> {
     let Some(landing) = landing else {
         return vec!["last landing: none".to_string()];
@@ -2352,7 +2434,7 @@ fn remote_rows(remote: &RemoteNet) -> Vec<String> {
         rows.push("Backspace: up".to_string());
     }
     rows.push(format!("generation: {}", remote.generation()));
-    rows.push(format!("version: {}", remote.marking_version()));
+    rows.push(format!("version: {}", remote.marking_stamp()));
     rows.push(format!("connection: {}", remote.status()));
     if let Some(beat) = remote.heartbeat() {
         let now = NetView::of_outer(remote).reading();
@@ -2412,6 +2494,26 @@ mod shop_net;
 #[rustfmt::skip]
 mod traffic_light_net;
 
+/// What the panel says of `transition` of `net`, for the crate's tests.
+#[cfg(test)]
+pub(crate) fn rows_for_test(net: &NetView, transition: TransitionId) -> Vec<String> {
+    panel_rows(
+        net,
+        Selection::Transition(transition),
+        &FiringStats::default(),
+        (None, None),
+        RunMode::Idle,
+        Executor::Threads,
+        &TokenFilter::default(),
+        None,
+        None,
+        0,
+    )
+    .into_iter()
+    .map(|row| row.text)
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2469,9 +2571,9 @@ mod tests {
             .collect()
     }
 
-    /// A transition's last landing is said with the note its body handed
-    /// back, as text; a later landing whose body handed none says none.
-    /// Before any landing, none.
+    /// A transition's last landing is said with the note its transition
+    /// function handed back, as text; a later landing whose function handed
+    /// none says none. Before any landing, none.
     #[test]
     fn a_transitions_last_landing_is_said_with_its_note() {
         use std::time::Duration;
@@ -2643,10 +2745,200 @@ mod tests {
         gate.open();
     }
 
-    /// A transition whose firing timed out says so under its state while
-    /// its abandoned function runs, and no more once it returns.
+    /// A net in process whose `Broken` has a guard that fails each time it
+    /// is asked, beside `Work`, which can fire: the viewer reads the net
+    /// through the library's statuses, so the failure goes no further.
+    /// `Broken` is drawn idle and its state says its guard or a filter
+    /// failed, as one whose priority function failed says that; `Work` is
+    /// lit.
     #[test]
-    fn a_transition_says_its_function_still_runs_after_its_time_out() {
+    fn a_transition_whose_guard_fails_says_so_as_its_state() {
+        use std::time::Duration;
+
+        use petritype::{Guard, Lent, NetBuilder, TakeArc};
+
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace};
+        use crate::thumbnail::{ThumbnailPlugin, ThumbnailSystems};
+        use crate::view::{TransitionState, TransitionView};
+
+        let mut b = NetBuilder::new();
+        let odd = b.place::<u32>("Odd");
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(odd, [7]);
+        b.seed(jobs, [1]);
+        let broken = b
+            .transition(
+                "Broken",
+                (TakeArc::new(odd).named("odd"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .guard(Guard::function("broken", ("odd",), |_: &u32| -> bool {
+                panic!("the guard fails")
+            }))
+            .id();
+        let work = b
+            .transition(
+                "Work",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .id();
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins((MirrorPlugin, ThumbnailPlugin))
+            .insert_resource(NetRes(b.build().expect("it builds")))
+            .insert_resource(Executor::Blocking)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .init_resource::<Theme>()
+            .add_systems(Update, refresh_panel.after(ThumbnailSystems));
+        app.world_mut().spawn((InspectorRoot, Node::default()));
+        app.insert_resource(Inspector { open: true });
+        let state_row = |app: &mut App, transition| {
+            *app.world_mut().resource_mut::<Selection>() = Selection::Transition(transition);
+            app.update();
+            app.update();
+            drawn_rows(app)
+                .into_iter()
+                .find(|row| row.starts_with("state: "))
+        };
+        assert_eq!(
+            state_row(&mut app, broken).as_deref(),
+            Some("state: its guard or a filter failed")
+        );
+        assert_eq!(state_row(&mut app, work).as_deref(), Some("state: enabled"));
+        let mut views = app.world_mut().query::<&TransitionView>();
+        let mut drawn: Vec<_> = views
+            .iter(app.world())
+            .map(|view| (view.id, view.state))
+            .collect();
+        drawn.sort_by_key(|(id, _)| *id);
+        assert_eq!(
+            drawn,
+            [
+                (broken, TransitionState::Idle),
+                (work, TransitionState::Enabled)
+            ]
+        );
+    }
+
+    /// A guard that fails is asked, and its panic printed, once for each
+    /// change of the net in process and question of the library, whatever
+    /// the viewer's systems read, the inspector open on its transition among
+    /// them: never while the net stands, and on a change once for the net's
+    /// statuses, which every system shares, and once for what the net waits
+    /// for, which the status line says; each is a piece of work of its own,
+    /// in which a guard that failed is asked again.
+    #[test]
+    fn a_guard_that_fails_is_asked_once_for_each_change_of_the_net() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use bevy::input::ButtonInput;
+        use petritype::{Guard, Lent, NetBuilder, TakeArc};
+
+        use crate::camera::{UiPointer, ViewCamera};
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::{Executor, Pace, ViewMode};
+        use crate::thumbnail::{ThumbnailPlugin, ThumbnailSystems};
+
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&asked);
+        let mut b = NetBuilder::new();
+        // Exposed, so that the test changes it from outside.
+        b.exposed();
+        let odd = b.place::<u32>("Odd");
+        let jobs = b.place::<u32>("Jobs");
+        b.seed(odd, [7]);
+        b.seed(jobs, [1]);
+        let broken = b
+            .transition(
+                "Broken",
+                (TakeArc::new(odd).named("odd"),),
+                (),
+                |_: Lent<u32>| {},
+            )
+            .guard(Guard::function(
+                "broken",
+                ("odd",),
+                move |_: &u32| -> bool {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    panic!("the guard fails")
+                },
+            ))
+            .id();
+        b.transition(
+            "Work",
+            (TakeArc::new(jobs).named("job"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins((
+                MirrorPlugin,
+                ThumbnailPlugin,
+                crate::legend::LegendPlugin,
+                crate::redraw::DrawOnChangePlugin::default(),
+            ))
+            .insert_resource(NetRes(b.build().expect("it builds")))
+            .insert_resource(Executor::Blocking)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            })
+            .insert_resource(ViewMode::Interactive)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Theme>()
+            .init_resource::<ViewCamera>()
+            .init_resource::<UiPointer>()
+            .add_systems(Update, refresh_panel.after(ThumbnailSystems));
+        crate::controls::build(&mut app);
+        app.world_mut().spawn((InspectorRoot, Node::default()));
+        app.insert_resource(Inspector { open: true });
+        *app.world_mut().resource_mut::<Selection>() = Selection::Transition(broken);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(
+            drawn_rows(&mut app)
+                .into_iter()
+                .find(|row| row.starts_with("state: "))
+                .as_deref(),
+            Some("state: its guard or a filter failed"),
+            "the inspector reads it"
+        );
+
+        asked.store(0, Ordering::SeqCst);
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "while the net stands");
+
+        let net = &mut app.world_mut().resource_mut::<NetRes>().into_inner().0;
+        let odd = net.place_ref::<u32>("Odd").expect("Odd");
+        net.put(odd, 9);
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            2,
+            "a change: the statuses, and what the net waits for"
+        );
+    }
+
+    /// A transition whose firing timed out says so under its state while
+    /// its abandoned function has not returned, and no more once it returns.
+    #[test]
+    fn a_transition_says_its_function_has_not_returned_after_its_time_out() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
@@ -2696,7 +2988,7 @@ mod tests {
         app.insert_resource(Inspector { open: true });
         *app.world_mut().resource_mut::<Selection>() = Selection::Transition(dry);
         app.update();
-        let said = "ran out of time (limit 0.02 s); its function is still running".to_string();
+        let said = "ran out of time (limit 0.02 s); its function has not returned".to_string();
         assert!(!drawn_rows(&mut app).contains(&said));
 
         app.world_mut().resource_mut::<Stepper>().request_fire();
@@ -2874,6 +3166,87 @@ mod tests {
         );
     }
 
+    /// A remote token's full value is shown as `get_token` read it until a
+    /// `mutated` names the token: from then the panel says it is being
+    /// fetched, never the value from before the change, and once asked
+    /// again it shows the new one, as a net in process is read afresh.
+    #[test]
+    fn a_remote_tokens_value_from_before_a_change_is_not_shown_as_current() {
+        use crate::remote::testing::{answer, live_city};
+        use serde_json::json;
+        let (mut remote, handle) = live_city(3);
+        handle.take_sent();
+        let dan = TokenId::new(2);
+        let value = |name: &str| {
+            json!({"id": "2", "place": "Platform@Depot", "type_name": "Passenger",
+                   "marking_stamp": 3, "running": false, "running_stamp": 0, "kind": "json", "value": {"name": name, "ticket": 7}})
+        };
+        let pretty = |name: &str| {
+            serde_json::to_string_pretty(&json!({"name": name, "ticket": 7})).expect("JSON")
+        };
+        let shown = |remote: &RemoteNet| -> Vec<String> {
+            let rows = panel_rows(
+                &NetView::of_remote(remote),
+                Selection::Token {
+                    place: PlaceId::new(1),
+                    token: dan,
+                },
+                &FiringStats::default(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                None,
+                0,
+            );
+            texts(&rows).into_iter().map(str::to_string).collect()
+        };
+        let asked = |handle: &crate::remote::ScriptedHandle| {
+            let sent: Vec<(String, serde_json::Value)> = handle
+                .sent_requests()
+                .into_iter()
+                .map(|(_, method, params)| (method, params))
+                .collect();
+            sent
+        };
+
+        remote.fetch_token(dan);
+        assert_eq!(asked(&handle), [("get_token".into(), json!({"id": "2"}))]);
+        answer(&handle, value("Dan"));
+        remote.pump();
+        let before = shown(&remote);
+        let at = before.iter().position(|row| row == "JSON").expect("JSON");
+        assert_eq!(before[at + 1], pretty("Dan"));
+
+        // Dan's ticket is replaced in place, his name with it.
+        handle.push(
+            json!({"method": "mutated", "params": {"place": "Platform@Depot", "id": "2",
+                                                   "label": "\"Daniel\"",
+                                                   "marking_stamp": 4, "running": false, "running_stamp": 0}})
+            .to_string(),
+        );
+        remote.pump();
+        let meanwhile = shown(&remote);
+        assert!(
+            !meanwhile.contains(&"JSON".to_string()) && !meanwhile.contains(&pretty("Dan")),
+            "the value from before the change: {meanwhile:?}"
+        );
+        assert!(
+            meanwhile.contains(&"fetching the full value...".to_string()),
+            "{meanwhile:?}"
+        );
+
+        // The selection asks again, as it does every frame.
+        remote.fetch_token(dan);
+        assert_eq!(asked(&handle), [("get_token".into(), json!({"id": "2"}))]);
+        answer(&handle, value("Daniel"));
+        remote.pump();
+        let after = shown(&remote);
+        let at = after.iter().position(|row| row == "JSON").expect("JSON");
+        assert_eq!(after[at + 1], pretty("Daniel"));
+    }
+
     #[test]
     fn the_overview_of_an_inner_net_shows_where_it_is() {
         use crate::remote::testing::{answer, cabin, live_city};
@@ -2899,6 +3272,84 @@ mod tests {
                 .descend_blocker(PlaceId::new(0), TokenId::new(1))
                 .as_deref(),
             Some("this token holds no nets")
+        );
+    }
+
+    /// A net's row offers Descend, Window and Panel where the viewer opens
+    /// windows of the operating system's, and Descend and Panel where it
+    /// opens none, as in a page, each button under its own label.
+    #[test]
+    fn a_nets_row_offers_no_window_where_the_viewer_opens_none() {
+        use std::time::Duration;
+
+        use petritype::{Net, NetBuilder};
+
+        use crate::inner_views::OpensWindows;
+        use crate::mirror::{MirrorPlugin, NetRes};
+        use crate::run::Pace;
+        use crate::thumbnail::{ThumbnailPlugin, ThumbnailSystems};
+
+        let offered = |opens_windows: bool| -> Vec<Vec<(String, NetButton)>> {
+            let mut inner = NetBuilder::new();
+            let cargo = inner.place::<u32>("Cargo");
+            inner.seed(cargo, [1, 2]);
+            let inner = inner.build().expect("the inner net builds");
+            let mut b = NetBuilder::new();
+            let yard = b.place_nested::<Net>("Yard");
+            b.seed(yard, [inner]);
+            let net = b.build().expect("the net builds");
+            let token = net.tokens(yard.id()).next().expect("a token").0;
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(OpensWindows(opens_windows))
+                .add_plugins((MirrorPlugin, ThumbnailPlugin))
+                .insert_resource(NetRes(net))
+                .insert_resource(Executor::Blocking)
+                .insert_resource(Pace {
+                    step_tween: Duration::ZERO,
+                    activate_tween: Duration::ZERO,
+                })
+                .init_resource::<Theme>()
+                .add_systems(Update, refresh_panel.after(ThumbnailSystems));
+            app.world_mut().spawn((InspectorRoot, Node::default()));
+            app.insert_resource(Inspector { open: true });
+            *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+                place: yard.id(),
+                token,
+            };
+            app.update();
+            app.update();
+            let mut strips = app.world_mut().query::<(&RowButtons, &Children)>();
+            strips
+                .iter(app.world())
+                .map(|(_, buttons)| {
+                    buttons
+                        .iter()
+                        .filter_map(|button| {
+                            let kind = *app.world().get::<NetButton>(button)?;
+                            let label = app.world().get::<Children>(button)?[0];
+                            Some((app.world().get::<Text>(label)?.0.clone(), kind))
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(
+            offered(true),
+            [vec![
+                ("Descend".to_string(), NetButton::Descend(0)),
+                ("Window".to_string(), NetButton::Window(0)),
+                ("Panel".to_string(), NetButton::Panel(0)),
+            ]],
+            "on a desktop"
+        );
+        assert_eq!(
+            offered(false),
+            [vec![
+                ("Descend".to_string(), NetButton::Descend(0)),
+                ("Panel".to_string(), NetButton::Panel(0)),
+            ]],
+            "in a page"
         );
     }
 
@@ -3295,7 +3746,7 @@ mod tests {
         remote.project(Some(&mammals.effective()));
         // The state under the projection: the fox alone listed, two in all.
         let mut state = zoo();
-        state["marking_version"] = serde_json::json!(4);
+        state["marking_stamp"] = serde_json::json!(4);
         state["marking"]["places"]["Forest"] = serde_json::json!({
             "count": 2, "matching": 1,
             "tokens": [{"id": "1", "label": "Fox", "keys": {"class": "Mammal", "species": "Fox"}}]
@@ -3345,6 +3796,73 @@ mod tests {
         }
     }
 
+    /// A transition says how its function runs in plain words, alike in
+    /// process and over the wire: on a thread of its own, inline, or async
+    /// using no thread; one whose source says a word the protocol does not
+    /// name says nothing of it.
+    #[test]
+    fn a_transition_says_how_its_function_runs_in_plain_words() {
+        use crate::remote::testing::{live_on, no_progress, place, transition, transition_with};
+        use petritype::{Lent, Loan, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        let rack = b.place::<u32>("Rack");
+        b.transition(
+            "Dry",
+            (TakeArc::new(rack).named("pot"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        b.transition(
+            "Glaze",
+            (TakeArc::new(rack).named("pot"),),
+            (),
+            |_: Lent<u32>| {},
+        )
+        .inline();
+        b.transition_async(
+            "Ship",
+            (TakeArc::new(rack).named("pot"),),
+            (),
+            |_: Loan<u32>| async {},
+        );
+        let workshop = b.build().expect("the workshop builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 4, "runtime": "rust", "net": "workshop", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
+            "topology": {
+                "places": [place("Rack")],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition("Dry"),
+                    transition_with("Glaze", serde_json::json!({"runs": "inline"})),
+                    transition_with("Ship", serde_json::json!({"runs": "async"})),
+                    transition_with("Fly", serde_json::json!({"runs": "by air"})),
+                ],
+                "arcs": [],
+            },
+            "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let said = |net: &NetView, transition: u32| -> Vec<String> {
+            rows_of(net, Selection::Transition(TransitionId::new(transition)))
+                .into_iter()
+                .filter(|row| row.starts_with("function runs: "))
+                .collect()
+        };
+        for net in [NetView::of_local(&workshop), NetView::of_remote(&remote)] {
+            assert_eq!(said(&net, 0), ["function runs: on a thread of its own"]);
+            assert_eq!(
+                said(&net, 1),
+                ["function runs: inline, on the thread of the call that launches it"]
+            );
+            assert_eq!(
+                said(&net, 2),
+                ["function runs: async, as a task of an executor, using no thread"]
+            );
+        }
+        assert!(said(&NetView::of_remote(&remote), 3).is_empty());
+    }
+
     /// Two input arcs of one transition on one place each show their own
     /// filter among the transition's inputs: the ballroom's `Dance` takes a
     /// lady and a gentleman from `Floor`, in process and remote.
@@ -3373,8 +3891,8 @@ mod tests {
         );
         let ballroom = b.build().expect("the ballroom builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "ballroom", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "ballroom", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Floor", "type_name": null, "serializable": false,
                             "keys": [{"name": "role", "kind": "string"}]}, place("Couples")],
@@ -3392,7 +3910,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         for net in [NetView::of_local(&ballroom), NetView::of_remote(&remote)] {
             assert_rows(
@@ -3401,6 +3919,117 @@ mod tests {
                 &[
                     "lady from Floor: takes one where role = \"lady\"",
                     "gentleman from Floor: takes one where role = \"gentleman\"",
+                ],
+            );
+        }
+    }
+
+    /// Each output arc of a transition is said by its name, to its place,
+    /// as each input arc is by its name, from its place, so two arcs into
+    /// one place each show their own: the kitchen's `Taste` takes two
+    /// plates from `Pass` and passes both back along `second_back` and
+    /// `first_back`, declared in that order, and writes a note into `Log`,
+    /// in process and remote.
+    #[test]
+    fn two_arcs_into_one_place_are_each_said_by_their_name() {
+        use crate::remote::testing::{live_on, no_progress, place, transition};
+        use petritype::{Lent, NetBuilder, PassOn, TakeArc};
+
+        let mut b = NetBuilder::new();
+        let checks = b.place::<String>("Checks");
+        let pass = b.place::<String>("Pass");
+        let log = b.place::<String>("Log");
+        b.transition(
+            "Taste",
+            (
+                TakeArc::new(checks).named("check"),
+                TakeArc::new(pass).named("first"),
+                TakeArc::new(pass).named("second"),
+            ),
+            (
+                pass.named("second_back").passing_on("second"),
+                pass.named("first_back").passing_on("first"),
+                log.named("note"),
+            ),
+            |_: Lent<String>,
+             first: Lent<String>,
+             second: Lent<String>|
+             -> (PassOn<String>, PassOn<String>, String) {
+                (second.pass_on(), first.pass_on(), String::new())
+            },
+        );
+        let kitchen = b.build().expect("the kitchen builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
+            "topology": {
+                "places": [place("Checks"), place("Pass"), place("Log")],
+                "tie_break": "first_declared",
+                "transitions": [transition("Taste")],
+                "arcs": [
+                    {"name": "check", "place": "Checks", "transition": "Taste",
+                     "direction": "in", "does": "take"},
+                    {"name": "first", "place": "Pass", "transition": "Taste",
+                     "direction": "in", "does": "take"},
+                    {"name": "second", "place": "Pass", "transition": "Taste",
+                     "direction": "in", "does": "take"},
+                    {"name": "second_back", "place": "Pass", "transition": "Taste",
+                     "direction": "out", "count": {"as_many_as": "second"},
+                     "passes_on": "second"},
+                    {"name": "first_back", "place": "Pass", "transition": "Taste",
+                     "direction": "out", "count": {"as_many_as": "first"},
+                     "passes_on": "first"},
+                    {"name": "note", "place": "Log", "transition": "Taste",
+                     "direction": "out", "count": 1},
+                ],
+            },
+            "marking": {"places": {}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        // The rows under `heading`, up to the next heading or the end.
+        let under = |rows: &[Row], heading: &str| -> Vec<String> {
+            let from = rows
+                .iter()
+                .position(|row| row.kind == RowKind::Heading && row.text == heading)
+                .unwrap_or_else(|| panic!("no {heading:?} in {rows:?}"));
+            rows[from + 1..]
+                .iter()
+                .take_while(|row| row.kind != RowKind::Heading)
+                .map(|row| row.text.clone())
+                .collect()
+        };
+        for net in [NetView::of_local(&kitchen), NetView::of_remote(&remote)] {
+            let rows = panel_rows(
+                &net,
+                Selection::Transition(TransitionId::new(0)),
+                &FiringStats::default(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                None,
+                0,
+            );
+            assert_eq!(
+                under(&rows, "Inputs"),
+                [
+                    "check from Checks: takes one",
+                    "first from Pass: takes one",
+                    "second from Pass: takes one",
+                ]
+            );
+            assert_eq!(
+                under(&rows, "Outputs"),
+                ["second_back to Pass", "first_back to Pass", "note to Log"]
+            );
+            assert_rows(
+                &net,
+                Selection::Place(pass.id()),
+                &[
+                    "Filled by",
+                    "second_back from Taste",
+                    "first_back from Taste",
                 ],
             );
         }
@@ -3485,8 +4114,8 @@ mod tests {
         );
         let kitchen = b.build().expect("the kitchen builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "kitchen", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "kitchen", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Eggs"), place("Recipes"), place("Closed"),
                            {"name": "Orders", "type_name": null, "serializable": false, "keys": [{"name": "priority", "kind": "string"}]},
@@ -3526,7 +4155,7 @@ mod tests {
                 ],
             },
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let t = TransitionId::new;
         for net in [NetView::of_local(&kitchen), NetView::of_remote(&remote)] {
@@ -3688,8 +4317,8 @@ mod tests {
             {"name": "weight", "kind": "real"}, {"name": "zone", "kind": "whole"},
             {"name": "courier", "kind": "string", "optional": true}]);
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "depot", "generation": 1,
-            "marking_version": 1, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "depot", "generation": 1,
+            "marking_stamp": 1, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Dock", "type_name": null, "serializable": false, "keys": keys}, {"name": "Heavy", "type_name": null, "serializable": false, "keys": keys},
                            {"name": "Held", "type_name": null, "serializable": false, "keys": keys}, place("Out")],
@@ -3723,7 +4352,7 @@ mod tests {
             },
             "marking": {"places": {"Dock": {"count": 1, "tokens": [
                 {"id": "0", "label": "Parcel", "keys": {"weight": 12.5, "zone": 2}}]}}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let t = TransitionId::new;
         for net in [NetView::of_local(&depot), NetView::of_remote(&remote)] {
@@ -3802,8 +4431,8 @@ mod tests {
         // The shop's reader of `Promotions`, the survey.
         let shop = shop_net::build_shop().expect("the shop builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "shop", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "shop", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [{"name": "Orders", "type_name": null, "serializable": false, "port": true}, {"name": "Promotions", "type_name": null, "serializable": false, "port": true},
                            place("Priced"), place("Savings")],
@@ -3820,7 +4449,7 @@ mod tests {
                      "direction": "out", "count": 1},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         for net in [NetView::of_local(&shop.net), NetView::of_remote(&remote)] {
             assert_rows(
@@ -3845,8 +4474,8 @@ mod tests {
         // says the guard that holds it.
         let light = traffic_light_net::build_traffic_light().expect("the traffic light builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "traffic-light", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "traffic-light", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("Light"), {"name": "Waiting", "type_name": null, "serializable": false, "port": true},
                            place("Passed")],
@@ -3865,7 +4494,7 @@ mod tests {
                     {"name": "light", "place": "Light", "transition": "Change", "direction": "out", "count": 1},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         for (net, cars) in [
             (NetView::of_local(&light.net), "takes all"),
@@ -3952,8 +4581,8 @@ mod tests {
         ));
         let roll_call = b.build().expect("the roll call builds");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "roll-call", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "roll-call", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Barracks", "type_name": null, "serializable": false, "keys": [{"name": "leader", "kind": "string"}]},
@@ -3987,7 +4616,7 @@ mod tests {
                     {"name": "entry", "place": "Roll", "transition": "Inspect", "direction": "out", "count": 1},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         for net in [NetView::of_local(&roll_call), NetView::of_remote(&remote)] {
             assert_rows(
@@ -4079,8 +4708,8 @@ mod tests {
         );
         let couriers_net = b.build().expect("the couriers build");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "couriers", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "couriers", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Couriers", "type_name": null, "serializable": false, "keys": [{"name": "name", "kind": "string"}]},
@@ -4117,7 +4746,7 @@ mod tests {
                      "direction": "out", "count": 1},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let guard_rows = |net: &NetView, transition: u32| -> Vec<String> {
             let rows = panel_rows(
@@ -4156,6 +4785,121 @@ mod tests {
                 ["guard: call.courier = courier.name and (loaded)"]
             );
             assert!(guard_rows(&net, 2).is_empty(), "Rest has no guard");
+        }
+    }
+
+    /// A transition with a placement function says it by its name under
+    /// its guard, as the drawings have it after the guard row: `placement:
+    /// route`. One without says nothing of one. In process and remote, and
+    /// on the kitchen (protocol §11), whose `Line Up` alone has one, in
+    /// process and over the Rust runner.
+    #[test]
+    fn a_transition_says_its_placement_function_by_its_name_under_its_guard() {
+        use crate::remote::testing::{
+            conformance_net, live_on, no_progress, place, transition, transition_with,
+        };
+        use petritype::{Guard, Lent, NetBuilder, Placement, PlacementFunction, TakeArc};
+
+        // `Split` takes a number and puts it in `Out` as its placement
+        // function `route` says, while its guard `positive` passes;
+        // `Drain` takes one from `Out`.
+        let mut b = NetBuilder::new();
+        let inbox = b.place::<u32>("Inbox");
+        let out = b.place::<u32>("Out");
+        let to_out = out.named("out").at_most(1);
+        let handle = to_out.arc_ref();
+        b.transition(
+            "Split",
+            (TakeArc::new(inbox).named("inbox"),),
+            (to_out,),
+            (|n: Lent<u32>| *n)
+                .placement_function("route", move |n: u32| Placement::new().along(&handle, n)),
+        )
+        .guard(Guard::function("positive", ("inbox",), |n: &u32| *n > 0));
+        b.transition(
+            "Drain",
+            (TakeArc::new(out).named("out"),),
+            (),
+            |_: Lent<u32>| {},
+        );
+        let built = b.build().expect("the net builds");
+        let (remote, _handle) = live_on(serde_json::json!({
+            "protocol_version": 4, "runtime": "rust", "net": "split", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
+            "topology": {
+                "places": [place("Inbox"), place("Out")],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition_with("Split", serde_json::json!({
+                        "guard": {"function": "positive"},
+                        "placement_function": {"function": "route"}})),
+                    transition("Drain"),
+                ],
+                "arcs": [
+                    {"name": "inbox", "place": "Inbox", "transition": "Split", "direction": "in",
+                     "does": "take"},
+                    {"name": "out", "place": "Out", "transition": "Split", "direction": "out",
+                     "at_least": 0, "at_most": 1},
+                    {"name": "out", "place": "Out", "transition": "Drain", "direction": "in",
+                     "does": "take"},
+                ],
+            },
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+        }));
+        let rows = |net: &NetView, transition: TransitionId| -> Vec<String> {
+            let rows = panel_rows(
+                net,
+                Selection::Transition(transition),
+                &FiringStats::default(),
+                (None, None),
+                RunMode::Idle,
+                Executor::Threads,
+                &TokenFilter::default(),
+                None,
+                None,
+                0,
+            );
+            texts(&rows).into_iter().map(str::to_string).collect()
+        };
+        let placements = |rows: &[String]| -> Vec<String> {
+            rows.iter()
+                .filter(|row| row.starts_with("placement"))
+                .cloned()
+                .collect()
+        };
+        for net in [NetView::of_local(&built), NetView::of_remote(&remote)] {
+            let split = rows(&net, TransitionId::new(0));
+            assert_eq!(
+                split[..3],
+                ["Transition: Split", "guard: positive", "placement: route"],
+                "{split:?}"
+            );
+            assert_eq!(placements(&split), ["placement: route"], "{split:?}");
+            let drain = rows(&net, TransitionId::new(1));
+            assert!(placements(&drain).is_empty(), "{drain:?}");
+        }
+
+        let (kitchen, remote) = conformance_net("kitchen");
+        for net in [NetView::of_local(&kitchen), NetView::of_remote(&remote)] {
+            let transitions = net.transitions();
+            assert!(
+                transitions
+                    .iter()
+                    .any(|transition| transition.name == "Line Up")
+            );
+            for transition in transitions {
+                let said = rows(&net, transition.id);
+                if transition.name == "Line Up" {
+                    assert_eq!(said[1], "placement: soup_salad_soup", "{said:?}");
+                    assert_eq!(placements(&said).len(), 1, "{said:?}");
+                } else {
+                    assert!(
+                        placements(&said).is_empty(),
+                        "{}: {said:?}",
+                        transition.name
+                    );
+                }
+            }
         }
     }
 
@@ -4218,8 +4962,8 @@ mod tests {
         );
         let trays = b.build().expect("the trays build");
         let (remote, _handle) = live_on(serde_json::json!({
-            "protocol_version": 3, "runtime": "rust", "net": "trays", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "trays", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     place("Orders"),
@@ -4252,7 +4996,7 @@ mod tests {
                      "does": "take", "cancels_reserved": true},
                 ],
             },
-            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "marking": {"places": {}}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         }));
         let collect = "takes one where busy = false, reaches Shots Out, Orders In";
         for net in [NetView::of_local(&trays), NetView::of_remote(&remote)] {
@@ -4292,16 +5036,17 @@ mod tests {
         }
     }
 
-    /// What a body removes in the nets its arc takes is said beside the
-    /// place in the arc's reach, in process and over the Rust runner alike,
-    /// on the conformance nets (protocol §5.1): in `trays`, `Collect`
-    /// removes at least one shot from a unit's `Shots Out`, and `Change
-    /// Order` exactly one order from its `Orders In` as it moves the change
-    /// in; in `transit`, `Alight` removes exactly one passenger at a
-    /// vehicle's `Door`, and `Arrive` any number from `Doors Closed`. An
-    /// entry that states no removal is its place alone, as `Hand Over`'s.
+    /// What a transition function removes in the nets its arc takes is said
+    /// beside the place in the arc's reach, in process and over the Rust
+    /// runner alike, on the conformance nets (protocol §5.1): in `trays`,
+    /// `Collect` removes at least one shot from a unit's `Shots Out`, and
+    /// `Change Order` exactly one order from its `Orders In` as it moves
+    /// the change in; in `transit`, `Alight` removes exactly one passenger
+    /// at a vehicle's `Door`, and `Arrive` any number from `Doors Closed`.
+    /// An entry that states no removal is its place alone, as
+    /// `Hand Over`'s.
     #[test]
-    fn a_reach_says_what_its_body_removes_in_process_and_over_the_wire() {
+    fn a_reach_says_what_its_transition_function_removes_in_process_and_over_the_wire() {
         use crate::remote::testing::conformance_net;
 
         let says = |name: &str, rows: &[(&str, &str)]| {
@@ -4643,7 +5388,7 @@ mod tests {
     /// how many times, and the library's words for the last failure. The
     /// net carries on, and nothing is said while none has failed. Its
     /// executor is named, `blocking` for one whose frames wait for their
-    /// bodies.
+    /// transition functions.
     #[test]
     fn the_overview_says_that_an_observer_of_the_net_in_process_failed() {
         use petritype::{Event, Launch, Lent, NetBuilder, TakeArc};
@@ -5184,8 +5929,8 @@ mod tests {
         use crate::remote::testing::no_progress;
         use serde_json::json;
         let mut cabin = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
-            "marking_version": 5, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
+            "marking_stamp": 5, "running": false, "running_stamp": 0,
             "path": [{"place": "Depot", "token": "1", "net": "cabin"}],
             "nested_id": "7", "template": "Cabin",
             "topology": {
@@ -5199,8 +5944,8 @@ mod tests {
                 "nets": [{"name": "luggage", "nested_id": "9",
                           "path": [{"place": "Depot", "token": "1", "net": "cabin"},
                                    {"place": "Racks", "token": "3", "net": "luggage"}],
-                          "count": 0}]}]}}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+                          "marking_stamp": 0, "count": 0}]}]}}},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         if exposed {
             cabin["topology"]["exposed"] = json!(true);
@@ -5213,8 +5958,8 @@ mod tests {
         use crate::remote::testing::{no_progress, place};
         use serde_json::json;
         let mut luggage = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "luggage", "generation": 1,
-            "marking_version": 2, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "luggage", "generation": 1,
+            "marking_stamp": 2, "running": false, "running_stamp": 0,
             "path": [{"place": "Depot", "token": "1", "net": "cabin"},
                      {"place": "Racks", "token": "3", "net": "luggage"}],
             "nested_id": "9",
@@ -5223,7 +5968,7 @@ mod tests {
                                     place("Ledger")],
                          "transitions": [], "arcs": [], "tie_break": "first_declared"},
             "marking": {"places": {}},
-            "transitions": {}, "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "transitions": {}, "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         if kind == Kind::Exposed {
             luggage["topology"]["exposed"] = json!(true);
@@ -5402,7 +6147,8 @@ mod tests {
         use crate::controls::token_tip;
         use crate::remote::testing::{city, live_on};
 
-        // In process: Look reads the light, its body held at a gate.
+        // In process: Look reads the light, its transition function held at
+        // a gate.
         let gate = crate::gate::Gate::default();
         let looking = gate.clone();
         let mut b = NetBuilder::new();
@@ -5479,8 +6225,9 @@ mod tests {
 
     /// What the hover and the inspector say a row of reading external state
     /// means.
-    const READS_OUTSIDE: &str = "its guard, a filter or its priority reads what the net does not \
-                                 hold, so the net asks again rather than keeping the answer";
+    const READS_OUTSIDE: &str = "its guard, a filter, its priority or its binding function \
+                                 reads what the net does not hold, so the net asks again rather \
+                                 than keeping the answer";
 
     /// A transition's firings in flight are said each by its id with its
     /// time so far, counted from its launch as the state gives it, for a
@@ -5763,7 +6510,7 @@ mod tests {
                 activate_tween: Duration::ZERO,
             })
             .init_resource::<Theme>()
-            .init_resource::<OuterNotes>()
+            .init_resource::<ViewerLog>()
             .add_systems(
                 Update,
                 (press_launch_buttons, refresh_panel.after(ThumbnailSystems)),
@@ -5958,8 +6705,8 @@ mod tests {
             ]
         );
         let (id, _, _) = handle.sent_requests().pop().expect("the second launch");
-        let words = "launching 'Sit' is refused: transition 'Sit' of net 'cabin' has no firing \
-                     reserved; a launch launches a firing that waits for it";
+        let words = "launching 'Sit' is refused: transition 'Sit' of net 'Cabin' (nested_id 7) \
+                     does not wait for its launch; its firings launch as they are chosen";
         handle.push(
             serde_json::json!({"id": id, "error": {"code": "not_reserved", "message": words}})
                 .to_string(),
@@ -5974,6 +6721,21 @@ mod tests {
                 .map(|refused| (refused.code.as_str(), refused.message.as_str()))
                 .collect::<Vec<_>>(),
             [("not_reserved", words)]
+        );
+        // One launched, with a key that failed after it: the key, from the
+        // answer's fields.
+        let (first, _, _) = handle.sent_requests().remove(0);
+        let data = serde_json::json!({"key": "aboard", "place": "Depot", "token": "1"});
+        let error = serde_json::json!({"code": "key_failed", "message": "no one", "data": data});
+        handle.push(serde_json::json!({"id": first, "error": error}).to_string());
+        world.resource_mut::<RemoteNet>().pump();
+        let failed = world
+            .run_system_once(|mut net: NetEvents| net.launch_refusals())
+            .expect("the system runs");
+        let line = failed[0].line.as_ref().map(crate::marked::Marked::text);
+        assert_eq!(
+            line.as_deref(),
+            Some("key aboard of token 1 at Depot failed")
         );
         handle.take_sent();
         world.insert_resource(ViewMode::ReadOnly);

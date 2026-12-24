@@ -118,8 +118,8 @@ fn read_at<T: Send + 'static>(app: &mut App, place: PlaceId, ask: fn(NetView, Pl
         .expect("the reader runs")
 }
 
-/// An app on `net` in process, each frame waiting for its bodies and moves
-/// instant.
+/// An app on `net` in process, each frame waiting for its transition
+/// functions and moves instant.
 fn in_process(net: Net) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)

@@ -42,6 +42,7 @@ use crate::view::{
     TokenFill, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
     ViewFilter, ViewIndex,
 };
+use crate::viewer_log::{self, LogSettings, SaveLog, ViewerLog};
 use crate::waiting::Ready;
 
 /// The z a place or transition is drawn at.
@@ -189,7 +190,7 @@ pub enum MirrorSystems {
     /// then spawn the view entities and lay them out, if the net is not the
     /// one the view was built from.
     Build,
-    /// For a net in process, land finished bodies, then launch
+    /// For a net in process, land what has returned, then launch
     /// whatever the [`RunMode`] says; for a remote net, send `start`,
     /// `stop` or `step` as the mode says and follow the step's phases.
     Step,
@@ -221,9 +222,12 @@ impl Plugin for MirrorPlugin {
             .init_resource::<Pace>()
             .init_resource::<Executor>()
             .init_resource::<Stepper>()
+            .init_resource::<ViewerLog>()
+            .init_resource::<LogSettings>()
             .init_resource::<Launches>()
             .init_resource::<HeldFailures>()
             .init_resource::<run::ClockSleep>()
+            .init_resource::<run::SpawnerSeenTo>()
             .init_resource::<Generation>()
             .init_resource::<ViewIndex>()
             .init_resource::<LayoutRes>()
@@ -235,14 +239,19 @@ impl Plugin for MirrorPlugin {
             .init_resource::<LocalViews>()
             .add_message::<PetritypeEvent>()
             .add_message::<ResetNet>()
+            .add_message::<SaveLog>()
             .add_message::<run::ClockRequest>()
             .add_systems(
                 Startup,
                 (
                     reader::check_source,
                     reader::keep_record.run_if(resource_exists::<NetRes>),
+                    run::give_spawner.run_if(resource_exists::<NetRes>),
                     remote::pump.run_if(resource_exists::<RemoteNet>),
                     build_view,
+                    // What the first frame's lines or the log handed over
+                    // told, which the next frame's would forget.
+                    crate::abandoned::tell_late,
                 )
                     .chain(),
             )
@@ -263,6 +272,9 @@ impl Plugin for MirrorPlugin {
                         reset::reset_net
                             .run_if(resource_exists::<NetRes>)
                             .run_if(run::interactive),
+                        // For a net swapped in since the last frame, or
+                        // built by the reset.
+                        run::give_spawner.run_if(resource_exists::<NetRes>),
                         remote::drive::reset
                             .run_if(resource_exists::<RemoteNet>)
                             .run_if(run::interactive),
@@ -342,8 +354,17 @@ impl Plugin for MirrorPlugin {
                         )
                             .chain(),
                         // Once more, for a double-click that descended: the
-                        // canvas is the net it shows at the end of a frame.
-                        build_view,
+                        // canvas is the net it shows at the end of a frame;
+                        // and after the frame's last drain, the abandoned
+                        // functions that went wrong as they ended.
+                        (
+                            build_view,
+                            crate::abandoned::tell_late,
+                            // What the frame told, for the viewer's log.
+                            viewer_log::keep_lines,
+                            viewer_log::save_log,
+                        )
+                            .chain(),
                     )
                         .chain()
                         .in_set(MirrorSystems::Refresh),
@@ -518,6 +539,9 @@ pub(crate) fn spawn_view(
         .map(TransitionSummary::layout_transition)
         .collect();
     let all_arcs = view.arcs();
+    // Every arc, shown or not, for the arc a firing's token travels.
+    index.arc_places = arc_places(&all_arcs);
+    index.unknown_inputs = unknown_inputs(&all_arcs);
     // The net's groups, in the order it declares them: the open ones are
     // framed in it (DESIGN §3.13).
     let groups = view.groups();
@@ -742,18 +766,6 @@ pub(crate) fn spawn_view(
         // Which of the arcs joining the two it is, in declaration order.
         let fan = Fan::of(layout, (from, to), ends.len());
         ends.push(kind);
-        if let (
-            LayoutNode::Place(place),
-            LayoutNode::Transition(transition),
-            ArcViewKind::Input(kind),
-        ) = (from, to, kind)
-        {
-            index
-                .inputs
-                .entry((place, transition))
-                .or_default()
-                .push(kind);
-        }
         // An arc with an end hidden in a closed group's box is drawn as
         // one of its arrows, below, and one inside a box not at all.
         if layout.hidden_in(from).is_some() || layout.hidden_in(to).is_some() {
@@ -950,10 +962,10 @@ pub(crate) fn spawn_view(
 }
 
 /// How the arrows of one reach entry are drawn (DESIGN §3.16), in order:
-/// for what the body puts there, an output arc's, into the cell; for what
-/// it removes there, an arc's that takes as many, out of it. An entry that
-/// states no removal removes nothing, and one that states a removal and no
-/// put puts nothing, so an entry has one arrow or both.
+/// for what the transition function puts there, an output arc's, into the
+/// cell; for what it removes there, an arc's that takes as many, out of it.
+/// An entry that states no removal removes nothing, and one that states a
+/// removal and no put puts nothing, so an entry has one arrow or both.
 pub(crate) fn reach_kinds(reach: &ReachSummary) -> Vec<ArcViewKind> {
     let puts = reach.count.is_some() || reach.removes.is_none();
     let removes = reach
@@ -1145,6 +1157,42 @@ pub(crate) struct Apply<'a, 'w, 's> {
     pub(crate) root: Option<Entity>,
 }
 
+/// The place of each of `arcs`, by its transition and side, in their
+/// order: the order a firing's events number a transition's arcs on a
+/// side in ([`ViewIndex::arc_places`]).
+pub(crate) fn arc_places(arcs: &[ArcSummary]) -> HashMap<(TransitionId, GhostSide), Vec<PlaceId>> {
+    let mut places: HashMap<(TransitionId, GhostSide), Vec<PlaceId>> = HashMap::new();
+    for arc in arcs {
+        let side = match arc {
+            ArcSummary::Input { .. } => GhostSide::Input,
+            ArcSummary::Output { .. } => GhostSide::Output,
+        };
+        places
+            .entry((arc.transition(), side))
+            .or_default()
+            .push(arc.place());
+    }
+    places
+}
+
+/// The input arcs of `arcs` that do what this version does not know, by
+/// their transition and their position among its input arcs
+/// ([`ViewIndex::unknown_inputs`]).
+pub(crate) fn unknown_inputs(arcs: &[ArcSummary]) -> HashSet<(TransitionId, usize)> {
+    let mut seen: HashMap<TransitionId, usize> = HashMap::new();
+    let mut unknown = HashSet::new();
+    for arc in arcs {
+        if let Some(input) = arc.input() {
+            let k = seen.entry(arc.transition()).or_default();
+            if input.does == InputDoes::Unknown {
+                unknown.insert((arc.transition(), *k));
+            }
+            *k += 1;
+        }
+    }
+    unknown
+}
+
 /// One arc a token travels, by its transition, its side and which of the
 /// arcs between that transition and the token's place on that side it is,
 /// from 0, in declaration order ([`Fan`]).
@@ -1156,20 +1204,20 @@ type ByArc = (PlaceId, TokenId, Option<usize>);
 
 /// Each token of a firing of `transition` on `side`, `consumed` (or given
 /// back) on the input side, `produced` on the output side, with the arc it
-/// travels ([`ViewIndex::arcs_travelled`]): a consumed token by the
-/// consuming arc that took it, among the consuming arcs between its
-/// place and the transition (protocol §5.1).
+/// travels: the one its event names ([`ViewIndex::arc_travelled`],
+/// protocol §5.1).
 fn by_arc(
     index: &ViewIndex,
     transition: TransitionId,
     side: GhostSide,
-    tokens: &[(PlaceId, TokenId)],
+    tokens: &[PlacedToken],
 ) -> Vec<ByArc> {
-    let nths = index.arcs_travelled(transition, tokens.iter().map(|&(place, _)| (place, side)));
     tokens
         .iter()
-        .zip(nths)
-        .map(|(&(place, token), nth)| (place, token, nth))
+        .map(|token| {
+            let nth = index.arc_travelled(transition, (token.place, side, token.arc));
+            (token.place, token.id, nth)
+        })
         .collect()
 }
 
@@ -1646,7 +1694,7 @@ impl Apply<'_, '_, '_> {
     fn consumed(
         &mut self,
         (firing, transition): (FiringId, TransitionId),
-        consumed: &[(PlaceId, TokenId)],
+        consumed: &[PlacedToken],
     ) {
         for (place, token, nth) in by_arc(self.index, transition, GhostSide::Input, consumed) {
             self.depart(place, token, (firing, transition), nth);
@@ -1658,7 +1706,7 @@ impl Apply<'_, '_, '_> {
     fn produced(
         &mut self,
         (firing, transition): (FiringId, TransitionId),
-        produced: &[(PlaceId, TokenId)],
+        produced: &[PlacedToken],
     ) {
         for (place, token, nth) in by_arc(self.index, transition, GhostSide::Output, produced) {
             let from = nth.map(|nth| (transition, GhostSide::Output, nth));
@@ -1683,7 +1731,7 @@ impl Apply<'_, '_, '_> {
 /// is [`Requested`](FiringPhase::Requested) or
 /// [`Absorbing`](FiringPhase::Absorbing)), the tokens a firing sends out of
 /// its transition wait for the inputs' travel time before they move: a
-/// fast body can land in the same frame it launched, and the playback
+/// fast firing can land in the same frame it launched, and the playback
 /// still reads as in, then out (DESIGN §4.4).
 ///
 /// So do those of a remote firing nobody here asked for whose landing comes
@@ -1837,7 +1885,7 @@ impl Apply<'_, '_, '_> {
             // A reservation's tokens stay drawn where they stood, held,
             // until its launch, which sends them in.
             NetEvent::Reserved { firing, tokens, .. } => {
-                self.index.waiting.insert(*firing, taken(tokens));
+                self.index.waiting.insert(*firing, taken_by_arc(tokens));
             }
             NetEvent::Launched {
                 firing,
@@ -1847,7 +1895,7 @@ impl Apply<'_, '_, '_> {
             } => {
                 self.flash_group(LayoutNode::Transition(*transition));
                 let took = match tokens {
-                    Some(tokens) => taken(tokens),
+                    Some(tokens) => taken_by_arc(tokens),
                     None => self.index.waiting.remove(firing).unwrap_or_default(),
                 };
                 self.consumed((*firing, *transition), &took);
@@ -1890,7 +1938,7 @@ impl Apply<'_, '_, '_> {
                 ..
             } => {
                 self.index.flying.remove(firing);
-                self.produced((*firing, *transition), &placed(produced));
+                self.produced((*firing, *transition), produced);
             }
             NetEvent::Failed {
                 firing,
@@ -1913,7 +1961,7 @@ impl Apply<'_, '_, '_> {
                 let wait = self.inputs_left(*firing);
                 let hold = std::mem::replace(&mut self.hold, wait);
                 for (place, token, nth) in
-                    by_arc(self.index, *transition, GhostSide::Input, &placed(put_back))
+                    by_arc(self.index, *transition, GhostSide::Input, put_back)
                 {
                     let from = nth.map(|nth| (*transition, GhostSide::Input, nth));
                     self.arrive(place, token, from, None);
@@ -1973,18 +2021,34 @@ pub(crate) fn taken(tokens: &[InputToken]) -> Vec<(PlaceId, TokenId)> {
         .collect()
 }
 
+/// The tokens a firing took, not those it read, each with the input arc
+/// that took it, as a [`Failed`](NetEvent::Failed) lists them put back.
+pub(crate) fn taken_by_arc(tokens: &[InputToken]) -> Vec<PlacedToken> {
+    tokens
+        .iter()
+        .filter(|token| token.does == Does::Take)
+        .map(|token| PlacedToken {
+            arc: token.arc,
+            place: token.place,
+            id: token.id,
+        })
+        .collect()
+}
+
 /// Tokens a firing placed, produced or put back, and where they are.
 pub(crate) fn placed(tokens: &[PlacedToken]) -> Vec<(PlaceId, TokenId)> {
     tokens.iter().map(|token| (token.place, token.id)).collect()
 }
 
-/// For tests: a launch's tokens, each taken by the input arc 0.
+/// For tests: a launch's tokens, each taken by the input arc of its
+/// position, as one token an arc in the order declared takes them.
 #[cfg(test)]
 pub(crate) fn takes(tokens: &[(PlaceId, TokenId)]) -> Vec<InputToken> {
     tokens
         .iter()
-        .map(|&(place, id)| InputToken {
-            arc: 0,
+        .enumerate()
+        .map(|(arc, &(place, id))| InputToken {
+            arc,
             place,
             id,
             does: Does::Take,
@@ -1992,12 +2056,14 @@ pub(crate) fn takes(tokens: &[(PlaceId, TokenId)]) -> Vec<InputToken> {
         .collect()
 }
 
-/// For tests: tokens a firing placed, each by the arc 0.
+/// For tests: tokens a firing placed, each by the arc of its position, as
+/// one token an arc in the order declared places them.
 #[cfg(test)]
 pub(crate) fn puts(tokens: &[(PlaceId, TokenId)]) -> Vec<PlacedToken> {
     tokens
         .iter()
-        .map(|&(place, id)| PlacedToken { arc: 0, place, id })
+        .enumerate()
+        .map(|(arc, &(place, id))| PlacedToken { arc, place, id })
         .collect()
 }
 
@@ -2132,8 +2198,8 @@ fn layout_tokens(
 /// Sends every token of `places` to its slot: a new [`Tween`] from where
 /// it is now, unless it is already there or already heading there. Only
 /// the drawn tokens take slots: a token the token filter hides
-/// ([`FilteredOut`]) waits at the place's centre, as one past the place's
-/// capacity does.
+/// ([`FilteredOut`]) waits at the place's centre, as one past the tokens
+/// its place draws does.
 ///
 /// A token that has just come out of a transition takes its [`Inbound`]
 /// route along the arrow and on to its slot. One already on such a route
@@ -2383,7 +2449,7 @@ fn tick_place_flash(
 /// notifications as well.
 #[derive(Debug, Default)]
 struct ReadyCache {
-    key: Option<(Epoch, (u64, u64, usize))>,
+    key: Option<(Epoch, crate::reader::EnabledKey)>,
     ready: Ready,
 }
 
@@ -2424,7 +2490,7 @@ fn derive_transition_states(
 fn mark_held_tokens(
     mut commands: Commands,
     net: NetReader,
-    mut seen: Local<Option<(u64, u64, usize)>>,
+    mut seen: Local<Option<crate::reader::EnabledKey>>,
     tokens: Query<(Entity, &TokenView, Option<&HeldMark>), Without<InPane>>,
     fresh: Query<(), (Added<TokenView>, Without<InPane>)>,
 ) {
@@ -2664,12 +2730,13 @@ mod tests {
 
         fn arc_view_kind_strategy() -> BoxedStrategy<ArcViewKind> {
             prop_oneof![
-                4 => (input_does_strategy(), count_strategy(), any::<bool>())
-                    .prop_map(|(does, count, filtered)| {
+                4 => (input_does_strategy(), count_strategy(), any::<bool>(), any::<bool>())
+                    .prop_map(|(does, count, filtered, chosen)| {
                         ArcViewKind::Input(InputArc {
                             does,
                             count,
                             filtered,
+                            chosen,
                         })
                     }),
                 2 => Just(ArcViewKind::Output),
@@ -2943,6 +3010,7 @@ mod tests {
                                 filter: None,
                                 reaches: Vec::new(),
                                 cancels_reserved: false,
+                                chosen: false,
                             });
                         }
                     }

@@ -185,10 +185,12 @@ impl RemoteNet {
     }
 
     /// A whole state of one net was refused by a busy net: it is owed, and
-    /// the net is syncing until it comes, its mirror kept as it was.
+    /// the net is syncing until it comes, its mirror kept as it was. What
+    /// came while it was asked for the read owed reflects.
     pub(crate) fn owe_state(&mut self, scope: Scope) {
         let owed = self.refused_now();
         if let Some(net) = self.followed_mut(scope) {
+            net.drop_held();
             net.owed = Some(owed);
         }
     }
@@ -205,7 +207,7 @@ impl RemoteNet {
             // An answer to a read made before is let go: the one asked
             // later is after the gap.
             net.awaiting_state = None;
-            net.held.clear();
+            net.drop_held();
             net.owed.get_or_insert(Owed::Free);
         }
     }
@@ -261,12 +263,12 @@ mod tests {
             .map(|n| {
                 json!({"id": n.to_string(), "label": format!("Bus {n}"),
                        "nets": [{"name": "cabin", "nested_id": cabin_id(n), "path": cabin_path(n),
-                                 "template": "Cabin", "count": 1}]})
+                                 "template": "Cabin", "marking_stamp": 5, "count": 1}]})
             })
             .collect();
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "garage", "generation": 1,
-            "marking_version": 3, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "garage", "generation": 1,
+            "marking_stamp": 3, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [
                     {"name": "Depot", "type_name": "Vehicle", "serializable": true, "nested": true,
@@ -284,15 +286,15 @@ mod tests {
                 "Gate": {"count": 1, "tokens": [{"id": "9", "label": "\"open\""}]},
             }},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
     /// Bus `n`'s cabin, with one passenger at its door.
     fn cabin(n: usize) -> Value {
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "cabin", "generation": 1,
-            "marking_version": 5, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "cabin", "generation": 1,
+            "marking_stamp": 5, "running": false, "running_stamp": 0,
             "path": cabin_path(n), "nested_id": cabin_id(n), "template": "Cabin",
             "topology": {
                 "places": [place("Door"), place("Seats")],
@@ -307,18 +309,18 @@ mod tests {
             "transitions": {"Sit": transition_state(1)},
             "marking": {"places": {"Door": {"count": 1, "tokens": [{"id": "1", "label": "\"P\""}]}}},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
-    /// An event of bus `n`'s cabin, at the cabin's version `version`.
-    fn cabin_event(n: usize, version: u64) -> String {
+    /// An event of bus `n`'s cabin, at the cabin's stamp `stamp`.
+    fn cabin_event(n: usize, stamp: u64) -> String {
         json!({"method": "nested", "params": {
             "path": cabin_path(n), "nested_id": cabin_id(n),
-            "event": {"method": "added", "params": {"place": "Seats", "id": format!("{}", 10 + version),
-                                                    "label": "\"Q\"", "marking_version": version,
-                                                    "running": false}},
-            "marking_version": 3, "running": false}})
+            "event": {"method": "added", "params": {"place": "Seats", "id": format!("{}", 10 + stamp),
+                                                    "label": "\"Q\"", "marking_stamp": stamp,
+                                                    "running": false, "running_stamp": 0}},
+            "marking_stamp": 3, "running": false, "running_stamp": 0}})
         .to_string()
     }
 
@@ -375,7 +377,7 @@ mod tests {
         }
 
         fn refuse(&self, id: &str, code: &str) {
-            let error = json!({"code": code, "message": "the net runs a transition body"});
+            let error = json!({"code": code, "message": "the net runs a transition function"});
             self.handle
                 .push(json!({ "id": id, "error": error }).to_string());
         }
@@ -601,7 +603,7 @@ mod tests {
                             "params": {"transitions": {"Leave": {"enabling_degree": 1,
                                                                  "waiting_for_free_token": false,
                                                                  "firable": true, "waiting_for_thread": false}},
-                                       "marking_version": 3, "running": false}})
+                                       "marking_stamp": 3, "running": false, "running_stamp": 0}})
                 .to_string(),
             );
         });
@@ -621,7 +623,7 @@ mod tests {
     /// transition of the firing that has run longest, or none in flight.
     fn heartbeat(transition: Option<&str>) -> String {
         let mut params = json!({"reserved": 0, "in_flight": u64::from(transition.is_some()), "between_tries": 0, "abandoned": 0,
-                                "marking_version": 3, "running": false});
+                                "marking_stamp": 3, "running": false, "running_stamp": 0});
         if let Some(transition) = transition {
             params["longest"] = json!({"firing": 1, "transition": transition,
                                        "launched_at": "2026-11-25T10:00:00.000Z"});
@@ -642,9 +644,9 @@ mod tests {
         rig.refuse(&asked[0].id, "net_busy");
         rig.frame(Duration::from_millis(16));
         assert_eq!(rig.remote.status(), "syncing, the net is busy");
-        // Heartbeats, naming no transition and then the one whose body
-        // runs: each is kept as the last heartbeat, the words stay, and
-        // nothing owed or waiting is let go.
+        // Heartbeats, naming no transition and then the one whose
+        // transition function runs: each is kept as the last heartbeat, the
+        // words stay, and nothing owed or waiting is let go.
         for transition in [None, Some("Leave")] {
             let went = frame_after(&mut rig, |rig| rig.push(heartbeat(transition)));
             assert!(went.is_empty(), "let go by a heartbeat: {went:?}");
@@ -667,8 +669,8 @@ mod tests {
         };
         let wrapped = |event: Value| {
             json!({"method": "nested", "params": {"path": cabin_path(1), "nested_id": cabin_id(1),
-                                                  "event": event, "marking_version": 3,
-                                                  "running": false}})
+                                                  "event": event, "marking_stamp": 3,
+                                                  "running": false, "running_stamp": 0}})
             .to_string()
         };
         let beat: Value = serde_json::from_str(&heartbeat(Some("Sit"))).expect("JSON");
@@ -683,7 +685,7 @@ mod tests {
                             "params": {"transitions": {"Leave": {"enabling_degree": 1,
                                                                  "waiting_for_free_token": false,
                                                                  "firable": true, "waiting_for_thread": false}},
-                                       "marking_version": 3, "running": false}})
+                                       "marking_stamp": 3, "running": false, "running_stamp": 0}})
                 .to_string(),
             );
         });
@@ -832,7 +834,7 @@ mod tests {
                             "params": {"transitions": {"Leave": {"enabling_degree": 0,
                                                                  "waiting_for_free_token": false,
                                                                  "firable": false, "waiting_for_thread": false}},
-                                       "marking_version": 3, "running": false}})
+                                       "marking_stamp": 3, "running": false, "running_stamp": 0}})
                 .to_string(),
             );
         });
@@ -900,7 +902,7 @@ mod tests {
                "params": {"transitions": {"Leave": {"enabling_degree": 1,
                                                     "waiting_for_free_token": false,
                                                     "firable": true, "waiting_for_thread": false}},
-                          "marking_version": 3, "running": false}})
+                          "marking_stamp": 3, "running": false, "running_stamp": 0}})
         .to_string()
     }
 
@@ -1012,7 +1014,7 @@ mod tests {
                         let id = step_again(&mut rig);
                         rig.answer(
                             &id,
-                            json!({"firings": [], "marking_version": 3, "running": false}),
+                            json!({"firings": [], "marking_stamp": 3, "running": false, "running_stamp": 0}),
                         );
                         rig.frame(Duration::from_millis(16));
                         rig.sent();

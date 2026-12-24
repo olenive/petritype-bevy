@@ -159,6 +159,8 @@ pub(crate) fn spawn_panel(button: &mut ChildSpawnerCommands, palette: &Palette, 
             Interaction::None,
             FocusPolicy::Block,
             GlobalZIndex(9),
+            // Over the refusal's line, which stands under the bar too.
+            ZIndex(2),
             // It hangs below the bar, which clips what does not fit in it
             // (DESIGN §10): without this the bar's clip inherited from its
             // ancestors cuts it away whole.

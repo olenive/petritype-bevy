@@ -9,9 +9,9 @@
 //! built; the Python runner only from `PETRITYPE_PYTHON_RUNNER`, a whole
 //! command line, for example
 //! `uv run --directory ../petritype python -m petritype.runner --module tests.protocol_nets.parcel_distribution`.
-//! One test runs only under the Python runner, on the `slow-body` net:
+//! One test runs only under the Python runner, on the `slow-function` net:
 //! its command line is `PETRITYPE_PYTHON_RUNNER` with the module after
-//! `--module` swapped for `tests.protocol_nets.slow_body`. One runs only
+//! `--module` swapped for `tests.protocol_nets.slow_function`. One runs only
 //! under the Rust runner, on the conformance net `transit` its example
 //! binary carries: a bus's count, and descending into its cabin and back;
 //! four more there: a descent by double-click, the side panel showing the
@@ -76,9 +76,9 @@
 //! squad.
 //! One more runs under both runners on the conformance net `trays`
 //! (protocol §11, §5.1): its three arcs that take the unit and name the
-//! port of its net each reaches, with what each body puts and removes there,
-//! read and drawn with them as the net in process has them; the unit's net,
-//! on the canvas and in the side panel,
+//! port of its net each reaches, with what each transition function puts and
+//! removes there, read and drawn with them as the net in process has them;
+//! the unit's net, on the canvas and in the side panel,
 //! with its two ports dotted; and an order handed over, shot inside the unit
 //! and collected over the pipe.
 //! One more runs under both runners on the conformance net `post-office`
@@ -107,6 +107,10 @@
 //! and a step launches its second try, and a cracked bowl's last try
 //! switching `Polish` off. Under the Python runner the module is
 //! `tests.protocol_nets.workshop`.
+//! One more runs under both runners on the conformance net `transit`
+//! (protocol §12.5): a pod whose cabin was built otherwise than its
+//! parameters stand now, shown whole and sent back as it is shown. Under
+//! the Python runner the module is `tests.protocol_nets.transit`.
 //! The tests at the end need no runner.
 
 mod common;
@@ -115,6 +119,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use common::*;
+use petritype::Runs;
 use petritype::control::{Action, ControlKind, Node as ControlNode, Value as ControlValue};
 use petritype::style::PlaceStyle;
 use petritype_activity::{Entry, Logged, Standing};
@@ -124,7 +129,7 @@ use petritype_bevy::{
     HistoryDisc, HistoryMode, HistoryToken, InPane, InnerStatus, InnerViewId, InnerWindows, Layout,
     LayoutNode, LayoutRes, NetEvents, OpenInnerWindow, OuterNotes, Pane, PathStep, PressAnswer,
     PressStatus, RecordSettings, ResetNet, RunMode, SidePanel, Stepper, SubnetFlash,
-    ThumbnailPlugin, ToBevy, TokenFilter,
+    ThumbnailPlugin, ToBevy, TokenFilter, TokenValue,
 };
 
 const DISPATCHED: PlaceId = PlaceId::new(3);
@@ -136,8 +141,9 @@ const NAP: Duration = Duration::from_millis(5);
 const RUST_RUNNER: &str = "../petritype-rs/target/debug/examples/parcel_runner";
 /// The net both runners carry.
 const NET: &str = "parcel-distribution";
-/// The Python module carrying the `slow-body` net, and its body's sleep.
-const SLOW_MODULE: &str = "tests.protocol_nets.slow_body";
+/// The Python module carrying the `slow-function` net, and its transition
+/// function's sleep.
+const SLOW_MODULE: &str = "tests.protocol_nets.slow_function";
 const SLOW_DELAY: Duration = Duration::from_secs(1);
 /// The Python modules carrying the conformance nets `shop` and
 /// `traffic-light`, each alone.
@@ -163,6 +169,8 @@ const KILN_MODULE: &str = "tests.protocol_nets.kiln";
 const DEPOT_MODULE: &str = "tests.protocol_nets.depot";
 /// The Python module carrying the conformance net `workshop` alone.
 const WORKSHOP_MODULE: &str = "tests.protocol_nets.workshop";
+/// The Python module carrying the net of vehicles that hold cabins.
+const TRANSIT_MODULE: &str = "tests.protocol_nets.transit";
 
 /// The Rust runner's example nets, the conformance net `groups` among them,
 /// included by path to build the net in process and lay it out, as the
@@ -631,8 +639,8 @@ fn rust_reads_the_roll_calls_read_arcs() {
     );
 }
 
-/// On `kitchen`, the conformance net of inhibitor arcs, weights and
-/// leasts (protocol §11, §5.1): its arcs read as the net in process
+/// On `kitchen`, the conformance net of inhibitor arcs, weights, leasts
+/// and arcs sharing a place (protocol §11, §5.1): its arcs read as the net in process
 /// declares them, and each drawn as it declares.
 #[test]
 fn rust_reads_the_kitchens_arcs() {
@@ -675,6 +683,48 @@ fn python_tells_the_kilns_list_of_1_from_one_token() {
     );
 }
 
+/// On `kiln` again: a press refused for several reasons at once is said
+/// with each (protocol §3).
+#[test]
+fn rust_says_every_reason_a_press_is_refused_for() {
+    run(
+        rust_runner(),
+        "says_every_reason_a_press_is_refused_for",
+        says_every_reason_a_press_is_refused_for,
+    );
+}
+
+/// The same under the Python runner.
+#[test]
+fn python_says_every_reason_a_press_is_refused_for() {
+    run(
+        python_runner_for(KILN_MODULE),
+        "says_every_reason_a_press_is_refused_for",
+        says_every_reason_a_press_is_refused_for,
+    );
+}
+
+/// On `kiln` again, loaded with a parameter it does not declare (protocol
+/// §6.2).
+#[test]
+fn rust_refuses_a_parameter_the_net_does_not_declare() {
+    run(
+        rust_runner(),
+        "refuses_a_parameter_the_net_does_not_declare",
+        refuses_a_parameter_the_net_does_not_declare,
+    );
+}
+
+/// The same under the Python runner.
+#[test]
+fn python_refuses_a_parameter_the_net_does_not_declare() {
+    run(
+        python_runner_for(KILN_MODULE),
+        "refuses_a_parameter_the_net_does_not_declare",
+        refuses_a_parameter_the_net_does_not_declare,
+    );
+}
+
 /// On `depot`, the conformance net of filters as functions and of a key
 /// that may be absent (protocol §11, §13): its filters and keys read as the
 /// net in process declares them, and a parcel with no courier judged,
@@ -701,8 +751,8 @@ fn python_reads_the_depots_filters_and_keys() {
 /// On `trays`, the conformance net of a token's net with ports and of an
 /// arc that names the ports it reaches (protocol §11, §5.1): its arcs read
 /// and drawn with their reaches as the net in process has them, what each
-/// body removes included, the unit's ports dotted, and an order handed
-/// over, shot and collected over the pipe.
+/// transition function removes included, the unit's ports dotted, and an
+/// order handed over, shot and collected over the pipe.
 #[test]
 fn rust_reads_the_trays_reaches_and_dots_the_units_ports() {
     run(
@@ -770,9 +820,9 @@ fn python_flies_each_dancer_along_the_arrow_of_the_arc_that_took_them() {
 }
 
 /// On `workshop`, whose `Dry` takes far longer than its real-time limit
-/// (protocol §6.3): its limit and inline read off the topology, its firing
-/// failed out of time and its function abandoned, a step refused while the
-/// function runs, and its return.
+/// (protocol §6.3): its limit and how its function runs read off the
+/// topology, its firing failed out of time and its function abandoned, a
+/// step refused until the function returns, and its return.
 #[test]
 fn rust_dries_a_pot_out_of_time() {
     run(
@@ -790,6 +840,30 @@ fn python_dries_a_pot_out_of_time() {
         python_runner_for(WORKSHOP_MODULE),
         "dries_a_pot_out_of_time",
         dries_a_pot_out_of_time,
+    );
+}
+
+/// On `workshop`, whose `Ship` is async (protocol §5.1, §6.3): it reads
+/// `runs` `"async"`, a pot shipped lands in `Sent`, and a lost pot's
+/// function is stopped at its real-time limit, its firing failed out of
+/// time with nothing left running.
+#[test]
+fn rust_ships_a_pot_on_an_async_function() {
+    run(
+        rust_runner(),
+        "ships_a_pot_on_an_async_function",
+        ships_a_pot_on_an_async_function,
+    );
+}
+
+/// The same under the Python runner, on its
+/// `tests.protocol_nets.workshop`.
+#[test]
+fn python_ships_a_pot_on_an_async_function() {
+    run(
+        python_runner_for(WORKSHOP_MODULE),
+        "ships_a_pot_on_an_async_function",
+        ships_a_pot_on_an_async_function,
     );
 }
 
@@ -818,14 +892,35 @@ fn python_polishes_a_bowl_on_its_second_try() {
     );
 }
 
-/// Python only: the Rust runner has no `slow-body` net, and its side of
+/// On `transit`: a token whose net is saved with what it was built with is
+/// shown so, and a host that sends back what is shown gets the same net.
+#[test]
+fn rust_shows_what_a_net_was_built_with_and_takes_it_back() {
+    run(
+        rust_runner(),
+        "shows_what_a_net_was_built_with_and_takes_it_back",
+        shows_what_a_net_was_built_with_and_takes_it_back,
+    );
+}
+
+/// The same under the Python runner, on its `tests.protocol_nets.transit`.
+#[test]
+fn python_shows_what_a_net_was_built_with_and_takes_it_back() {
+    run(
+        python_runner_for(TRANSIT_MODULE),
+        "shows_what_a_net_was_built_with_and_takes_it_back",
+        shows_what_a_net_was_built_with_and_takes_it_back,
+    );
+}
+
+/// Python only: the Rust runner has no `slow-function` net, and its side of
 /// the comparison is in `tests/remote_drive.rs`.
 #[test]
-fn python_slow_body_is_in_flight_at_once() {
+fn python_slow_function_is_in_flight_at_once() {
     run(
         python_runner_for(SLOW_MODULE),
-        "slow_body_is_in_flight_at_once",
-        slow_body_is_in_flight_at_once,
+        "slow_function_is_in_flight_at_once",
+        slow_function_is_in_flight_at_once,
     );
 }
 
@@ -1067,7 +1162,7 @@ fn single_steps(runner: &Runner) {
     assert_eq!(mode(&app), RunMode::Idle);
 }
 
-/// One frame of [`slow_body_is_in_flight_at_once`].
+/// One frame of [`slow_function_is_in_flight_at_once`].
 #[derive(Debug)]
 struct Sample {
     at: Duration,
@@ -1077,7 +1172,7 @@ struct Sample {
     counts: (usize, usize),
 }
 
-/// Tokens in `In` and in `Out` of the `slow-body` net, found by name.
+/// Tokens in `In` and in `Out` of the `slow-function` net, found by name.
 fn in_and_out(app: &mut App) -> (usize, usize) {
     read(app, |view| {
         let places = view.places();
@@ -1094,14 +1189,15 @@ fn in_and_out(app: &mut App) -> (usize, usize) {
 
 /// The Python runner reports a firing in two pieces (since 2026-10-04):
 /// `launched` goes out as soon as the step is taken, so within a few frames,
-/// long before the body's second is up, the view shows `Work` in flight,
-/// the taken token gone from `In`, nothing yet in `Out`, and the stepper
-/// past `Requested`; `landed` comes when the body returns. The Rust
-/// side of the same shape is covered in process by `tests/remote_drive.rs`.
-fn slow_body_is_in_flight_at_once(runner: &Runner) {
+/// long before the transition function's second is up, the view shows
+/// `Work` in flight, the taken token gone from `In`, nothing yet in `Out`,
+/// and the stepper past `Requested`; `landed` comes when the function
+/// returns. The Rust side of the same shape is covered in process by
+/// `tests/remote_drive.rs`.
+fn slow_function_is_in_flight_at_once(runner: &Runner) {
     let mut app = spawn_net(
         runner,
-        "slow-body",
+        "slow-function",
         json!({"delay_s": SLOW_DELAY.as_secs_f64()}),
     );
     wait_live(&mut app);
@@ -1140,7 +1236,7 @@ fn slow_body_is_in_flight_at_once(runner: &Runner) {
             )
     });
     eprintln!(
-        "slow-body: {} samples, first in flight at {:?}, landed at {landed:?}",
+        "slow-function: {} samples, first in flight at {:?}, landed at {landed:?}",
         samples.len(),
         in_flight.map(|sample| sample.at),
     );
@@ -1154,7 +1250,8 @@ fn slow_body_is_in_flight_at_once(runner: &Runner) {
     );
     assert!(
         landed >= SLOW_DELAY.mul_f64(0.8),
-        "the firing landed after {landed:?}, before the body's {SLOW_DELAY:?} were up"
+        "the firing landed after {landed:?}, before the transition function's \
+         {SLOW_DELAY:?} were up"
     );
 
     wait_for(&mut app, "the stepper to be ready", |app| {
@@ -2318,7 +2415,7 @@ fn inject_json_over_the_pipe(
 /// and all three leaving. After every step the world's counts, the boxes'
 /// counts inside and the levels' own places are where the run says, the
 /// two views of each port agree, and no net was read whole again: each was
-/// told every change, at the version given for it. Then a step fires
+/// told every change, at the stamp given for it. Then a step fires
 /// nothing.
 fn climbs_the_levels(runner: &Runner) {
     let mut app = spawn_net(runner, "levels", json!({}));
@@ -3279,7 +3376,7 @@ fn reads_the_couriers_guards(runner: &Runner) {
     });
     assert_eq!(there, declared, "the same guards over the wire");
 
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     assert!(
         here.iter()
             .all(|arc| arc.input().is_none_or(|input| !input.filtered)),
@@ -3294,9 +3391,14 @@ fn reads_the_couriers_guards(runner: &Runner) {
 
 /// The conformance net `kitchen` against the real process (protocol §11,
 /// §5.1): a weight of 3, a read of 2, a least of 2 and one of 1 with a
-/// filter, and two inhibitor arcs, the second of count 2 with a filter,
-/// read as the net in process declares them, names, filters and all, and
-/// each drawn as it declares.
+/// filter, two inhibitor arcs, the second of count 2 with a filter, and
+/// the arcs sharing a place: `Sort Fridge`'s survey, reset and take on
+/// `Fridge`, `Cover`'s take and read on `Brigade`, `Taste`'s two takes
+/// on `Pass`, `Clear Pass`'s list of 1 beside a survey there, and `Line
+/// Up`'s list of 2 soups and one salad, both passed on into `Counter`.
+/// Read as the net in process declares them, names, filters and all, and
+/// each drawn as it declares; and `Line Up`'s placement function,
+/// `soup_salad_soup`, the kitchen's only one, read by its name.
 fn reads_the_kitchens_arcs(runner: &Runner) {
     use petritype::Count;
     use petritype_bevy::{ArcSummary, ArcView, ArcViewKind, InputArc, InputDoes};
@@ -3306,7 +3408,7 @@ fn reads_the_kitchens_arcs(runner: &Runner) {
         return;
     }
     let net = nets::kitchen::kitchen(&Params::new()).expect("the net builds");
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     let declared: Vec<(String, InputArc)> = here
         .iter()
         .filter_map(|arc| Some((arc.name().to_string(), arc.input()?)))
@@ -3326,11 +3428,54 @@ fn reads_the_kitchens_arcs(runner: &Runner) {
         ("food", arc(take, Count::All { at_least: 1 }).with_filter()),
         ("notice", arc(take, one)),
         ("staff", arc(reads, Count::All { at_least: 1 })),
+        ("kept", arc(reads, Count::All { at_least: 1 }).with_filter()),
+        (
+            "spoiled",
+            arc(take, Count::All { at_least: 0 }).with_filter(),
+        ),
+        ("snack", arc(take, one)),
+        ("cook", arc(take, one)),
+        ("partner", arc(reads, one)),
+        ("dish", arc(take, one)),
+        ("check", arc(take, one)),
+        ("first", arc(take, one)),
+        ("second", arc(take, one)),
+        ("plates", arc(take, Count::Number(1))),
+        ("left", arc(reads, Count::All { at_least: 1 })),
+        ("soups", arc(take, Count::Number(2))),
+        ("salad", arc(take, one)),
     ]
     .map(|(name, arc)| (name.to_string(), arc));
     assert_eq!(
         declared, expected,
         "the net in process, as the conformance net declares it"
+    );
+    // `Line Up`'s outputs into `Counter`, each passing on its input arc's
+    // tokens.
+    let line_up = net.transition_named("Line Up").expect("Line Up");
+    let counter = net.place_named("Counter").expect("Counter");
+    let passed: Vec<(String, bool, Option<String>)> = here
+        .iter()
+        .filter_map(|arc| match arc {
+            ArcSummary::Output {
+                name,
+                transition,
+                place,
+                passes_on,
+                ..
+            } if *transition == line_up => {
+                Some((name.clone(), *place == counter, passes_on.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        passed,
+        [
+            ("soups_out".to_string(), true, Some("soups".to_string())),
+            ("salad_out".to_string(), true, Some("salad".to_string())),
+        ],
+        "Line Up's outputs in the net in process"
     );
     // The same arcs over the wire, names, counts, leasts and filters all.
     let there: Vec<ArcSummary> = read(&mut app, |view| view.arcs());
@@ -3338,6 +3483,35 @@ fn reads_the_kitchens_arcs(runner: &Runner) {
     for arc in &here {
         assert!(there.contains(arc), "{arc:?} is not among {there:?}");
     }
+    // `Line Up`'s placement function by its name, the kitchen's only one,
+    // in process and over the wire.
+    let placements: Vec<(String, Option<String>)> = net
+        .transitions()
+        .map(|(_, info)| {
+            (
+                info.name.to_string(),
+                info.placement_function.map(str::to_string),
+            )
+        })
+        .collect();
+    assert_eq!(
+        placements
+            .iter()
+            .filter(|(_, placement)| placement.is_some())
+            .collect::<Vec<_>>(),
+        [&("Line Up".to_string(), Some("soup_salad_soup".to_string()))],
+        "the net in process"
+    );
+    let there: Vec<(String, Option<String>)> = read(&mut app, |view| {
+        view.transitions()
+            .into_iter()
+            .map(|transition| (transition.name, transition.placement_function))
+            .collect()
+    });
+    assert_eq!(
+        there, placements,
+        "the same placement functions over the wire"
+    );
     // Each drawn as it declares.
     let drawn: Vec<ArcViewKind> = expected
         .iter()
@@ -3356,7 +3530,8 @@ fn reads_the_kitchens_arcs(runner: &Runner) {
 /// over the wire: `Load` takes a list of 2, `Fire` and `Sell` every pot
 /// with a least of 1, `Pack` a list of 1, its `pot`, beside one crate,
 /// which reaches and is drawn as any take of one, and `Throw` a list of 2
-/// lumps, for one time of its batch, and reads the wheel; drawn so, the
+/// lumps, for one time of its batch, and reads the wheel, and `Inspect`
+/// takes an inspector and reads a pot; drawn so, the
 /// list of 1 and the take of one token each as it declares.
 fn tells_the_kilns_list_of_1_from_one_token(runner: &Runner) {
     use petritype::Count;
@@ -3382,10 +3557,12 @@ fn tells_the_kilns_list_of_1_from_one_token(runner: &Runner) {
         ("pots", every),
         ("lumps", take(Count::Number(2))),
         ("wheel", InputArc::new(InputDoes::Read, Count::One)),
+        ("inspector", one),
+        ("pot", InputArc::new(InputDoes::Read, Count::One)),
     ]
     .map(|(name, arc)| (name.to_string(), arc));
     let net = nets::kiln::kiln(&Params::new()).expect("the net builds");
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     assert_eq!(inputs(&here), expected, "the net in process");
     let there = inputs(&read(&mut app, |view| view.arcs()));
     assert_eq!(there.len(), expected.len(), "{there:?}");
@@ -3401,6 +3578,95 @@ fn tells_the_kilns_list_of_1_from_one_token(runner: &Runner) {
             .iter()
             .all(|arc| kinds.contains(&ArcViewKind::Input(*arc)))
     });
+}
+
+/// Two pots on the kiln's shelf, which keeps two, and four firings of
+/// `Inspect` reserved that read the older: a press of `break_one`, which
+/// would remove it, is refused for the shelf's minimum and for each reader,
+/// and the answer says the first's code and every reason, of one kind the
+/// first three and how many more. The two runners say the reasons alike but
+/// for their quotes.
+fn says_every_reason_a_press_is_refused_for(runner: &Runner) {
+    fn ask(app: &mut App, method: &str, params: Value) {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request(method, params)
+            .expect("sent");
+    }
+    let mut app = spawn_net(runner, "kiln", json!({}));
+    if !live_or_skip(&mut app, "kiln") {
+        return;
+    }
+    fn tokens_at(app: &mut App, name: &str) -> Vec<u64> {
+        let places = read(app, |view| {
+            view.places()
+                .into_iter()
+                .map(|place| {
+                    let tokens = view.tokens(place.id);
+                    (place.name, tokens.into_iter().map(|id| id.get()).collect())
+                })
+                .collect::<Vec<(String, Vec<u64>)>>()
+        });
+        let found = places.into_iter().find(|(place, _)| place == name);
+        found.expect("the place").1
+    }
+    for pot in ["g1", "g2"] {
+        ask(
+            &mut app,
+            "inject",
+            json!({"place": "Greenware", "token": {"id": pot}}),
+        );
+    }
+    ask(&mut app, "fire", json!({"transition": "Load"}));
+    ask(&mut app, "launch", json!({"transition": "Load"}));
+    wait_for(&mut app, "two pots in the kiln", |app| {
+        tokens_at(app, "Kiln").len() == 2
+    });
+    ask(&mut app, "fire", json!({"transition": "Fire"}));
+    wait_for(&mut app, "two pots on the shelf", |app| {
+        tokens_at(app, "Shelf").len() == 2
+    });
+    for inspector in ["i1", "i2", "i3", "i4"] {
+        ask(
+            &mut app,
+            "inject",
+            json!({"place": "Inspectors", "token": {"id": inspector}}),
+        );
+        ask(&mut app, "fire", json!({"transition": "Inspect"}));
+    }
+    let answer = press_over_the_pipe(&mut app, "break_one", ControlValue::None);
+    assert_eq!(answer.status, PressStatus::Error("below_minimum".into()));
+    let reason = answer.reason.expect("the reasons").replace('\'', "\"");
+    let pot = tokens_at(&mut app, "Shelf")[0];
+    let mut every =
+        "place \"Shelf\" keeps 2, and it would be left with 1 of the 2 present".to_string();
+    // Load and Fire fired once each: Inspect's firings are 3 to 6.
+    for firing in 3..6 {
+        every.push_str(&format!(
+            "; also, firing {firing} of transition \"Inspect\" reads token {pot}, until it lands"
+        ));
+    }
+    every.push_str(", and 1 more");
+    assert!(reason.ends_with(&every), "{reason}\nis not\n{every}");
+}
+
+/// A parameter the net does not declare is sent as it was given, and the
+/// runner refuses the load, which closes the connection with words that name
+/// it.
+fn refuses_a_parameter_the_net_does_not_declare(runner: &Runner) {
+    let mut app = spawn_net(runner, "kiln", json!({"heet": 3}));
+    let started = Instant::now();
+    let reason = loop {
+        update(&mut app);
+        if let Phase::Closed(reason) = phase(&app) {
+            break reason;
+        }
+        assert!(started.elapsed() < PATIENCE, "{:?}", phase(&app));
+    };
+    assert!(
+        reason.starts_with("load failed: invalid_params: ") && reason.contains("heet"),
+        "{reason}"
+    );
 }
 
 /// What a process loaded tells of each place's limits, its capacity, its
@@ -3465,21 +3731,59 @@ fn assert_limits_as_in_process(app: &mut App, net: &Net, named: &str, capacity: 
 /// query the process answers and in a projection; and stepped to `Held`,
 /// its keys, told by the firing, still leave it off.
 fn reads_the_depots_filters_and_keys(runner: &Runner) {
-    use petritype::{Filter, KeyKind, KeyValue, Parameter, Query};
-    use petritype_bevy::{ArcSummary, FilterSummary, KeySummary};
+    use petritype::{Count, Filter, KeyKind, KeyValue, Parameter, Query};
+    use petritype_bevy::{
+        ArcSummary, ArcView, BindingSummary, FilterSummary, InputArc, InputDoes, KeySummary,
+    };
 
     let mut app = spawn_net(runner, "depot", json!({}));
     if !live_or_skip(&mut app, "depot") {
         return;
     }
     let net = nets::depot::depot(&Params::new()).expect("the net builds");
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     let there: Vec<ArcSummary> = read(&mut app, |view| view.arcs());
     assert_eq!(there.len(), here.len(), "{there:?}");
     for arc in &here {
         assert!(there.contains(arc), "{arc:?} is not among {there:?}");
     }
     assert_limits_as_in_process(&mut app, &net, "Crane", Some(5));
+    // The binding functions, a designer's by its name and a standard one,
+    // and the arcs they decide, told and drawn so.
+    let bindings: Vec<(String, BindingSummary)> = read(&mut app, |view| view.transitions())
+        .into_iter()
+        .filter_map(|transition| Some((transition.name, transition.binding_function?)))
+        .collect();
+    let named = |name: &str| BindingSummary::Function { name: name.into() };
+    let shares = BindingSummary::EvenShares { arcs: Vec::new() };
+    assert_eq!(
+        bindings,
+        [
+            ("pick".to_string(), named("heaviest_pair")),
+            ("consolidate".to_string(), shares)
+        ]
+    );
+    let decided: Vec<InputArc> = there
+        .iter()
+        .filter_map(ArcSummary::input)
+        .filter(|input| input.chosen)
+        .collect();
+    let every = InputArc::new(InputDoes::Take, Count::All { at_least: 0 }).with_chosen();
+    let pair = InputArc::new(InputDoes::Take, Count::Number(2)).with_chosen();
+    assert_eq!(decided, [pair, every, every]);
+    wait_for(&mut app, "the arcs decided drawn", move |app| {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&ArcView, Without<InPane>>();
+        let drawn = |wanted: InputArc| {
+            let kind = ArcViewKind::Input(wanted);
+            query
+                .iter(app.world())
+                .filter(|arc| arc.kind == kind)
+                .count()
+        };
+        [pair, every].map(drawn) == [1, 2]
+    });
     // The filters as the conformance net declares them, read from the wire.
     let filter_of = |transition: &str, arc: &str| -> Option<FilterSummary> {
         let transition = net
@@ -3731,7 +4035,7 @@ fn reads_the_roll_calls_read_arcs(runner: &Runner) {
 
     // The read arcs of the net in process, as the conformance net
     // declares them, and every arc read from the process as they are.
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     let readers: Vec<(InputArc, Option<&FilterSummary>)> = here
         .iter()
         .filter_map(|arc| match arc {
@@ -3958,7 +4262,11 @@ fn reads_the_roll_calls_read_arcs(runner: &Runner) {
         .expect("Checks holds strings");
     here.put(to_checks, "Ada".to_string());
     here.put(to_checks, "Cy".to_string());
-    assert_eq!(here.enabling_degree(check), 2, "in process");
+    assert_eq!(
+        here.transition_status(check).map(|s| s.enabling_degree),
+        Some(2),
+        "in process"
+    );
     let told = |app: &mut App| {
         read(app, |view| {
             let check = view
@@ -3991,7 +4299,10 @@ fn reads_the_roll_calls_read_arcs(runner: &Runner) {
         .expect("Dismissals holds strings");
     here.put(to_dismissals, "Sarge".to_string());
     assert_eq!(here.firable(), Ok(vec![dismiss]), "in process");
-    assert!(here.is_enabled(check), "in process, enabled all the same");
+    assert!(
+        here.transition_status(check).is_some_and(|s| s.enabled),
+        "in process, enabled all the same"
+    );
     wait_for(&mut app, "Dismiss firable over the wire", move |app| {
         read(app, |view| view.firable()) == [dismiss]
     });
@@ -4099,9 +4410,9 @@ fn reaches_drawn(app: &mut App, place: PlaceId) -> (Vec<String>, Vec<ReachDrawn>
 /// moves a change in, each taking the unit from `Field` through an arc
 /// that names the port it reaches and passing it on back. Every arc reads
 /// as the Rust net in process has it, the three reaches among them with
-/// what each body puts and removes, and each is drawn at `Field`'s cells,
-/// an arrow into a cell for each put and one out of it for each removal,
-/// the taking arcs drawn as any take. `Orders`,
+/// what each transition function puts and removes, and each is drawn at
+/// `Field`'s cells, an arrow into a cell for each put and one out of it for
+/// each removal, the taking arcs drawn as any take. `Orders`,
 /// where the order is injected, and `Changes` are the trays' ports. The
 /// unit's net, read by its nested id
 /// on the canvas and in the side panel, has its two ports dotted. Then an
@@ -4124,7 +4435,7 @@ fn reads_the_trays_reaches_and_dots_the_units_ports(runner: &Runner) {
 
     // The arcs on `Field` of the net in process, as the conformance net
     // declares them, and every arc read from the process as they are.
-    let here: Vec<ArcSummary> = net.arcs().filter_map(ArcSummary::of).collect();
+    let here: Vec<ArcSummary> = ArcSummary::of_net(&net);
     let reaching = InputArc::new(InputDoes::Take, Count::One);
     let on_field: Vec<(InputArc, Vec<ReachSummary>)> = here
         .iter()
@@ -4977,6 +5288,65 @@ fn polishes_a_bowl_on_its_second_try(runner: &Runner) {
     assert_eq!(read(&mut app, |view| view.counts().failed), 1);
 }
 
+/// A pod whose cabin was built for four and has room for three now: the
+/// value the viewer fetched and shows says both, `built_with` beside
+/// `params` (protocol §12.5). Sent back by the host as it is shown, it is
+/// the same pod again; without `built_with` it is a net of another shape,
+/// which the runner refuses, so that no token comes of it.
+fn shows_what_a_net_was_built_with_and_takes_it_back(runner: &Runner) {
+    fn inject(app: &mut App, token: &Value) {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request("inject", json!({"place": "Depot", "token": token}))
+            .expect("sent");
+    }
+    let mut app = spawn_net(runner, "transit", json!({}));
+    if !live_or_skip(&mut app, "transit") {
+        return;
+    }
+    let depot = place_named(&mut app, "Depot");
+    // Injects `token` and reads the value the inspector shows of it.
+    let shown = |app: &mut App, token: &Value| -> Value {
+        let before = listed(app, depot);
+        inject(app, token);
+        wait_for(app, "the pod at the depot", |app| {
+            listed(app, depot).len() > before.len()
+        });
+        let after = listed(app, depot);
+        assert_eq!(after.len(), before.len() + 1, "one token came: {after:?}");
+        let pod = after[after.len() - 1];
+        *app.world_mut().resource_mut::<Selection>() = Selection::Token {
+            place: depot,
+            token: pod,
+        };
+        wait_for(app, "the pod's value", |app| {
+            remote(app).token_value(pod).is_some()
+        });
+        match remote(app).token_value(pod) {
+            Some(TokenValue::Json(value)) => value.clone(),
+            other => panic!("not JSON: {other:?}"),
+        }
+    };
+    let pod = json!({"name": "Pod Nine", "kind": "Shuttle", "destination": null, "cabin": {
+        "template": "Pod",
+        "marking": {"Seats": ["Kit"], "Doors Open": ["Front"]},
+        "params": {"seats": 4, "capacity": 3},
+        "built_with": {"seats": 4, "capacity": 4},
+        "switched_on": {"Sit": true, "Go To Door": true, "Close Doors": true,
+                        "Clear Announcement": true}}});
+    let first = shown(&mut app, &pod);
+    for part in ["params", "built_with"] {
+        assert_eq!(first["cabin"][part], pod["cabin"][part], "{part}");
+    }
+    let mut otherwise = first.clone();
+    otherwise["cabin"]
+        .as_object_mut()
+        .expect("a cabin")
+        .remove("built_with");
+    inject(&mut app, &otherwise);
+    assert_eq!(shown(&mut app, &first), first, "sent back as it is shown");
+}
+
 fn dries_a_pot_out_of_time(runner: &Runner) {
     use petritype_bevy::AbandonedFiring;
     let mut app = spawn_net(runner, "workshop", json!({}));
@@ -4990,13 +5360,13 @@ fn dries_a_pot_out_of_time(runner: &Runner) {
         .expect("Dry")
         .clone();
     assert_eq!(
-        (dry.inline, dry.real_time_limit),
-        (Some(false), Some(Duration::from_millis(50)))
+        (dry.runs, dry.real_time_limit),
+        (Some(Runs::Thread), Some(Duration::from_millis(50)))
     );
     for transition in &transitions {
         assert!(
-            transition.inline.is_some(),
-            "{} says inline",
+            transition.runs.is_some(),
+            "{} says how its function runs",
             transition.name
         );
         assert!(
@@ -5052,6 +5422,74 @@ fn dries_a_pot_out_of_time(runner: &Runner) {
     wait_for(&mut app, "Dry launched again", |app| {
         read(app, |view| view.counts().launched) == 2
     });
+}
+
+fn ships_a_pot_on_an_async_function(runner: &Runner) {
+    let mut app = spawn_net(runner, "workshop", json!({}));
+    if !live_or_skip(&mut app, "workshop") {
+        return;
+    }
+    let ship = read(&mut app, |view| view.transitions())
+        .into_iter()
+        .find(|t| t.name == "Ship")
+        .expect("Ship");
+    assert_eq!(
+        (ship.runs, ship.per_thread),
+        (Some(Runs::Async), Some(1)),
+        "async, on no thread"
+    );
+    let crate_place = place_named(&mut app, "Crate");
+    let sent = place_named(&mut app, "Sent");
+    let ask = |app: &mut App, method: &str, params: Value| {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request(method, params)
+            .expect("sent");
+    };
+
+    ask(
+        &mut app,
+        "inject",
+        json!({"place": "Crate", "token": "Vase"}),
+    );
+    wait_for(&mut app, "the vase in the crate", move |app| {
+        count_in(app, crate_place) == 1
+    });
+    ask(
+        &mut app,
+        "fire",
+        json!({"transition": "Ship", "wait": true}),
+    );
+    wait_for(&mut app, "the vase sent", move |app| {
+        count_in(app, sent) == 1 && count_in(app, crate_place) == 0
+    });
+    assert_eq!(read(&mut app, |view| view.counts().landed), 1);
+
+    // A lost mug waits for a van that never comes, past its limit.
+    ask(
+        &mut app,
+        "inject",
+        json!({"place": "Crate", "token": "Lost mug"}),
+    );
+    wait_for(&mut app, "the mug in the crate", move |app| {
+        count_in(app, crate_place) == 1
+    });
+    ask(
+        &mut app,
+        "fire",
+        json!({"transition": "Ship", "wait": true}),
+    );
+    wait_for(&mut app, "the mug's firing out of time", |app| {
+        read(app, |view| view.counts().failed) == 1
+    });
+    wait_for(&mut app, "the mug back in the crate", move |app| {
+        count_in(app, crate_place) == 1
+    });
+    assert!(
+        read(&mut app, |view| view.abandoned()).is_empty(),
+        "stopped, nothing runs on"
+    );
+    assert_eq!(count_in(&mut app, sent), 1);
 }
 
 /// The traffic light's controls against the real process (protocol §6.6,

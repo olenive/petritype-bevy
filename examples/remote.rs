@@ -2,8 +2,8 @@
 //!
 //! The viewer spawns a net process, speaks the shared protocol to it over
 //! its stdin and stdout, and draws what it reports: the same view as the
-//! `parcel` example, for a net whose bodies may be Python or Rust. Which
-//! runtime it is makes no difference to the viewer.
+//! `parcel` example, for a net whose transition functions may be Python or
+//! Rust. Which runtime it is makes no difference to the viewer.
 //!
 //! `cargo run --example remote -- [--net NAME] [--param KEY=VALUE]...
 //! [--open-groups] -- COMMAND [ARGS...]`. `--net` picks the net to load,

@@ -91,6 +91,7 @@ use crate::remote::InnerViewId;
 use crate::run::RunMode;
 use crate::theme::{NODE_ALPHA, Theme};
 use crate::view::PlaceState;
+use crate::viewer_log::ViewerLog;
 
 /// The activity model for every net shown, and the canvas's thumbnail as a
 /// texture. Add it after [`MirrorPlugin`](crate::MirrorPlugin), whose
@@ -419,7 +420,7 @@ impl NetKey {
 ///
 /// Each [`NetActivity`] has a [`Recorder`] while [`on`](RecordSettings::on),
 /// with bins [`bin`](RecordSettings::bin) wide in a ring of
-/// [`capacity`](RecordSettings::capacity) bins, the last
+/// [`bin_limit`](RecordSettings::bin_limit) bins, the last
 /// [`length`](RecordSettings::length) of time; and every net of the session,
 /// shown or not, has an [`EventLog`](petritype_activity::EventLog) in the [`Histories`] from its first
 /// event, a ring of the last [`events`](RecordSettings::events) entries,
@@ -505,8 +506,9 @@ impl Default for RecordSettings {
 }
 
 impl RecordSettings {
-    /// How many bins the ring keeps: the length over the bin, at least one.
-    pub fn capacity(&self) -> usize {
+    /// The most bins the ring keeps, its bin limit
+    /// ([`Recorder::bin_limit`]): the length over the bin, at least one.
+    pub fn bin_limit(&self) -> usize {
         let bin = self.bin.as_millis().max(1);
         usize::try_from(self.length.as_millis() / bin)
             .unwrap_or(usize::MAX)
@@ -516,14 +518,14 @@ impl RecordSettings {
     /// Whether `recorder` was started with these settings' bin and length.
     fn fits(&self, recorder: &Recorder) -> bool {
         let bin = Duration::from_millis(self.bin.as_millis().max(1) as u64);
-        recorder.bin_width() == bin && recorder.capacity() == Some(self.capacity())
+        recorder.bin_width() == bin && recorder.bin_limit() == Some(self.bin_limit())
     }
 
     /// A recorder by these settings, started now on `activity` as it
     /// stands.
     fn start(&self, activity: &Activity) -> Recorder {
         let mut recorder =
-            Recorder::new(self.bin, Some(self.capacity()), Some(crate::clock::now()));
+            Recorder::new(self.bin, Some(self.bin_limit()), Some(crate::clock::now()));
         recorder.observe(activity.standing(), Duration::ZERO);
         recorder
     }
@@ -2184,6 +2186,7 @@ fn save_record(
     net: NetReader,
     time: Res<Time>,
     mut last: ResMut<LastSave>,
+    mut log: ResMut<ViewerLog>,
 ) {
     if asked.read().count() == 0 {
         return;
@@ -2204,7 +2207,11 @@ fn save_record(
             events.display()
         ),
         (Ok(path), None) => info!("saved the activity record to {}", path.display()),
-        (Err(why), _) => warn!("the activity record was not saved: {why}"),
+        (Err(why), _) => {
+            let said = format!("the activity record was not saved: {why}");
+            warn!("{said}");
+            log.warn(said);
+        }
     }
     *last = LastSave {
         outcome: Some(outcome),
@@ -2474,9 +2481,9 @@ mod tests {
     /// world's `Outside` is place 7.
     const LEVEL: PlaceId = PlaceId::new(1);
 
-    /// The mirror and the thumbnail's model on `net` in process, bodies
-    /// inline, moves instant, and a step of the history changing the discs
-    /// at once.
+    /// The mirror and the thumbnail's model on `net` in process, each frame
+    /// waiting for its transition functions, moves instant, and a step of
+    /// the history changing the discs at once.
     fn app_on(net: Net) -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
@@ -2697,7 +2704,7 @@ mod tests {
             Entry::Failed {
                 firing,
                 transition,
-                kind: FailureKind::Body,
+                kind: FailureKind::TransitionFunction,
                 error: String::new(),
                 put_back: puts(&[(a, t(1))]),
             },
@@ -3312,26 +3319,25 @@ mod tests {
             }
 
             #[test]
-            fn record_settings_capacity_is_at_least_one_and_monotone(
+            fn record_settings_bin_limit_is_at_least_one_and_monotone(
                 bin1 in duration_strategy(),
                 bin2 in duration_strategy(),
                 len1 in duration_strategy(),
                 len2 in duration_strategy(),
             ) {
-                let cap = |bin: Duration, length: Duration| {
+                let bins = |bin: Duration, length: Duration| {
                     RecordSettings {
                         bin,
                         length,
                         ..RecordSettings::default()
                     }
-                    .capacity()
+                    .bin_limit()
                 };
-                let c = cap(bin1, len1);
-                prop_assert!(c >= 1);
+                prop_assert!(bins(bin1, len1) >= 1);
                 let (len_lo, len_hi) = (len1.min(len2), len1.max(len2));
-                prop_assert!(cap(bin1, len_lo) <= cap(bin1, len_hi));
+                prop_assert!(bins(bin1, len_lo) <= bins(bin1, len_hi));
                 let (bin_lo, bin_hi) = (bin1.min(bin2), bin1.max(bin2));
-                prop_assert!(cap(bin_lo, len1) >= cap(bin_hi, len1));
+                prop_assert!(bins(bin_lo, len1) >= bins(bin_hi, len1));
             }
 
             #[test]

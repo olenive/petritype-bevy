@@ -106,13 +106,11 @@ pub trait Transport: Send + Sync + 'static {
 
     /// Whether the order the lines arrive in is the order the net process
     /// wrote them in, answers and notifications alike, as on a pipe or a
-    /// socket to it: then every line's word on whether the net runs is
-    /// believed as it comes. A relay's answers and its event stream travel
-    /// apart, so an answer can come after a notification written later
-    /// (`HttpTransport` and `BrowserTransport` say false), and an answer's
-    /// or a state's `running` then counts only when it is at least as new
-    /// as what the viewer holds (DESIGN §4.1). True by default; a transport
-    /// that wraps another says what the inner one says.
+    /// socket to it: then the answer to a read counts every line that came
+    /// before it. A relay's answers and its event stream travel apart, so an
+    /// answer can come after a notification written later (`HttpTransport`
+    /// and `BrowserTransport` say false), and may then not count it. True by
+    /// default; a transport that wraps another says what the inner one says.
     fn keeps_order(&self) -> bool {
         true
     }

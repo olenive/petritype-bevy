@@ -1,11 +1,11 @@
 // A net whose step outlasts the server's bound (`PETRITYPE_OUTSIDE_SLOW_NET`,
 // skipped without it): a Step answered `504 timeout`, the status words from
 // then until the firing lands, whatever heartbeats the worker sends while
-// the body runs, the step not sent again, and the firing landing later with
-// the words gone; then Start and Stop by the Activate button while its body
-// runs, the outside tests' one Stop of a running net (01-live's net runs dry
-// too fast to be stopped). Each ends with a Reset once the firing has
-// landed.
+// the transition function runs, the step not sent again, and the firing
+// landing later with the words gone; then Start and Stop by the Activate
+// button while its transition function runs, the outside tests' one Stop of
+// a running net (01-live's net runs dry too fast to be stopped). Each ends
+// with a Reset once the firing has landed.
 
 const { test, expect, read, keepFindings, shootCanvas, Canvas, asked, wait, until, settings } = require("../lib/outside.js");
 
@@ -92,7 +92,7 @@ test("8. a step that outlasts the server's bound: 504 timeout, the words meanwhi
         shot = true;
         await shootCanvas(page, `slow-waiting-${browserName}`);
       }
-      return facts.marking_version > before.marking_version + 1 && facts.status === "live";
+      return facts.marking_version > before.marking_stamp + 1 && facts.status === "live";
     },
     90000,
   );
@@ -103,10 +103,11 @@ test("8. a step that outlasts the server's bound: 504 timeout, the words meanwhi
   await shootCanvas(page, `slow-landed-${browserName}`);
 
   // The busy words come with the 504 and stay until the firing lands: a
-  // heartbeat the worker sends while the body runs does not end them.
+  // heartbeat the worker sends while the transition function runs does not
+  // end them.
   const busyFrom = changes.findIndex((change) => change.status === BUSY);
   const busyTo = changes.findIndex((change, index) => busyFrom >= 0 && index > busyFrom && change.status !== BUSY);
-  const landed = changes.find((change) => change.version > before.marking_version + 1);
+  const landed = changes.find((change) => change.version > before.marking_stamp + 1);
   const busyWords = {
     from: busyFrom >= 0 ? changes[busyFrom].at : null,
     to: busyTo >= 0 ? changes[busyTo].at : null,
@@ -122,7 +123,7 @@ test("8. a step that outlasts the server's bound: 504 timeout, the words meanwhi
       changes: changes.map(said),
       busyWords,
       firstReset: first,
-      versions: { before: before.marking_version, after: after.marking_version, viewer: facts.marking_version },
+      versions: { before: before.marking_stamp, after: after.marking_stamp, viewer: facts.marking_version },
       reset,
       errors: viewer.errors().map((message) => message.text),
     },
@@ -138,13 +139,13 @@ test("8. a step that outlasts the server's bound: 504 timeout, the words meanwhi
   expect(busyWords.to, "the busy words went").not.toBeNull();
   // They went with the landing, within a poll or two of it, never before.
   expect(busyWords.to, changes.map(said).join("\n")).toBeGreaterThanOrEqual(busyWords.landed - 1);
-  expect(facts.marking_version).toBe(after.marking_version);
+  expect(facts.marking_version).toBe(after.marking_stamp);
   expect(facts.status).toBe("live");
   expect(reset.status).toBe(200);
   expect(reset.followed).toBe(true);
 });
 
-test("8. Start and Stop by the Activate button while a body runs, then Reset once it has landed", async ({
+test("8. Start and Stop by the Activate button while a transition function runs, then Reset once it has landed", async ({
   page,
   context,
   viewer,
@@ -178,7 +179,7 @@ test("8. Start and Stop by the Activate button while a body runs, then Reset onc
   const changes = await follow(
     viewer,
     pressedAt,
-    async (facts) => !facts.running && facts.marking_version > before.marking_version + 1 && facts.status === "live",
+    async (facts) => !facts.running && facts.marking_version > before.marking_stamp + 1 && facts.status === "live",
     90000,
   );
   await wait(3000);
@@ -199,7 +200,7 @@ test("8. Start and Stop by the Activate button while a body runs, then Reset onc
       stop: answer(stop),
       stopSentAfterMs: stop ? stop.at - stopAt : null,
       changes: changes.map(said),
-      after: { running: after.running, marking_version: after.marking_version, viewer: facts.marking_version, viewerRunning: facts.running },
+      after: { running: after.running, marking_stamp: after.marking_stamp, viewer: facts.marking_version, viewerRunning: facts.running },
       firstReset: first,
       reset,
       final: { running: final.running, generation: final.generation },
@@ -212,7 +213,7 @@ test("8. Start and Stop by the Activate button while a body runs, then Reset onc
   expect(start?.status).toBe(200);
   expect(stop?.status).toBe(200);
   expect(after.running).toBe(false);
-  expect(facts.marking_version).toBe(after.marking_version);
+  expect(facts.marking_version).toBe(after.marking_stamp);
   expect(reset.status).toBe(200);
   expect(reset.followed).toBe(true);
   expect(final.running).toBe(false);

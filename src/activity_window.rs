@@ -33,14 +33,19 @@
 //! histories hold, `histories: 1.2 MB of 100 MB, 7 nets`. The record's
 //! directory is set by the app.
 //!
+//! Last, the rows of the [`LogSettings`]: *Log refusals*, *Log connection*
+//! and *Log warnings*, lit while the viewer's log keeps lines of that kind,
+//! the *log size*, 0.1 to 50 MB, and what it holds, `log: 0.1 MB of 2 MB, 41
+//! lines`.
+//!
 //! The window's height is capped to the room between the bar and the
 //! thumbnail panel, which the panel sets from the primary window's
 //! height. Under the title, the rows are in a node of their own that scrolls
 //! when they do not fit, under the mouse wheel while the pointer is over
 //! the window, as the inspector scrolls.
 //!
-//! The window edits [`Activities::settings_mut`], [`RecordSettings`] and
-//! [`ThumbnailPanel::thumbnails_for_panes`] and nothing else, and
+//! The window edits [`Activities::settings_mut`], [`RecordSettings`],
+//! [`LogSettings`] and [`ThumbnailPanel::thumbnails_for_panes`] and nothing else, and
 //! everything it shows is read back from there, so a change an app makes
 //! shows here too. Nothing else reads the window.
 
@@ -56,6 +61,7 @@ use crate::inspector::scroll_with_wheel;
 use crate::theme::{Paint, Palette, Theme};
 use crate::thumbnail::{Activities, LastSave, RecordSettings, SaveRecord};
 use crate::thumbnail_panel::ThumbnailPanel;
+use crate::viewer_log::{LogSettings, ViewerLog};
 
 /// How wide a row's name is, in logical pixels.
 const NAME_WIDTH: f32 = 120.0;
@@ -137,13 +143,15 @@ impl<S> Clone for Row<S> {
 impl<S> Copy for Row<S> {}
 
 /// Which row a control is for: one of [`ROWS`], over the activity's
-/// settings, one of [`PANEL_ROWS`], over the thumbnail panel's, or one of
-/// [`RECORD_ROWS`], over the record's.
+/// settings, one of [`PANEL_ROWS`], over the thumbnail panel's, one of
+/// [`RECORD_ROWS`], over the record's, or one of [`LOG_ROWS`], over the
+/// viewer's log's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowKey {
     Activity(usize),
     Panel(usize),
     Record(usize),
+    Log(usize),
 }
 
 /// The fraction sliders' shape: 0 to 1.
@@ -320,6 +328,36 @@ const PANEL_ROWS: [Row<ThumbnailPanel>; 1] = [Row::Flip(Flip {
 /// other choice about what the viewer draws.
 const PANEL_AFTER: RowKey = RowKey::Activity(1);
 
+/// The rows of the viewer's log, under the record's: a control per field of
+/// [`LogSettings`].
+const LOG_ROWS: [Row<LogSettings>; 4] = [
+    Row::Flip(Flip {
+        off: "Log refusals",
+        on: "Log refusals",
+        get: |s| s.refusals,
+        flip: |s| s.refusals = !s.refusals,
+    }),
+    Row::Flip(Flip {
+        off: "Log connection",
+        on: "Log connection",
+        get: |s| s.connection,
+        flip: |s| s.connection = !s.connection,
+    }),
+    Row::Flip(Flip {
+        off: "Log warnings",
+        on: "Log warnings",
+        get: |s| s.warnings,
+        flip: |s| s.warnings = !s.warnings,
+    }),
+    ratio(
+        "log size",
+        (0.1, 50.0),
+        "MB",
+        |s| s.limit() as f32 / 1_000_000.0,
+        |s, v| s.max_bytes = (v * 1_000_000.0).round() as usize,
+    ),
+];
+
 /// Every row of the record, under the activity's: a control per field of
 /// [`RecordSettings`] but the directory, which the app sets.
 const RECORD_ROWS: [Row<RecordSettings>; 10] = [
@@ -405,6 +443,19 @@ pub(crate) fn histories_use(histories: &Histories, record: &RecordSettings) -> S
     )
 }
 
+/// What the viewer's log holds, under its size: `log: 0.1 MB of 2 MB, 41
+/// lines`, in megabytes to a tenth.
+pub(crate) fn log_use(log: &ViewerLog, settings: &LogSettings) -> String {
+    let megabytes = |bytes: usize| bytes as f64 / 1_000_000.0;
+    let lines = log.lines().len();
+    format!(
+        "log: {:.1} MB of {} MB, {lines} {}",
+        megabytes(log.bytes()),
+        number_text(megabytes(settings.limit()) as f32),
+        if lines == 1 { "line" } else { "lines" }
+    )
+}
+
 /// The record row the note follows: the events kept.
 const CLEARS_AFTER: RowKey = RowKey::Record(3);
 
@@ -436,12 +487,13 @@ fn flip_shown<S>(rows: &[Row<S>], k: usize, settings: &S) -> Option<(bool, &'sta
     }
 }
 
-/// The three settings the window shows, for a row to read its own from.
+/// The settings the window shows, for a row to read its own from.
 #[derive(Debug, Clone, Copy)]
 struct Shown<'a> {
     activity: &'a ActivitySettings,
     panel: &'a ThumbnailPanel,
     record: &'a RecordSettings,
+    log: &'a LogSettings,
 }
 
 impl RowKey {
@@ -451,6 +503,7 @@ impl RowKey {
             RowKey::Activity(k) => slider_shown(&ROWS, k, shown.activity),
             RowKey::Panel(k) => slider_shown(&PANEL_ROWS, k, shown.panel),
             RowKey::Record(k) => slider_shown(&RECORD_ROWS, k, shown.record),
+            RowKey::Log(k) => slider_shown(&LOG_ROWS, k, shown.log),
         }
     }
 
@@ -460,6 +513,7 @@ impl RowKey {
             RowKey::Activity(k) => flip_shown(&ROWS, k, shown.activity),
             RowKey::Panel(k) => flip_shown(&PANEL_ROWS, k, shown.panel),
             RowKey::Record(k) => flip_shown(&RECORD_ROWS, k, shown.record),
+            RowKey::Log(k) => flip_shown(&LOG_ROWS, k, shown.log),
         }
     }
 }
@@ -574,12 +628,19 @@ struct SaveNote;
 #[derive(Component, Debug)]
 struct HistoriesUse;
 
+/// The line saying what the viewer's log holds under its size
+/// ([`log_use`]).
+#[derive(Component, Debug)]
+struct LogUse;
+
 /// The window's resource and systems: the controls set the settings before
 /// the activity ticks, and the window shows them once everything else has
 /// moved.
 pub(crate) fn build(app: &mut App) {
     app.init_resource::<ActivityWindow>()
         .init_resource::<RecordSettings>()
+        .init_resource::<LogSettings>()
+        .init_resource::<ViewerLog>()
         .init_resource::<LastSave>()
         .add_message::<SaveRecord>()
         .add_message::<MouseWheel>()
@@ -587,7 +648,13 @@ pub(crate) fn build(app: &mut App) {
             Update,
             (
                 (drag_sliders, press_flips, press_save).before(crate::thumbnail::ThumbnailSystems),
-                (show_window, show_settings, show_save, show_use)
+                (
+                    show_window,
+                    show_settings,
+                    show_save,
+                    show_use,
+                    show_log_use,
+                )
                     .after(crate::thumbnail::ThumbnailSystems),
                 scroll_window,
             ),
@@ -603,6 +670,7 @@ pub(crate) fn spawn_window(
     settings: &ActivitySettings,
     record: &RecordSettings,
     panel: &ThumbnailPanel,
+    log: &LogSettings,
 ) {
     let text = |words: String| {
         (
@@ -632,6 +700,10 @@ pub(crate) fn spawn_window(
             // and no click falls through it.
             Interaction::None,
             FocusPolicy::Block,
+            // Over the log window, whose settings are among the rows, where
+            // the two meet.
+            GlobalZIndex(9),
+            ZIndex(2),
             Name::new("petritype activity settings"),
         ))
         .with_children(|window| {
@@ -654,6 +726,7 @@ pub(crate) fn spawn_window(
                         activity: settings,
                         panel,
                         record,
+                        log,
                     };
                     spawn_rows(rows, palette, shown);
                 });
@@ -727,6 +800,27 @@ fn spawn_rows(window: &mut ChildSpawnerCommands, palette: &Palette, shown: Shown
             });
     }
     window.spawn((HistoriesUse, text(String::new())));
+    for k in 0..LOG_ROWS.len() {
+        spawn_row(window, palette, RowKey::Log(k), shown);
+    }
+    window.spawn((LogUse, text(String::new())));
+}
+
+/// Keeps the line of what the viewer's log holds under its size.
+fn show_log_use(
+    log: Res<ViewerLog>,
+    settings: Res<LogSettings>,
+    mut lines: Query<&mut Text, With<LogUse>>,
+) {
+    if !log.is_changed() && !settings.is_changed() {
+        return;
+    }
+    let wanted = log_use(&log, &settings);
+    for mut text in &mut lines {
+        if text.0 != wanted {
+            text.0.clone_from(&wanted);
+        }
+    }
 }
 
 /// Keeps the line of what the histories hold under their budget.
@@ -772,6 +866,10 @@ fn spawn_row(window: &mut ChildSpawnerCommands, palette: &Palette, key: RowKey, 
             Row::Flip(_) => None,
         },
         RowKey::Record(k) => match RECORD_ROWS[k] {
+            Row::Slider(slider) => Some(slider.name),
+            Row::Flip(_) => None,
+        },
+        RowKey::Log(k) => match LOG_ROWS[k] {
             Row::Slider(slider) => Some(slider.name),
             Row::Flip(_) => None,
         },
@@ -886,6 +984,7 @@ fn drag_sliders(
     mut activities: Option<ResMut<Activities>>,
     mut panel: Option<ResMut<ThumbnailPanel>>,
     mut record: Option<ResMut<RecordSettings>>,
+    mut log: ResMut<LogSettings>,
 ) {
     for (interaction, cursor, &SettingTrack(key)) in &tracks {
         if *interaction != Interaction::Pressed {
@@ -921,6 +1020,13 @@ fn drag_sliders(
                     (slider.set)(record, wanted);
                 }
             }
+            RowKey::Log(k) => {
+                if let Some((slider, wanted)) = slid(&LOG_ROWS, k, at)
+                    && (slider.get)(&log) != wanted
+                {
+                    (slider.set)(&mut log, wanted);
+                }
+            }
         }
     }
 }
@@ -931,6 +1037,7 @@ fn press_flips(
     mut activities: Option<ResMut<Activities>>,
     mut panel: Option<ResMut<ThumbnailPanel>>,
     mut record: Option<ResMut<RecordSettings>>,
+    mut log: ResMut<LogSettings>,
 ) {
     for (interaction, &SettingFlip(key)) in &buttons {
         if *interaction != Interaction::Pressed {
@@ -950,6 +1057,11 @@ fn press_flips(
             RowKey::Record(k) => {
                 if let (Some(record), Row::Flip(flip)) = (record.as_mut(), RECORD_ROWS[k]) {
                     (flip.flip)(record);
+                }
+            }
+            RowKey::Log(k) => {
+                if let Row::Flip(flip) = LOG_ROWS[k] {
+                    (flip.flip)(&mut log);
                 }
             }
         }
@@ -1056,6 +1168,7 @@ fn show_settings(
     activities: Option<Res<Activities>>,
     panel: Option<Res<ThumbnailPanel>>,
     record: Option<Res<RecordSettings>>,
+    log: Res<LogSettings>,
     theme: Res<Theme>,
     mut thumbs: Query<(&SettingThumb, &mut Node, &mut BackgroundColor)>,
     mut rails: Query<&mut BackgroundColor, (With<SettingRail>, Without<SettingThumb>)>,
@@ -1078,6 +1191,7 @@ fn show_settings(
         activity: settings,
         panel,
         record,
+        log: &log,
     };
     let palette = theme.palette();
     for (&SettingThumb(key), mut node, mut colour) in &mut thumbs {
@@ -1265,10 +1379,12 @@ mod tests {
         );
         let record = RecordSettings::default();
         let (activity, panel) = (ActivitySettings::default(), ThumbnailPanel::default());
+        let log = LogSettings::default();
         let shown = Shown {
             activity: &activity,
             panel: &panel,
             record: &record,
+            log: &log,
         };
         assert_eq!(
             RowKey::Record(1).slider(shown).map(|s| s.1),
@@ -1285,7 +1401,7 @@ mod tests {
             Some((true, "Replay moves tokens")),
             "under the drawing's row, on by default"
         );
-        assert_eq!(record.capacity(), 6000, "ten minutes of 100 ms bins");
+        assert_eq!(record.bin_limit(), 6000, "ten minutes of 100 ms bins");
         assert_eq!(
             RowKey::Record(3).slider(shown).map(|s| s.1),
             Some("100000".to_owned())
@@ -1293,6 +1409,42 @@ mod tests {
         assert_eq!(
             RowKey::Record(5).slider(shown).map(|s| s.1),
             Some("0.3 s".to_owned())
+        );
+    }
+
+    /// Each kind of line of the viewer's log, and its size, has a row, and a
+    /// line under them says how much it holds: 2 MB unless set, 50 at most
+    /// by the slider.
+    #[test]
+    fn every_setting_of_the_log_has_a_row_and_each_row_moves_its_field() {
+        let defaults = LogSettings::default();
+        let mut all = defaults.clone();
+        for (k, row) in LOG_ROWS.iter().enumerate() {
+            let mut moved = defaults.clone();
+            move_row(row, &mut moved);
+            assert_ne!(moved, defaults, "log row {k} changes the settings");
+            move_row(row, &mut all);
+        }
+        assert_eq!(
+            (all.refusals, all.connection, all.warnings, all.max_bytes),
+            (false, false, false, 50_000_000)
+        );
+        let (activity, panel) = (ActivitySettings::default(), ThumbnailPanel::default());
+        let record = RecordSettings::default();
+        let shown = Shown {
+            activity: &activity,
+            panel: &panel,
+            record: &record,
+            log: &defaults,
+        };
+        assert_eq!(RowKey::Log(0).flip(shown), Some((true, "Log refusals")));
+        assert_eq!(
+            RowKey::Log(3).slider(shown).map(|s| s.1),
+            Some("2 MB".into())
+        );
+        assert_eq!(
+            log_use(&ViewerLog::default(), &defaults),
+            "log: 0.0 MB of 2 MB, 0 lines"
         );
     }
 
@@ -1309,10 +1461,12 @@ mod tests {
             "and nothing else"
         );
         let (activity, record) = (ActivitySettings::default(), RecordSettings::default());
+        let log = LogSettings::default();
         let shown = |panel| Shown {
             activity: &activity,
             panel,
             record: &record,
+            log: &log,
         };
         assert_eq!(
             RowKey::Panel(0).flip(shown(&defaults)),

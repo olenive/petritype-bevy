@@ -112,7 +112,7 @@ test.describe("on the traffic light, paced", () => {
     const state = await standIn.state();
     await expect
       .poll(async () => (await viewer.facts()).marking_version, { timeout: 10000 })
-      .toBe(state.marking_version);
+      .toBe(state.marking_stamp);
 
     // A stop at every moment of a start: before its first request, while
     // the net's row or its state is asked for, while the stream opens.

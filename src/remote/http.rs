@@ -104,22 +104,22 @@ const ENDED: &str = "the transport has ended";
 /// response (protocol §3), and the mirror and the stepper depend on it
 /// (DESIGN §5). Over HTTP the answer can overtake the stream, so the answer
 /// to `step`, `start`, `stop`, `reset`, `inject`, `switch_on` or
-/// `switch_off` is held back when its `marking_version` is above two
-/// baselines: the version of the net's latest event on the stream, and the
-/// version of the latest answer handed over that carried one (a
-/// `get_state` answer among them). Versions are per net (protocol §12.3),
+/// `switch_off` is held back when its `marking_stamp` is above two
+/// baselines: the stamp of the net's latest event on the stream, and the
+/// stamp of the latest answer handed over that carried one (a
+/// `get_state` answer among them). Stamps are per net (protocol §12.3),
 /// so an answer about an inner net,
-/// an `inject` into one, is weighed against that net's own: the version of
+/// an `inject` into one, is weighed against that net's own: the stamp of
 /// its latest `nested` event, and of the latest answer about it. It is
 /// handed over, after the notification lines, once the stream reaches its
-/// version. An answer that changed nothing is not held, even on a quiet
+/// stamp. An answer that changed nothing is not held, even on a quiet
 /// stream, since the last answer already said where the net is; and both
 /// baselines are the latest, not the highest, so they follow a net whose
-/// versions start over after a reload or a worker restart. An answer is
+/// stamps start over after a reload or a worker restart. An answer is
 /// held for two seconds at most, so that a stream that has died cannot
 /// wedge the controls. Notifications that come later than that are applied
 /// when they come; if they never come, the stream's reopen, or the next
-/// notification's version, is a gap that fetches the whole state again.
+/// notification's stamp, is a gap that fetches the whole state again.
 /// And every request sent after a `set_filter` waits on its thread until
 /// the server has answered the filter, so that the state read that follows
 /// it is read through it, as on a pipe.

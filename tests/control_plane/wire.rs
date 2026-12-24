@@ -11,6 +11,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpStream;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -119,13 +120,16 @@ pub fn decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// How a route is answered: a status and a JSON body, after a delay.
+/// How a route is answered: a status and a JSON body, once its hold is
+/// open, after a delay.
 #[derive(Debug, Clone)]
 pub struct Answer {
     /// The status code.
     pub status: u16,
     /// The JSON body.
     pub body: Value,
+    /// What the answer waits for before it is written, if anything.
+    pub hold: Option<Hold>,
     /// How long to wait before answering.
     pub delay: Duration,
 }
@@ -141,6 +145,7 @@ impl Answer {
         Self {
             status,
             body,
+            hold: None,
             delay: Duration::ZERO,
         }
     }
@@ -149,16 +154,47 @@ impl Answer {
     pub fn after(self, delay: Duration) -> Self {
         Self { delay, ..self }
     }
+
+    /// The same answer, written only once `hold` is open: the test says
+    /// when it comes, whatever else takes how long.
+    pub fn held(self, hold: &Hold) -> Self {
+        Self {
+            hold: Some(hold.clone()),
+            ..self
+        }
+    }
+}
+
+/// Shut until the test opens it; clones are the same hold.
+#[derive(Debug, Clone, Default)]
+pub struct Hold(Arc<(Mutex<bool>, Condvar)>);
+
+impl Hold {
+    /// Opens it, for every answer waiting at it and every one to come.
+    pub fn open(&self) {
+        let (open, changed) = &*self.0;
+        *open.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        changed.notify_all();
+    }
+
+    /// Waits until it is open.
+    pub fn wait(&self) {
+        let (open, changed) = &*self.0;
+        let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*open {
+            open = changed.wait(open).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 // ----- the envelope ----------------------------------------------------------------
 
 /// The worker's envelope around a net's event.
-pub fn net_event(seq: u64, net_id: &str, kind: &str, data: Value, version: u64) -> Value {
+pub fn net_event(seq: u64, net_id: &str, kind: &str, data: Value, stamp: u64) -> Value {
     json!({
         "seq": seq, "scope": "net", "net_id": net_id, "kind": kind,
         "ts": "2026-10-05T12:00:00+00:00", "data": data,
-        "marking_version": version, "running": false,
+        "marking_stamp": stamp, "running": false, "running_stamp": 0,
     })
 }
 
@@ -167,19 +203,19 @@ pub fn worker_event(seq: u64, kind: &str, data: Value) -> Value {
     json!({
         "seq": seq, "scope": "worker", "net_id": null, "kind": kind,
         "ts": "2026-10-05T12:00:00+00:00", "data": data,
-        "marking_version": null, "running": null,
+        "marking_stamp": null, "running": null, "running_stamp": null,
     })
 }
 
 /// The worker's envelope around a `nested` notification (protocol §12.4):
 /// the inner net's `method` and `params` whole inside `event`, the wrapper
-/// and the envelope at the loaded net's `version`, which it does not move.
+/// and the envelope at the loaded net's `stamp`, which it does not move.
 pub fn nested_event(
     seq: u64,
     net_id: &str,
     (path, nested_id): (Value, &str),
     (method, params): (&str, Value),
-    version: u64,
+    stamp: u64,
 ) -> Value {
     net_event(
         seq,
@@ -187,14 +223,14 @@ pub fn nested_event(
         "nested",
         json!({"path": path, "nested_id": nested_id,
                "event": {"method": method, "params": params},
-               "marking_version": version, "running": false}),
-        version,
+               "marking_stamp": stamp, "running": false, "running_stamp": 0}),
+        stamp,
     )
 }
 
 /// The control plane's `projection` announcement, which a stream opened
 /// with `?client=` begins with, one per net
-/// (`projected_stream.announcements`): seq 0, no versions, `filters` every
+/// (`projected_stream.announcements`): seq 0, no stamps, `filters` every
 /// projection the relay holds for the client on the net, each the members
 /// `set_filter` gave it (`filter`, `places`, `prefix`, an object in
 /// `held`), with `nested_id` beside them for an inner net, the net's own
@@ -213,7 +249,7 @@ pub fn projection_event(net_id: &str, held: &[(Option<&str>, Value)]) -> Value {
     json!({
         "seq": 0, "scope": "net", "net_id": net_id, "notebook_id": null, "kind": "projection",
         "ts": "2026-10-14T12:00:00+00:00", "data": {"net_id": net_id, "filters": filters},
-        "marking_version": null, "running": null,
+        "marking_stamp": null, "running": null, "running_stamp": null,
     })
 }
 
@@ -221,8 +257,8 @@ pub fn projection_event(net_id: &str, held: &[(Option<&str>, Value)]) -> Value {
 /// (`projected_reads.set_client_filter`, `proxy.filter_for_client`):
 /// without `?client=`, or with a filter that names a net parameter, in
 /// `all_of` too, `422 invalid_params`, in the server's words; otherwise
-/// `{marking_version}` of the net, `version`.
-pub fn filter_route(request: &Recorded, version: u64) -> Answer {
+/// `{marking_stamp}` of the net, `stamp`.
+pub fn filter_route(request: &Recorded, stamp: u64) -> Answer {
     let refuse =
         |detail: String| Answer::status(422, json!({"detail": detail, "reason": "invalid_params"}));
     if request
@@ -245,7 +281,7 @@ pub fn filter_route(request: &Recorded, version: u64) -> Answer {
             named.join(", ")
         ));
     }
-    Answer::ok(json!({"marking_version": version}))
+    Answer::ok(json!({"marking_stamp": stamp}))
 }
 
 /// The keys, as `'key'`, of every comparison in `filter` that names a net

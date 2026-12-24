@@ -61,7 +61,7 @@ pub struct Palette {
     pub transition_enabled: Color,
     /// A transition the Fire or Step under way launched.
     pub transition_selected: Color,
-    /// A transition whose body is running.
+    /// A transition whose function is running.
     pub transition_running: Color,
     /// A transition with a firing reserved, waiting for its launch, and
     /// none in flight: violet, apart from the gold of a running one, and

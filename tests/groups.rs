@@ -82,7 +82,7 @@ fn trip() -> Net {
     trip_gated(&Gate::opened())
 }
 
-/// [`trip`], every body waiting at `gate`.
+/// [`trip`], every transition function waiting at `gate`.
 fn trip_gated(gate: &Gate) -> Net {
     let (leaving, arriving) = (gate.clone(), gate.clone());
     let mut b = NetBuilder::new();
@@ -124,8 +124,8 @@ fn trip_gated(gate: &Gate) -> Net {
 }
 
 /// An app on `net` in process, its groups as `start` says, laid out with
-/// `layout`, each frame waiting for the bodies it launches, and every move
-/// taking `tween`.
+/// `layout`, each frame waiting for the transition functions of the firings
+/// it launches, and every move taking `tween`.
 fn app_on(net: Net, start: GroupsAtStart, layout: Layout, tween: Duration) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)
@@ -728,9 +728,9 @@ fn the_merged_arrows_of_several_arcs_and_a_ghost_beside_the_box() {
 
 #[test]
 fn a_closed_box_counts_its_tokens_and_they_vanish_at_it_and_start_from_it() {
-    // Moves of a second, so that a token is seen on its way, and each body
-    // waiting at the gate, so that its firing stays in flight until the
-    // test lands it.
+    // Moves of a second, so that a token is seen on its way, and each
+    // transition function waiting at the gate, so that its firing stays in
+    // flight until the test lands it.
     let gate = Gate::default();
     let mut app = app_on(
         trip_gated(&gate),
@@ -1102,8 +1102,8 @@ fn repeat_step_through_a_closed_box_takes_every_traveller_in_and_out_and_leaves_
 
 #[test]
 fn closing_or_opening_with_tokens_in_flight_leaves_no_stray_token_or_arrow() {
-    // Each body waits at the gate, so that its firing stays in flight until
-    // the test lands it.
+    // Each transition function waits at the gate, so that its firing stays
+    // in flight until the test lands it.
     let gate = Gate::default();
     let mut app = app_on(
         trip_gated(&gate),
@@ -1389,7 +1389,7 @@ fn the_filter_draws_the_groups_it_shows_open_and_leaves_the_closed_ones_alone() 
 
 /// An app on `net` in process with the thumbnail's model beside the
 /// mirror, so that the history can be played: its groups as `start` says,
-/// each frame waiting for its bodies and moves instant.
+/// each frame waiting for its transition functions and moves instant.
 fn recorded(net: Net, start: GroupsAtStart) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins)

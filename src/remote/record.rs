@@ -112,8 +112,8 @@ pub(crate) struct Recorded {
     begun: bool,
     /// What came for it before its state, oldest first.
     early: Vec<Early>,
-    /// The version its record stands at.
-    version: u64,
+    /// The stamp its record stands at.
+    stamp: u64,
     /// Where it is, as its last notification said.
     path: Vec<PathStep>,
     /// The token of the net above that holds it, as its path last said.
@@ -130,18 +130,18 @@ enum Early {
     /// the other variant.
     Own(Box<Notification>),
     /// Changes of its ports the net on their other side told, at the
-    /// version given for it.
+    /// stamp given for it.
     Told {
-        version: u64,
+        stamp: u64,
         changes: Vec<PortChange>,
     },
 }
 
 impl Early {
-    fn version(&self) -> u64 {
+    fn stamp(&self) -> u64 {
         match self {
-            Early::Own(notification) => notification.state_version().unwrap_or(0),
-            Early::Told { version, .. } => *version,
+            Early::Own(notification) => notification.state_stamp().unwrap_or(0),
+            Early::Told { stamp, .. } => *stamp,
         }
     }
 }
@@ -598,7 +598,7 @@ impl RemoteNet {
         for place in &mut kept.places {
             place.tokens.clear();
         }
-        let version = kept.marking_version;
+        let stamp = kept.marking_stamp;
         let path = kept.path.clone().unwrap_or_default();
         let shape = Box::new(mirror.kept_shape());
         let name = name_of(&path, &kept);
@@ -609,7 +609,7 @@ impl RemoteNet {
                 asking: None,
                 begun: true,
                 early: Vec::new(),
-                version,
+                stamp,
                 path,
                 held_by: None,
                 owed: None,
@@ -682,7 +682,7 @@ impl RemoteNet {
             return;
         }
         self.record_around(path, nested_id, event);
-        let Some(version) = event.state_version() else {
+        let Some(stamp) = event.state_stamp() else {
             return;
         };
         let Some(recorded) = self.recorded.get_mut(nested_id) else {
@@ -693,10 +693,10 @@ impl RemoteNet {
             self.note_early(nested_id);
             return;
         }
-        if version <= recorded.version {
+        if stamp <= recorded.stamp {
             return;
         }
-        recorded.version = version;
+        recorded.stamp = stamp;
         let Some(mirror) = recorded.mirror.as_ref() else {
             return;
         };
@@ -709,8 +709,8 @@ impl RemoteNet {
                 looks,
             });
         }
-        for (subnet, version, changes) in told {
-            self.record_told(&subnet, version, changes);
+        for (subnet, stamp, changes) in told {
+            self.record_told(&subnet, stamp, changes);
         }
     }
 
@@ -739,18 +739,18 @@ impl RemoteNet {
         if !self.recording {
             return;
         }
-        for (subnet, version, changes) in told_of(&self.outer.mirror, told) {
-            self.record_told(&subnet, version, changes);
+        for (subnet, stamp, changes) in told_of(&self.outer.mirror, told) {
+            self.record_told(&subnet, stamp, changes);
         }
     }
 
     /// An event of the subnet `nested_id` at `path` that changed its own
     /// ports, told by the subnet (protocol §12.7), for the net around it,
-    /// whose places they are too, at the version the event gives for that
+    /// whose places they are too, at the stamp the event gives for that
     /// net: the loaded net's while its state is in, or a recorded net's,
     /// known by its topology, or by its path while its state is not in.
     fn record_around(&mut self, path: &[PathStep], nested_id: &str, event: &Notification) {
-        let Some(version) = event.outer_version() else {
+        let Some(stamp) = event.outer_stamp() else {
             return;
         };
         let Some((PathStep::Subnet { place: subnet }, above)) = path.split_last() else {
@@ -765,7 +765,7 @@ impl RemoteNet {
         if above.is_empty() {
             if self.holds_state(Scope::Outer)
                 && !self.outer.is_syncing()
-                && version > self.outer.mirror.marking_version
+                && stamp > self.outer.mirror.marking_stamp
             {
                 let (events, looks) = translate_told(&self.outer.mirror, &changes);
                 self.note_change(NetChange {
@@ -785,26 +785,26 @@ impl RemoteNet {
             })
             .map(|(id, _)| id.clone());
         if let Some(around) = around {
-            self.record_told(&around, version, changes);
+            self.record_told(&around, stamp, changes);
         }
     }
 
     /// Changes of the ports of the inner net `nested_id` the net on their
-    /// other side told, at the version given for it: kept until its state
+    /// other side told, at the stamp given for it: kept until its state
     /// comes, or read into its own events.
-    fn record_told(&mut self, nested_id: &str, version: u64, changes: Vec<PortChange>) {
+    fn record_told(&mut self, nested_id: &str, stamp: u64, changes: Vec<PortChange>) {
         let Some(recorded) = self.recorded_mut(nested_id) else {
             return;
         };
         if !recorded.begun {
-            recorded.early.push(Early::Told { version, changes });
+            recorded.early.push(Early::Told { stamp, changes });
             self.note_early(nested_id);
             return;
         }
-        if version <= recorded.version {
+        if stamp <= recorded.stamp {
             return;
         }
-        recorded.version = version;
+        recorded.stamp = stamp;
         let Some(mirror) = recorded.mirror.as_ref() else {
             return;
         };
@@ -858,9 +858,9 @@ impl RemoteNet {
             }
         };
         let standing = standing_of(&mirror);
-        let reflected = mirror.marking_version;
+        let reflected = mirror.marking_stamp;
         if begun {
-            recorded.version = recorded.version.max(reflected);
+            recorded.stamp = recorded.stamp.max(reflected);
             self.arriving = None;
             self.tape.push(Taped::Reread {
                 nested_id: nested_id.to_string(),
@@ -873,8 +873,8 @@ impl RemoteNet {
         let early: Vec<(NetChange, bool)> = std::mem::take(&mut recorded.early)
             .into_iter()
             .map(|early| {
-                let version = early.version();
-                last = last.max(version);
+                let stamp = early.stamp();
+                last = last.max(stamp);
                 let (events, looks) = match &early {
                     Early::Own(notification) => {
                         translate(&mirror, notification).unwrap_or_default()
@@ -886,10 +886,10 @@ impl RemoteNet {
                     events,
                     looks,
                 };
-                (change, version <= reflected)
+                (change, stamp <= reflected)
             })
             .collect();
-        recorded.version = last;
+        recorded.stamp = last;
         recorded.begun = true;
         let shape = Box::new(mirror.kept_shape());
         let name = name_of(mirror.path.as_deref().unwrap_or(&recorded.path), &mirror);
@@ -911,9 +911,23 @@ impl RemoteNet {
         });
     }
 
+    /// The recorded nets whose state has been read, and is not being read
+    /// again, that `above` says have moved past the stamp given with their
+    /// nested id, the one their record stands at.
+    pub(super) fn records_where(&self, above: impl Fn(&str, u64) -> bool) -> Vec<String> {
+        self.recorded
+            .iter()
+            .filter(|(_, recorded)| {
+                recorded.begun && recorded.asking.is_none() && recorded.owed.is_none()
+            })
+            .filter(|(id, recorded)| above(id, recorded.stamp))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Asks again for a recorded net's state, after a gap in what was heard
     /// of it: at once, or while the net is busy, once the busy time is over.
-    fn reread_recorded(&mut self, nested_id: &str) {
+    pub(super) fn reread_recorded(&mut self, nested_id: &str) {
         if self.busy {
             if let Some(recorded) = self
                 .recorded
@@ -997,16 +1011,16 @@ fn name_of(path: &[PathStep], mirror: &Mirror) -> String {
 }
 
 /// Each subnet whose ports a state notification of the net `mirror` holds
-/// changed, by its nested id, with the version given for it and its ports'
+/// changed, by its nested id, with the stamp given for it and its ports'
 /// changes by their names (protocol §12.7).
 fn told_of(mirror: &Mirror, told: &Notification) -> Vec<(String, u64, Vec<PortChange>)> {
-    let Some(versions) = told.subnet_versions() else {
+    let Some(stamps) = told.subnet_stamps() else {
         return Vec::new();
     };
     let all = mirror::changes(told);
-    versions
+    stamps
         .iter()
-        .filter_map(|(name, &version)| {
+        .filter_map(|(name, &stamp)| {
             let subnet = mirror.place_id(name).ok()?;
             let nested_id = mirror.place(subnet)?.subnet.as_ref()?.nested_id.clone();
             if nested_id.is_empty() {
@@ -1023,7 +1037,7 @@ fn told_of(mirror: &Mirror, told: &Notification) -> Vec<(String, u64, Vec<PortCh
                     ))
                 })
                 .collect();
-            Some((nested_id, version, changes))
+            Some((nested_id, stamp, changes))
         })
         .collect()
 }
@@ -1054,7 +1068,7 @@ mod tests {
         let mirror = Mirror::from_local(&kiln_net(&[], &[]), "kiln");
         let recorded = |method: &str, fields: Value| -> Vec<Option<u32>> {
             let mut params = json!({"firing": 1, "transition": "Throw", "tokens": [],
-                                    "marking_version": 2, "running": false});
+                                    "marking_stamp": 2, "running": false, "running_stamp": 0});
             if let (Some(params), Value::Object(fields)) = (params.as_object_mut(), fields) {
                 params.extend(fields);
             }
@@ -1086,8 +1100,8 @@ mod tests {
 
     fn base_mirror() -> Mirror {
         let state = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "bench", "generation": 1,
-            "marking_version": 10, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "bench", "generation": 1,
+            "marking_stamp": 10, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("In"), place("Out")],
                 "transitions": [transition("Work")],
@@ -1110,7 +1124,7 @@ mod tests {
                 "Out": {"count": 1, "tokens": [{"id": "3", "label": "c"}]},
             }},
             "progress": no_progress(),
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []},
             "clock": {"kind": "real", "now": "2026-12-14T08:00:00.000Z"},
         });
         let decoded: wire::State = wire::decode("get_state", state).expect("valid state");
@@ -1131,13 +1145,71 @@ mod tests {
 
     fn failure_kind_str() -> impl Strategy<Value = String> {
         prop::sample::select(vec![
-            "body".to_string(),
+            "transition_function".to_string(),
+            "placement_function".to_string(),
+            "net_function".to_string(),
+            "token_copy".to_string(),
+            "parameter_copy".to_string(),
             "result".to_string(),
             "timed_out".to_string(),
             "cancelled".to_string(),
             "deadline_passed".to_string(),
             "custom".to_string(),
         ])
+    }
+
+    /// The kind a `failed` or a `try_failed` tells, as the wire words it.
+    #[cfg(feature = "serde")]
+    fn told_kind(notification: &Notification) -> Option<&str> {
+        match notification {
+            Notification::Failed { kind, .. } | Notification::TryFailed { kind, .. } => {
+                Some(kind.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// The word a saved record keeps for a failure the wire told as `told`:
+    /// the wire's own for each word the protocol has, and the transition
+    /// function's failing for any other.
+    #[cfg(feature = "serde")]
+    fn saved_word(told: &str) -> String {
+        const PROTOCOL: [&str; 9] = [
+            "transition_function",
+            "placement_function",
+            "net_function",
+            "token_copy",
+            "parameter_copy",
+            "result",
+            "timed_out",
+            "deadline_passed",
+            "cancelled",
+        ];
+        let word = if PROTOCOL.contains(&told) {
+            told
+        } else {
+            "transition_function"
+        };
+        word.to_string()
+    }
+
+    /// The kinds of the failures among `events`, as the core writes them in
+    /// a saved record.
+    #[cfg(feature = "serde")]
+    fn saved_kinds(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Failed { kind, .. } | Event::TryFailed { kind, .. } => Some(
+                    serde_json::to_value(kind)
+                        .expect("a kind is written")
+                        .as_str()
+                        .expect("as a word")
+                        .to_string(),
+                ),
+                _ => None,
+            })
+            .collect()
     }
 
     fn short_text() -> impl Strategy<Value = String> {
@@ -1228,10 +1300,11 @@ mod tests {
                     label,
                     fill,
                     keys: None,
-                    subnet_marking_versions: BTreeMap::new(),
-                    outer_marking_version: None,
-                    marking_version: 11,
+                    subnet_marking_stamps: BTreeMap::new(),
+                    outer_marking_stamp: None,
+                    marking_stamp: 11,
                     running,
+                    running_stamp: u64::from(running),
                 },
             )
             .boxed();
@@ -1247,10 +1320,11 @@ mod tests {
                 port: None,
                 id: id.to_string(),
                 firing,
-                subnet_marking_versions: BTreeMap::new(),
-                outer_marking_version: None,
-                marking_version: 11,
+                subnet_marking_stamps: BTreeMap::new(),
+                outer_marking_stamp: None,
+                marking_stamp: 11,
                 running,
+                running_stamp: u64::from(running),
             })
             .boxed();
 
@@ -1271,10 +1345,11 @@ mod tests {
                     label,
                     fill,
                     keys: None,
-                    subnet_marking_versions: BTreeMap::new(),
-                    outer_marking_version: None,
-                    marking_version: 11,
+                    subnet_marking_stamps: BTreeMap::new(),
+                    outer_marking_stamp: None,
+                    marking_stamp: 11,
                     running,
+                    running_stamp: u64::from(running),
                 },
             )
             .boxed();
@@ -1297,10 +1372,11 @@ mod tests {
                     room_reserved: Vec::new(),
                     left_behind: Vec::new(),
                     times,
-                    subnet_marking_versions: BTreeMap::new(),
-                    outer_marking_version: None,
-                    marking_version: 11,
+                    subnet_marking_stamps: BTreeMap::new(),
+                    outer_marking_stamp: None,
+                    marking_stamp: 11,
                     running,
+                    running_stamp: u64::from(running),
                 }
             })
             .boxed();
@@ -1336,10 +1412,11 @@ mod tests {
                     room_reserved: Vec::new(),
                     left_behind: Vec::new(),
                     times,
-                    subnet_marking_versions: BTreeMap::new(),
-                    outer_marking_version: None,
-                    marking_version: 11,
+                    subnet_marking_stamps: BTreeMap::new(),
+                    outer_marking_stamp: None,
+                    marking_stamp: 11,
                     running,
+                    running_stamp: u64::from(running),
                 },
             )
             .boxed();
@@ -1356,10 +1433,11 @@ mod tests {
                 produced,
                 duration_ms: Some(1.5),
                 note,
-                subnet_marking_versions: BTreeMap::new(),
-                outer_marking_version: None,
-                marking_version: 11,
+                subnet_marking_stamps: BTreeMap::new(),
+                outer_marking_stamp: None,
+                marking_stamp: 11,
                 running,
+                running_stamp: u64::from(running),
             })
             .boxed();
 
@@ -1379,10 +1457,11 @@ mod tests {
                     error,
                     put_back,
                     abandoned,
-                    subnet_marking_versions: BTreeMap::new(),
-                    outer_marking_version: None,
-                    marking_version: 11,
+                    subnet_marking_stamps: BTreeMap::new(),
+                    outer_marking_stamp: None,
+                    marking_stamp: 11,
                     running,
+                    running_stamp: u64::from(running),
                 },
             )
             .boxed();
@@ -1406,8 +1485,9 @@ mod tests {
                         error,
                         next_try_at,
                         abandoned,
-                        marking_version: 11,
+                        marking_stamp: 11,
                         running,
+                        running_stamp: u64::from(running),
                     }
                 },
             )
@@ -1420,8 +1500,9 @@ mod tests {
                     transition: "Work".to_string(),
                     try_number,
                     launched_at,
-                    marking_version: 11,
+                    marking_stamp: 11,
                     running,
+                    running_stamp: u64::from(running),
                 },
             )
             .boxed();
@@ -1501,13 +1582,14 @@ mod tests {
         ]
     }
 
-    fn nested_cabin_added(token_id: u64, version: u64) -> String {
+    fn nested_cabin_added(token_id: u64, stamp: u64) -> String {
         json!({"method": "nested", "params": {
             "path": cabin_path(), "nested_id": CABIN,
             "event": {"method": "added", "params": {"place": "Door", "id": token_id.to_string(),
                                                     "label": format!("\"P{token_id}\""),
-                                                    "marking_version": version, "running": false}},
-            "marking_version": 3, "running": false}})
+                                                    "marking_stamp": stamp,
+                                                    "running": false, "running_stamp": 0}},
+            "marking_stamp": 3, "running": false, "running_stamp": 0}})
         .to_string()
     }
 
@@ -1526,6 +1608,10 @@ mod tests {
                 "valid notification failed to apply: {outcome:?}"
             );
             let (events, looks) = translate(&base, &notification).expect("translates");
+            #[cfg(feature = "serde")]
+            if let Some(told) = told_kind(&notification) {
+                prop_assert_eq!(saved_kinds(&events), [saved_word(told)]);
+            }
             prop_assert_eq!(events, applied_mirror.events);
             prop_assert_eq!(looks, looks_of(&base, &notification));
         }
@@ -1599,8 +1685,8 @@ mod tests {
                 .map(|i| transition(&format!("T{i}")))
                 .collect();
             let state = json!({
-                "protocol_version": 3, "runtime": "rust", "net": "s", "generation": 1,
-                "marking_version": 1, "running": false,
+                "protocol_version": 4, "runtime": "rust", "net": "s", "generation": 1,
+                "marking_stamp": 1, "running": false, "running_stamp": 0,
                 "topology": {
                     "places": places,
                     "transitions": transitions,
@@ -1610,7 +1696,7 @@ mod tests {
                 "transitions": {},
                 "marking": {"places": {}},
                 "progress": no_progress(),
-                "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+                "abandoned": [], "threads": {"limit": 4, "in_use": []},
                 "clock": {"kind": "real", "now": "2026-12-14T08:00:00.000Z"},
             });
             let mut mirror = Mirror::from_state(wire::decode("get_state", state).expect("state"))
@@ -1687,6 +1773,7 @@ mod tests {
                                     "name": "sub",
                                     "nested_id": nid,
                                     "path": [{"place": p_name, "token": tok_num.to_string(), "net": "sub"}],
+                                    "marking_stamp": 0,
                                     "count": 0,
                                 })
                             })
@@ -1714,8 +1801,8 @@ mod tests {
             }
 
             let state = json!({
-                "protocol_version": 3, "runtime": "rust", "net": "t", "generation": 1,
-                "marking_version": 1, "running": false,
+                "protocol_version": 4, "runtime": "rust", "net": "t", "generation": 1,
+                "marking_stamp": 1, "running": false, "running_stamp": 0,
                 "topology": {
                     "places": places_topo,
                     "transitions": [],
@@ -1725,7 +1812,7 @@ mod tests {
                 "transitions": {},
                 "marking": {"places": marking_places},
                 "progress": no_progress(),
-                "abandoned": [], "capacity": {"threads": 4, "in_use": []},
+                "abandoned": [], "threads": {"limit": 4, "in_use": []},
                 "clock": {"kind": "real", "now": "2026-12-14T08:00:00.000Z"},
             });
             let mirror = Mirror::from_state(wire::decode("get_state", state).expect("state"))
@@ -1753,10 +1840,11 @@ mod tests {
                 label: label.clone(),
                 fill: fill.clone(),
                 keys: None,
-                subnet_marking_versions: BTreeMap::new(),
-                outer_marking_version: None,
-                marking_version: 11,
+                subnet_marking_stamps: BTreeMap::new(),
+                outer_marking_stamp: None,
+                marking_stamp: 11,
                 running: false,
+                running_stamp: 0,
             };
             let looks = looks_of(&mirror, &mutated);
             let expected = if known_place && valid_id {
@@ -1855,15 +1943,15 @@ mod tests {
 
         #[test]
         fn early_buffering_and_on_recorded_state_replay(
-            early_versions in prop::collection::vec(1u64..=12, 1..=10),
+            early_stamps in prop::collection::vec(1u64..=12, 1..=10),
             reflected in 1u64..=10,
-            post_versions in prop::collection::vec(1u64..=16, 0..=8),
+            post_stamps in prop::collection::vec(1u64..=16, 0..=8),
         ) {
             let (mut remote, handle) = live_on(city(1));
             remote.set_recording(true);
             handle.take_sent();
 
-            for (i, &ver) in early_versions.iter().enumerate() {
+            for (i, &ver) in early_stamps.iter().enumerate() {
                 handle.push(nested_cabin_added(100 + i as u64, ver));
             }
             remote.pump();
@@ -1883,11 +1971,11 @@ mod tests {
                     matches!(entry, Taped::Arrival { early, .. } if early.iter().any(|id| id == CABIN))
                 })
                 .count();
-            prop_assert_eq!(early_arrivals, early_versions.len());
+            prop_assert_eq!(early_arrivals, early_stamps.len());
 
             // Answer `get_state` at `reflected`: every early event is translated and tagged `v <= reflected`.
             let mut state = cabin(1);
-            state["marking_version"] = json!(reflected);
+            state["marking_stamp"] = json!(reflected);
             handle.push(json!({ "id": req_id, "result": state }).to_string());
             remote.pump();
 
@@ -1898,22 +1986,22 @@ mod tests {
                 _ => None,
             });
             let early = read.expect("a Taped::Read for the cabin");
-            prop_assert_eq!(early.len(), early_versions.len());
-            for ((change, already_reflected), &ver) in early.iter().zip(&early_versions) {
+            prop_assert_eq!(early.len(), early_stamps.len());
+            for ((change, already_reflected), &ver) in early.iter().zip(&early_stamps) {
                 prop_assert_eq!(*already_reflected, ver <= reflected);
                 prop_assert_eq!(change.net.as_deref(), Some(CABIN));
                 prop_assert_eq!(change.events.len(), 1);
             }
 
             // Subsequent notifications only emit arrivals when strictly newer than the high-water mark.
-            let mut high = early_versions
+            let mut high = early_stamps
                 .iter()
                 .copied()
                 .chain([reflected])
                 .max()
                 .unwrap_or(reflected);
             let mut expected_post = 0usize;
-            for (i, &ver) in post_versions.iter().enumerate() {
+            for (i, &ver) in post_stamps.iter().enumerate() {
                 handle.push(nested_cabin_added(200 + i as u64, ver));
                 if ver > high {
                     high = ver;

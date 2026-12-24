@@ -27,7 +27,7 @@ test.describe("on the bakery", () => {
       rate: 0,
       next_due: "2026-12-12T06:10:00.000Z",
     });
-    expect((await viewer.facts()).marking_version).toBe(before.marking_version);
+    expect((await viewer.facts()).marking_version).toBe(before.marking_stamp);
 
     const mark = viewer.netMark();
     await viewer.focusCanvas();

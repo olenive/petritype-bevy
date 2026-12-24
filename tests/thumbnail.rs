@@ -1,8 +1,9 @@
 //! The activity of the net shown, headless: [`ThumbnailPlugin`] beside the
 //! mirror under `MinimalPlugins`, read through [`Activities`].
 //!
-//! Time is driven by hand, a frame exactly [`FRAME`] long; bodies run
-//! inline, and token moves take no time unless a test sets a [`Pace`].
+//! Time is driven by hand, a frame exactly [`FRAME`] long; each frame waits
+//! for its transition functions, and token moves take no time unless a test
+//! sets a [`Pace`].
 
 mod common;
 
@@ -23,7 +24,7 @@ fn chain() -> Result<Net, BuildError> {
     chain_gated(&Gate::opened())
 }
 
-/// [`chain`], `Move`'s body waiting at `gate`.
+/// [`chain`], `Move`'s transition function waiting at `gate`.
 fn chain_gated(gate: &Gate) -> Result<Net, BuildError> {
     let moving = gate.clone();
     let mut b = NetBuilder::new();
@@ -296,8 +297,8 @@ fn a_step_lights_the_fired_transitions_cell_and_the_places_it_touched() {
 
 #[test]
 fn a_launch_holds_the_transition_until_it_lands() {
-    // Move's body waits at the gate, on a thread, so that it is in flight
-    // until the test lets it land.
+    // Move's transition function waits at the gate, on a thread, so that it
+    // is in flight until the test lets it land.
     let gate = Gate::default();
     let mut app = local(chain_gated(&gate).expect("the net builds"));
     // A second a move: the step waits for its token to reach Move.
@@ -340,8 +341,8 @@ fn a_launch_holds_the_transition_until_it_lands() {
     assert!(t.pulse < 0.6, "and decaying: {t:?}");
 }
 
-/// `A -> Approve -> B`, `Approve` waiting for its launch, its body waiting
-/// at `gate`.
+/// `A -> Approve -> B`, `Approve` waiting for its launch, its transition
+/// function waiting at `gate`.
 fn approval(gate: &Gate) -> Net {
     let approving = gate.clone();
     let mut b = NetBuilder::new();
@@ -517,8 +518,8 @@ fn same_picture(local: &App, remote: &App, when: &str) {
 
 /// The conformance net `parcel-distribution` (`common::parcel_distribution_net`)
 /// built again with the same places, transitions, arcs and seed, `Stage`'s
-/// body waiting at `gate`: its twin, which can hold a firing of `Stage` in
-/// flight for as long as a test needs.
+/// transition function waiting at `gate`: its twin, which can hold a firing
+/// of `Stage` in flight for as long as a test needs.
 fn parcel_distribution_gated(gate: &Gate) -> Net {
     use common::parcel_distribution_net::{Parcel, dispatch_truck};
     use petritype::{InhibitorArc, ResetArc};
@@ -614,9 +615,16 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
     same_picture(&here, &there, "Sort fired");
     assert!(glow(&here, transition(SORT)) > 0.9);
 
-    // Stage launches without waiting: its body, held at the gate, is in
-    // flight on its thread while frames go by, as the remote net's is
-    // between its `launched` and its `landed`.
+    // Stage launches without waiting: its transition function, held at the
+    // gate, is in flight on its thread while frames go by, as the remote
+    // net's is between its `launched` and its `landed`. Its return is told.
+    let (returned, heard) = std::sync::mpsc::channel();
+    here.world_mut()
+        .resource_mut::<NetRes>()
+        .0
+        .wake_on_return(move || {
+            let _ = returned.send(());
+        });
     here.world_mut()
         .resource_mut::<NetRes>()
         .0
@@ -627,7 +635,7 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
         "launched",
         json!({"firing": 2, "transition": "Stage",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Sorting", "id": "8", "does": "take"}],
-               "marking_version": 3, "running": true}),
+               "marking_stamp": 3, "running": true, "running_stamp": 1}),
     );
     here.update();
     there.update();
@@ -640,30 +648,19 @@ fn a_remote_net_lights_the_cells_the_same_net_in_process_lights_for_the_same_eve
     there.update();
     same_picture(&here, &there, "Stage in flight");
 
-    // Its body returns, which frees its thread before the net lands it: the
-    // next frame lands it, as the remote net's next line does.
+    // Its function returns before the net lands it: the next frame lands
+    // it, as the remote net's next line does.
     gate.open();
-    let started = std::time::Instant::now();
-    while !here
-        .world()
-        .resource::<NetRes>()
-        .0
-        .threads_in_use()
-        .is_empty()
-    {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "Stage's body returns"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    heard
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Stage's transition function returns");
     notify(
         &handle,
         "landed",
         json!({"firing": 2, "transition": "Stage",
                "produced": [{"arc": "parcel", "place": "Staging Area", "id": "9",
                              "label": parcel(1)}],
-               "duration_ms": 0.5, "marking_version": 4, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     here.update();
     there.update();
@@ -696,12 +693,12 @@ fn a_step_under_repeat_step_adds_a_bin_that_counts_it_and_the_ring_drops_the_old
         let mut settings = record_settings(&mut app);
         settings.bin = Duration::from_millis(100);
         settings.length = Duration::from_secs(1);
-        assert_eq!(settings.capacity(), 10);
+        assert_eq!(settings.bin_limit(), 10);
     }
     app.update();
     let recorder = shown(&app).recorder().expect("recording by default");
     assert_eq!(
-        (recorder.bin_width(), recorder.capacity()),
+        (recorder.bin_width(), recorder.bin_limit()),
         (Duration::from_millis(100), Some(10)),
         "started afresh by the new settings"
     );
@@ -816,7 +813,7 @@ fn the_record_flip_off_drops_the_recorders_and_a_new_bin_clears_them() {
     assert_eq!(cleared.bin_width(), Duration::from_millis(50));
     assert!(cleared.len() <= 1, "started afresh: {}", cleared.len());
     assert_eq!(
-        cleared.capacity(),
+        cleared.bin_limit(),
         Some(12_000),
         "ten minutes of 50 ms bins"
     );
@@ -1071,7 +1068,7 @@ fn the_log_drops_past_its_events_and_the_history_position_holds_to_the_oldest_ke
             break;
         }
     }
-    assert_eq!(log(&app).capacity(), Some(4));
+    assert_eq!(log(&app).entry_limit(), Some(4));
     assert_eq!(log(&app).len(), 4, "the ring is full");
     assert!(log(&app).dropped() >= 2, "and drops");
 
@@ -1119,7 +1116,7 @@ fn the_log_drops_past_its_events_and_the_history_position_holds_to_the_oldest_ke
     // newest.
     record_settings(&mut app).events = 6;
     app.update();
-    assert_eq!(log(&app).capacity(), Some(6));
+    assert_eq!(log(&app).entry_limit(), Some(6));
     assert!(log(&app).len() <= 2, "afresh: {}", log(&app).len());
 }
 
@@ -1272,41 +1269,44 @@ fn the_history_turns_on_at_the_newest_at_once_jumps_to_the_oldest_and_the_newest
 }
 
 /// A firing cancelled over the wire is no failure of the net's own: its
-/// cell does not glow as a failure, as a failed body's does.
+/// cell does not glow as a failure, as one does whose transition function,
+/// placement function or a function the net is given failed.
 #[test]
 fn a_cancelled_firing_does_not_glow_as_a_failure() {
-    let (transport, handle) = ScriptedTransport::new();
-    let mut there = headless(RemoteNet::connect(
-        transport,
-        Some("parcel-distribution"),
-        json!({}),
-    ));
-    there.add_plugins(ThumbnailPlugin);
-    connect(
-        &mut there,
-        &handle,
-        python_describe(),
-        python_load(1),
-        python_state(1),
-    );
-    let failure = |app: &App| {
-        shown(app)
-            .activity()
-            .transition(SORT)
-            .expect("Sort")
-            .failure
-    };
-    let failed = |version: u64, firing: u64, kind: &str| {
-        json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
-               "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
-               "marking_version": version, "running": false})
-    };
-    notify(&handle, "launched", sort_launched(1, 1, 1));
-    notify(&handle, "failed", failed(2, 1, "cancelled"));
-    there.update();
-    assert_eq!(failure(&there), 0.0, "cancelled: no failure");
-    notify(&handle, "launched", sort_launched(3, 2, 1));
-    notify(&handle, "failed", failed(4, 2, "body"));
-    there.update();
-    assert!(failure(&there) > 0.0, "a body that failed glows");
+    for kind in ["transition_function", "placement_function", "net_function"] {
+        let (transport, handle) = ScriptedTransport::new();
+        let mut there = headless(RemoteNet::connect(
+            transport,
+            Some("parcel-distribution"),
+            json!({}),
+        ));
+        there.add_plugins(ThumbnailPlugin);
+        connect(
+            &mut there,
+            &handle,
+            python_describe(),
+            python_load(1),
+            python_state(1),
+        );
+        let failure = |app: &App| {
+            shown(app)
+                .activity()
+                .transition(SORT)
+                .expect("Sort")
+                .failure
+        };
+        let failed = |stamp: u64, firing: u64, kind: &str| {
+            json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
+                   "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
+                   "marking_stamp": stamp, "running": false, "running_stamp": 0})
+        };
+        notify(&handle, "launched", sort_launched(1, 1, 1));
+        notify(&handle, "failed", failed(2, 1, "cancelled"));
+        there.update();
+        assert_eq!(failure(&there), 0.0, "cancelled: no failure");
+        notify(&handle, "launched", sort_launched(3, 2, 1));
+        notify(&handle, "failed", failed(4, 2, kind));
+        there.update();
+        assert!(failure(&there) > 0.0, "{kind}: a failure glows");
+    }
 }

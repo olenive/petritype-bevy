@@ -1,13 +1,14 @@
 //! Reset: put the net back to its starting state by building it again.
 //!
-//! A [`Net`] cannot be cloned — its bodies are boxed closures — and the
-//! seed tokens a run consumed are gone, so the only honest way back to the
-//! start is to build a fresh net with the same code that built the first
-//! one. That code is a [`NetFactory`]. And because only the author knows
-//! whether building again really is a reset — a body may write files, call
-//! a service or draw random numbers — Reset also needs the net to have been
-//! declared resettable with `NetBuilder::resettable`. Without both, Reset
-//! does nothing and its button says why.
+//! A [`Net`] cannot be cloned — its transition functions are boxed closures
+//! — and the seed tokens a run consumed are gone, so the only honest way
+//! back to the start is to build a fresh net with the same code that built
+//! the first one. That code is a [`NetFactory`]. And because only the
+//! author knows whether building again really is a reset — a transition
+//! function may write files, call a service or draw random numbers — Reset
+//! also needs the net to have been declared resettable with
+//! `NetBuilder::resettable`. Without both, Reset does nothing and its
+//! button says why.
 //!
 //! A remote net needs neither: Reset sends the protocol's `reset`, and the
 //! net process rebuilds from its own factory with the same parameters
@@ -18,8 +19,9 @@ use petritype::Net;
 
 use crate::mirror::NetRes;
 use crate::reader::NetView;
-use crate::run::{Generation, Launches, RunMode, Stepper};
+use crate::run::{Generation, Launches, RunMode, Stepper, without_panic};
 use crate::view::ViewIndex;
+use crate::viewer_log::ViewerLog;
 
 /// How to build the net from scratch, for Reset.
 ///
@@ -113,15 +115,17 @@ pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static
 ///
 /// Everything tied to the old net goes with it: the mode drops to idle, the
 /// stepper forgets the firings it followed, and the [`Generation`] moves
-/// on, counting the firings the old net had in flight, whose bodies run on
-/// and hand their results to the net they were launched on, which is gone.
-/// The new net keeps its record of events for the mirror
+/// on, counting the firings the old net had in flight. The old net cancels
+/// them, as a runner does at a reset ([`Net::cancel_in_flight`]): an async
+/// function is stopped, and one on a thread runs on, its result going
+/// nowhere. The new net keeps its record of events for the mirror
 /// ([`Net::record_events`]), and two things go on in it, as at a runner's
 /// reset: its firing ids follow the old net's
-/// ([`Net::continue_firing_ids`]), and a function still running, one the
-/// old net abandoned once it has noticed what ran out of time
-/// ([`Net::catch_up`]) or the body of a firing it had in flight, keeps the
-/// new one from launching until it returns ([`Net::continue_abandoned`]).
+/// ([`Net::continue_firing_ids`]), and a function the old net abandoned
+/// that has not returned keeps the new one from launching until it returns
+/// ([`Net::continue_abandoned`]). The new net is given a spawner next
+/// where its factory gave it none
+/// ([`give_spawner`](crate::run::give_spawner)).
 /// Clearing the view's epoch makes `build_view`, which runs next,
 /// despawn every view entity — tweens, departing tokens, highlights and
 /// flashes included — and lay the new net out from scratch. The layout is a
@@ -131,6 +135,7 @@ pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static
 /// If the factory fails, the old net stays exactly as it was. Nothing
 /// happens at all unless there is a factory and the current net was
 /// declared resettable.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reset_net(
     mut requests: MessageReader<ResetNet>,
     factory: Option<Res<NetFactory>>,
@@ -139,6 +144,7 @@ pub(crate) fn reset_net(
     mut stepper: ResMut<Stepper>,
     (mut generation, mut launches): (ResMut<Generation>, ResMut<Launches>),
     mut index: ResMut<ViewIndex>,
+    mut log: ResMut<ViewerLog>,
 ) {
     if requests.read().count() == 0 {
         return;
@@ -153,17 +159,30 @@ pub(crate) fn reset_net(
     let mut fresh = match (factory.0)() {
         Ok(fresh) => fresh,
         Err(error) => {
-            warn!("reset failed, keeping the current net: {error}");
+            let why = format!("reset failed, keeping the current net: {error}");
+            warn!("{why}");
+            log.warn(why);
             return;
         }
     };
     // A new net keeps no record until asked.
     fresh.record_events(true);
-    // What the old net has in flight goes with it, whether its body has
+    // What the old net has in flight goes with it, whether its function has
     // returned or not.
     generation.discard(net.0.firings_in_flight().len());
-    // What the old net logs here goes with it.
-    net.0.catch_up();
+    // Its async functions stop; what the old net logs here goes with it. A
+    // key that fails as what had returned lands first, or a panic of the
+    // net's own code, leaves the rest of the cancel done and does not stop
+    // the viewer.
+    let met = match without_panic(|| Ok(net.0.cancel_in_flight())) {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(crate::said::refusal(&net.0, &net.0, &error)),
+        Err(payload) => Some(crate::said::landing_panicked(payload.as_ref())),
+    };
+    if let Some(met) = met {
+        warn!("reset: {met}");
+        log.warn(format!("reset: {met}"));
+    }
     fresh.continue_firing_ids(&net.0);
     fresh.continue_abandoned(&net.0);
     stepper.reset();
@@ -226,6 +245,7 @@ mod tests {
         world.init_resource::<Generation>();
         world.init_resource::<Launches>();
         world.init_resource::<ViewIndex>();
+        world.init_resource::<ViewerLog>();
         world.init_resource::<Messages<ResetNet>>();
         world.write_message(ResetNet);
 
@@ -243,6 +263,16 @@ mod tests {
         assert!(
             log.contains("reset failed, keeping the current net: no template named Level"),
             "{log}"
+        );
+        world.init_resource::<crate::viewer_log::LogSettings>();
+        world
+            .run_system_once(crate::viewer_log::keep_lines)
+            .expect("the system runs");
+        let kept = world.resource::<ViewerLog>().lines().next();
+        assert_eq!(
+            kept.map(|line| line.text()),
+            Some("reset failed, keeping the current net: no template named Level"),
+            "in the viewer's log too"
         );
         let net = &world.resource::<NetRes>().0;
         assert_eq!(net.count(net.place_named("Start").expect("Start")), 1);

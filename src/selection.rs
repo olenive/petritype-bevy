@@ -117,15 +117,16 @@ pub struct TransitionStats {
     pub last_landing: Option<Landing>,
 }
 
-/// A landing, as the viewer tells of it: the firing, and the note its body
-/// handed back saying what the firing meant, if it handed one.
+/// A landing, as the viewer tells of it: the firing, and the note its
+/// transition function handed back saying what the firing meant, if it
+/// handed one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Landing {
     /// The firing that landed.
     pub firing: FiringId,
     /// Its transition.
     pub transition: TransitionId,
-    /// The body's note, shown as text.
+    /// The transition function's note, shown as text.
     pub note: Option<String>,
 }
 

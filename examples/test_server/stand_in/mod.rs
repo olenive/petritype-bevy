@@ -28,46 +28,47 @@
 //! net's filter across a reset, as the server does, and forgets the inner
 //! nets' with them. Besides: it serves one net on one worker, counts every
 //! event stream against one account, issues sessions it forgets when it
-//! stops, and sends no `heartbeat`, `memory_stats` or `log` events. Its
-//! routes are the server's version 2 build's (`GET /place-tokens`, `POST
-//! /enable` and `/disable`, `POST /distinct`), and it waits for the runner
-//! as long as the control plane waits for a worker before it answers
-//! `timeout`: fifteen seconds, sixty for `start` and `reset`.
+//! stops, and sends no `memory_stats` or `log` events. Its routes are the
+//! server's version 2 build's (`GET /place-tokens`, `POST /enable` and
+//! `/disable`, `POST /distinct`), and it waits for the runner as long as the
+//! control plane waits for a worker before it answers `timeout`: fifteen
+//! seconds, sixty for `start` and `reset`.
 //!
 //! Seen on the server on 25 November 2026, beside a Python net: a stream
 //! opens with a `projection` announcement for every net on the worker,
 //! where the stand-in has one; the worker sends `heartbeat` events while a
-//! long body runs (in four runs the first after the bound came 19 to 35
-//! seconds into a body of 40), which the viewer keeps and which do not end
-//! its busy words; a step that outlasts the bound is answered
-//! `504 timeout` in the server's own words, which offer a retry by
+//! long transition function runs (in four runs the first after the bound
+//! came 19 to 35 seconds into a firing of 40), which the viewer keeps and
+//! which do not end its busy words; a step that outlasts the bound is
+//! answered `504 timeout` in the server's own words, which offer a retry by
 //! `X-Idempotency-Key`; and a net the account does not hold is refused as
 //! the stand-in now refuses one ([`api`]).
 //!
 //! Seen on the server the same day, beside two Rust nets (petritype-rs
-//! 0.3.0): a net whose body runs inline answers nothing until it lands, so
-//! every read waits and is answered `504 timeout` after fifteen seconds, as
-//! the stand-in's hook answers; a request that would make the seventeenth
-//! waiting is answered `503 net_busy` at once; a `step` sent while a step
-//! of any client's is still in progress is answered `409` with a `detail`
-//! alone, `A step is already in progress for this net`, which the stand-in
+//! 0.3.0): a net whose transition function runs inline answers nothing
+//! until its firing lands, so every read waits and is answered
+//! `504 timeout` after fifteen seconds, as the stand-in's hook answers; a
+//! request that would make the seventeenth waiting is answered
+//! `503 net_busy` at once; a `step` sent while a step of any client's is
+//! still in progress is answered `409` with a `detail` alone,
+//! `A step is already in progress for this net`, which the stand-in
 //! answers too since 26 November 2026 (see [`api`]); a `start` is answered
-//! only when the first body lands, and
-//! a `stop` is answered `504 timeout` when the landing is more than fifteen
-//! seconds away, in words of its own, and takes at the landing; the landing
-//! after such a stop says `running: true`, and only the next `heartbeat`
-//! says the net stopped; and a reset keeps the marking version, the
-//! generation moving, as the stand-in's runner does.
+//! only when the first firing lands, and a `stop` is answered
+//! `504 timeout` when the landing is more than fifteen seconds away, in
+//! words of its own, and takes at the landing; the landing after such a
+//! stop says `running: true`, and only the next `heartbeat` says the net
+//! stopped; and a reset keeps the marking stamp, the generation moving,
+//! as the stand-in's runner does.
 //!
 //! **A busy net, for tests.** The hook `POST /busy?answer=net_busy&count=N`
 //! (or `answer=timeout`), on the API origin and from the loopback address
 //! only, makes the next `N` relayed routes answer as the control plane
-//! answers while the net runs a transition body: `503 net_busy`, not sent,
-//! or `504 timeout`, sent to the runner a second after its answer (see
-//! [`api`]). [`StandIn::set_busy`] does the same in process. A step while a
-//! step of the net is in progress, a step the hook answered `timeout` among
-//! them until the runner has answered it, is refused `409` with no
-//! `reason`, as the control plane refuses it, before any hook.
+//! answers while the net runs a transition function: `503 net_busy`, not
+//! sent, or `504 timeout`, sent to the runner a second after its answer
+//! (see [`api`]). [`StandIn::set_busy`] does the same in process. A step
+//! while a step of the net is in progress, a step the hook answered
+//! `timeout` among them until the runner has answered it, is refused `409`
+//! with no `reason`, as the control plane refuses it, before any hook.
 //!
 //! **A stream the worker has not yet answered, for tests.** The hook `POST
 //! /hold-streams?on=1`, on the API origin and from the loopback address
@@ -213,8 +214,8 @@ pub struct Config {
     /// The session cookie is `SameSite=None; Secure` rather than
     /// `SameSite=Lax`.
     pub cross_site_cookie: bool,
-    /// The least time a body takes, so that a running net fires at a pace
-    /// a viewer can follow.
+    /// The least time a transition function takes, so that a running net
+    /// fires at a pace a viewer can follow.
     pub pace: Duration,
     /// How often an idle event stream writes a keepalive comment.
     pub keepalive: Duration,

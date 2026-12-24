@@ -20,7 +20,8 @@ use crate::render::rows_of;
 
 /// `kiln`'s `Load`, which waits for its launch, the first declared.
 const LOAD: TransitionId = TransitionId::new(0);
-/// `kiln`'s `Throw`, the last declared; `studio`'s only transition.
+/// `kiln`'s `Throw`, the last declared but `Inspect`; `studio`'s only
+/// transition.
 const THROW: TransitionId = TransitionId::new(4);
 const STUDIO_THROW: TransitionId = TransitionId::new(0);
 
@@ -152,11 +153,11 @@ fn throw_draws_its_batch_in_process_and_over_the_wire_alike() {
         local,
         [
             ("Load".to_string(), vec![
-                ("x2".to_string(), "auto-concurrency, up to 2 firings in flight at once".to_string()),
+                ("x2".to_string(), "auto-concurrency, up to 2 firings reserved, in flight or between tries at once".to_string()),
                 (
                     "waits for launch".to_string(),
-                    "a firing chosen is reserved, its tokens taken, and its body runs once it is \
-                     launched"
+                    "a firing chosen is reserved, its tokens taken, and its transition function \
+                     runs once it is launched"
                         .to_string()
                 ),
             ]),
@@ -169,6 +170,15 @@ fn throw_draws_its_batch_in_process_and_over_the_wire_alike() {
                  3, as one firing"
                     .to_string()
             )]),
+            ("Inspect".to_string(), vec![
+                ("x4".to_string(), "auto-concurrency, up to 4 firings reserved, in flight or between tries at once".to_string()),
+                (
+                    "waits for launch".to_string(),
+                    "a firing chosen is reserved, its tokens taken, and its transition function \
+                     runs once it is launched"
+                        .to_string()
+                ),
+            ]),
         ]
     );
     let batch = Some(Batch {

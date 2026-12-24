@@ -2,13 +2,15 @@
 //! land what has returned.
 //!
 //! Both modes launch with the net's own calls, which return at launch
-//! ([`Net::fire`], [`Net::step`]): a firing's body starts then, on a thread
-//! of its own unless its transition is inline, and its result waits with
-//! the net, so a slow body never freezes the window. Every frame the net
-//! lands what has returned and fails what is out of time
+//! ([`Net::fire`], [`Net::step`]): a firing's transition function starts
+//! then, on a thread of its own, inline within the launch, or, for an async
+//! function, as a task of the executor the program gave the net, or of
+//! Bevy's task pool where it gave none ([`give_spawner`]), and its result
+//! waits with the net, so a slow function never freezes the window. Every
+//! frame the net lands what has returned and fails what is out of time
 //! ([`Net::catch_up`]), and the mirror draws the events, as it does for a
-//! net on a runner. [`Executor::Blocking`] waits for each body within the
-//! frame instead.
+//! net on a runner. [`Executor::Blocking`] waits for each function within
+//! the frame instead.
 //!
 //! - **Fire** ([`Stepper::request_fire`]) launches one firing, the net's
 //!   choice ([`Net::fire`] given no transition), which takes turns with the
@@ -20,14 +22,15 @@
 //!   The [`Stepper`] follows what either launched of the net's own: it
 //!   waits for the consumed tokens to reach their transitions, for every
 //!   firing to land or fail, and for the produced tokens to arrive. The
-//!   limit counts from the launch until the body returns, so the animation
-//!   does not use it.
+//!   limit counts from the launch until the transition function returns, so
+//!   the animation does not use it.
 //! - **Repeat Fire** ([`RunMode::RepeatFire`]) is for watching: Fire, again
-//!   and again, each once the last is drawn.
+//!   and again, each once the last is drawn and nothing is in flight in the
+//!   net or any net inside it.
 //! - **Activate** ([`RunMode::Activate`]) is for running. Every frame it
 //!   fires the net's choice as a step does, and when that is a firing of
 //!   the net's own, launches a maximal step of the net's own transitions
-//!   beside it ([`Net::step`]), within the capacity in threads.
+//!   beside it ([`Net::step`]), within the thread limit.
 //!   Animation is cosmetic and nothing waits for it.
 //!
 //! The systems here drive a net in process. A remote net is driven by
@@ -38,18 +41,24 @@
 use std::time::Duration;
 
 use bevy::prelude::*;
-use petritype::{FailureKind, Firing, FiringFailed, FiringId, Launch, Net, NetError, TransitionId};
+use bevy::tasks::AsyncComputeTaskPool;
+use petritype::{
+    FailureKind, Firing, FiringFailed, FiringId, FiringTask, KeyRefused, Launch, Net, NetError,
+    NetId, SpawnRefused, Spawner, TransitionId,
+};
 
 use crate::mirror::NetRes;
-use crate::pane::OuterNotes;
+use crate::remote::wire::{ErrorBody, may_stand};
 use crate::view::{Departing, InPane, PlaceFlash, PlaceState, PlaceView, TakenBy, Tween};
+use crate::viewer_log::ViewerLog;
 
 /// What the app is doing with the net.
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RunMode {
     /// Nothing is launched. Firings already in flight are still landed
-    /// when their bodies finish, and a Fire or a Step can still be asked
-    /// for with [`Stepper::request_fire`] or [`Stepper::request_step`].
+    /// when their transition functions return, and a Fire or a Step can
+    /// still be asked for with [`Stepper::request_fire`] or
+    /// [`Stepper::request_step`].
     #[default]
     Idle,
     /// Fire, one firing at a time, each waiting for its animation. Goes
@@ -214,21 +223,27 @@ impl Pace {
     }
 }
 
-/// Whether the frame that launches a firing waits for its body. Where the
-/// body runs is the library's choice, not the viewer's: on a thread its
-/// launch starts or, for a transition declared inline, within the launch.
+/// Whether the frame that launches a firing waits for its transition
+/// function. Where the function runs is the library's choice, not the
+/// viewer's: on a thread its launch starts, within the launch for a
+/// transition declared inline, or, for an async function, as a task of the
+/// net's executor ([`give_spawner`]).
 #[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Executor {
-    /// The launch returns at once and the frame goes on, so a slow body
-    /// never stalls a frame. The net keeps the body's result until a later
-    /// frame lands it ([`Net::catch_up`]).
+    /// The launch returns at once and the frame goes on, so a slow function
+    /// never stalls a frame. The net keeps the function's result until a
+    /// later frame lands it ([`Net::catch_up`]).
     #[default]
     Threads,
     /// The system that launches a firing, a press of a control that fires
-    /// among them, waits for its body and lands it within the frame
-    /// ([`Launch::WAIT`]), until it returns or its time is up, so the
-    /// frame-by-frame sequence is exactly reproducible, which is what a
-    /// test wants.
+    /// among them, waits for its transition function and lands the firing
+    /// within the frame ([`Launch::WAIT`]), until it returns or its time is
+    /// up, so the frame-by-frame sequence is exactly reproducible, which is
+    /// what a test wants. Where the net's executor runs its tasks on the
+    /// thread that draws, as Bevy's task pool does in a browser, a wait for
+    /// an async function would never end: the net refuses it, a step before
+    /// it launches anything wherever such a function is firable, and the
+    /// status line says so.
     Blocking,
 }
 
@@ -240,6 +255,67 @@ impl Executor {
             Executor::Blocking => Launch::WAIT,
         }
     }
+}
+
+/// The net in process whose spawner the viewer last saw to
+/// ([`give_spawner`]): the one in [`NetRes`] until an app swaps another in
+/// or a reset builds the net again.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct SpawnerSeenTo(Option<NetId>);
+
+/// Gives the net in process a spawner where it has none
+/// ([`Net::has_spawner`]), so that its async functions run as tasks of
+/// Bevy's [`AsyncComputeTaskPool`], the pool for work that may span
+/// frames; one its program gave it, on a Tokio runtime say, is kept. It
+/// runs at startup and in every frame, after a reset, and looks once at
+/// each net: the first, one an app swaps into [`NetRes`], and one a reset
+/// builds. A spawner the program takes off a net already shown stays off.
+pub(crate) fn give_spawner(
+    mut net: ResMut<NetRes>,
+    mut seen: ResMut<SpawnerSeenTo>,
+    mut log: ResMut<ViewerLog>,
+) {
+    let id = net.0.id();
+    if seen.0 == Some(id) {
+        return;
+    }
+    seen.0 = Some(id);
+    if net.0.has_spawner() {
+        return;
+    }
+    // A net in a resource is the outermost of its tree, as the call asks.
+    if let Err(error) = net.0.set_spawner(bevy_spawner()) {
+        warn!("{error}");
+        log.warn(error.to_string());
+    }
+}
+
+/// The spawner on Bevy's task pool. Natively the pool runs its tasks on
+/// threads of its own (Bevy's `multi_threaded`, which this crate turns
+/// on), so a wait for an async function blocks until it returns.
+#[cfg(not(target_arch = "wasm32"))]
+fn bevy_spawner() -> Spawner {
+    Spawner::on_own_threads(spawn_on_bevy)
+}
+
+/// The spawner on Bevy's task pool. In a browser the pool runs its tasks on
+/// the page's one thread, between frames, so the net refuses a wait for an
+/// async function, which nothing would run meanwhile.
+#[cfg(target_arch = "wasm32")]
+fn bevy_spawner() -> Spawner {
+    Spawner::on_calling_thread(spawn_on_bevy)
+}
+
+/// Hands `task` to Bevy's [`AsyncComputeTaskPool`] to run to its end, or
+/// refuses it where the app runs no such pool (no `TaskPoolPlugin`): the
+/// launch is then refused, saying so.
+fn spawn_on_bevy(task: FiringTask) -> Result<(), SpawnRefused> {
+    let pool = AsyncComputeTaskPool::try_get().ok_or_else(|| SpawnRefused {
+        reason: "Bevy's async compute task pool is not running: the app has no TaskPoolPlugin"
+            .to_string(),
+    })?;
+    pool.spawn(task).detach();
+    Ok(())
 }
 
 /// What the [`Stepper`] launches: one firing, the net's choice, or a
@@ -262,9 +338,10 @@ pub enum FiringPhase {
     /// A remote net only: `fire` or `step` has been asked of the net
     /// process, and the firings it launched have not yet all been read.
     Requested,
-    /// The firings were launched and their bodies started; their consumed
-    /// tokens are travelling to them. A firing may land or fail meanwhile,
-    /// and its tokens then wait to travel out until these have arrived.
+    /// The firings were launched and their transition functions started;
+    /// their consumed tokens are travelling to them. A firing may land or
+    /// fail meanwhile, and its tokens then wait to travel out until these
+    /// have arrived.
     Absorbing,
     /// The tokens have arrived; a firing has yet to land or fail.
     Running,
@@ -430,10 +507,11 @@ impl Stepper {
 /// How many resets there have been, and how many firings the nets they
 /// threw away still had in flight.
 ///
-/// A body running on a thread cannot be cancelled, so after a reset it
-/// still runs, and hands its result to the net it was launched on, which
-/// the reset threw away: nothing of it lands in the new net, which launches
-/// nothing until it returns.
+/// A transition function on a thread cannot be cancelled, so after a reset
+/// it has not returned, and once it does it hands its result to the net it
+/// was launched on, which the reset threw away: nothing of it lands in the new net,
+/// which launches nothing until it returns. An async function the reset
+/// stops runs no more once the step it is in returns.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Generation {
     current: u64,
@@ -498,7 +576,7 @@ impl Launches {
     }
 }
 
-/// What a failed firing does to Repeat Fire and the status line, held
+/// What a failed firing does to Repeat Fire and the refusal's line, held
 /// until the tokens it took are in at its transition on the canvas, as its
 /// flash is (DESIGN §4.4): a failure is drawn in, then back, and said once
 /// it is in. For either source.
@@ -519,8 +597,8 @@ struct HeldFailure {
 enum Then {
     /// Repeat Fire stops, if it is still on, saying why in the log.
     StopRepeatFire(String),
-    /// The status line says this, of a press.
-    NotePress(String),
+    /// The refusal's line says this, of a press.
+    TellPress(String),
 }
 
 impl HeldFailures {
@@ -539,13 +617,13 @@ impl HeldFailures {
         });
     }
 
-    /// The status line says `text` of a press whose firing `firing`, of
+    /// The refusal's line says `text` of a press whose firing `firing`, of
     /// `transition`, failed, once its tokens are in.
-    fn note_press(&mut self, firing: FiringId, transition: TransitionId, text: String) {
+    fn tell_press(&mut self, firing: FiringId, transition: TransitionId, text: String) {
         self.0.push(HeldFailure {
             firing,
             transition: Some(transition),
-            then: Then::NotePress(text),
+            then: Then::TellPress(text),
         });
     }
 }
@@ -555,7 +633,7 @@ impl HeldFailures {
 pub(crate) fn release_failures(
     mut held: ResMut<HeldFailures>,
     mut mode: ResMut<RunMode>,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
     departing: Query<(&Departing, Option<&TakenBy>), Without<InPane>>,
 ) {
     held.0.retain(|each| {
@@ -567,10 +645,11 @@ pub(crate) fn release_failures(
         match &each.then {
             Then::StopRepeatFire(why) if *mode == RunMode::RepeatFire => {
                 info!("Repeat Fire stopped: {why}");
+                log.warn(format!("Repeat Fire stopped: {why}"));
                 *mode = RunMode::Idle;
             }
             Then::StopRepeatFire(why) => debug!("{why}"),
-            Then::NotePress(text) => notes.note_press(text.clone()),
+            Then::TellPress(text) => log.fail(text.clone()),
         }
         false
     });
@@ -593,26 +672,64 @@ fn stopping(firing: &Firing) -> Option<FiringFailed> {
     failure(firing).filter(|failed| !failed.switched_off)
 }
 
-/// Lands every firing whose body has returned and fails every one out of
-/// its time, and launches every try that is due, in the net and in every
-/// net inside it ([`Net::catch_up_deep`]), whatever the mode: stopping a
-/// mode stops launches, never homecomings. A function the net abandoned
-/// that has returned is logged. A firing that fails stops the mode, as a
-/// failure stops the core's drivers: its tokens are back where they were,
-/// and the net would choose it again; but not one whose failure switched
-/// its transition off. A press's firing that fails leaves the mode
-/// as it is and says so on the status line, with the control's label, as
-/// a press refused does. The note, and Repeat Fire's stop, wait until the
+/// Lands every firing whose transition function has returned and fails
+/// every one out of its time, and launches every try that is due, in the
+/// net and in every net inside it ([`Net::catch_up_deep`]), whatever the
+/// mode: stopping a mode stops launches, never homecomings. A function the
+/// net abandoned that has returned is logged. A firing that fails stops the
+/// mode, as a failure stops the core's drivers: its tokens are back where
+/// they were, and the net would choose it again; but not one whose failure
+/// switched its transition off. A press's firing that fails leaves the mode
+/// as it is and says so on the refusal's line, with the control's label and
+/// its failure in the words a runner sends ([`refusal`](crate::said::refusal)),
+/// as a press refused does. The note, and Repeat Fire's stop, wait until the
 /// failure is drawn, once the tokens its firing took are in
 /// ([`HeldFailures`]); Activate stops at once.
+///
+/// What the catch-up itself meets is said on the refusal's line as a launch
+/// refused is, and stops the mode, as it stops the library's runs: a try due
+/// that the system gives no thread or that no executor takes, which stays
+/// due and is asked for again in every frame, and said once while it is
+/// refused in the same words; a key of a token that failed as a landing
+/// changed a net the token carries, the landing standing; and a panic of
+/// the net's own code, an observer's say ([`without_panic`]). What landed
+/// beside it is in the event log, and the viewer's own firings say their
+/// own ends.
 pub(crate) fn catch_up(
     mut mode: ResMut<RunMode>,
     mut net: ResMut<NetRes>,
     mut launches: ResMut<Launches>,
     mut held: ResMut<HeldFailures>,
+    mut log: ResMut<ViewerLog>,
+    mut refused_last: Local<Option<String>>,
 ) {
     // A failure is already in the event log, where the mirror shows it.
-    let ended = net.0.catch_up_deep();
+    let (ended, met) = match without_panic(|| net.0.catch_up_deep()) {
+        Ok(Ok(ended)) => (ended, None),
+        Ok(Err(error)) => (Vec::new(), Some(Ok(error))),
+        Err(payload) => (Vec::new(), Some(Err(payload))),
+    };
+    let last = refused_last.take();
+    match met {
+        None => {}
+        Some(Ok(error)) => {
+            let words = error.to_string();
+            if *mode != RunMode::Idle || last.as_ref() != Some(&words) {
+                refused(
+                    &mut mode,
+                    &mut log,
+                    &net.0,
+                    &error,
+                    "a landing met an error",
+                );
+            }
+            *refused_last = Some(words);
+        }
+        Some(Err(payload)) => {
+            let said = crate::said::landing_panicked(payload.as_ref());
+            panicked(&mut mode, &mut log, &said);
+        }
+    }
     let here = net.0.id();
     let launches = &mut *launches;
     let mut pressed = Vec::new();
@@ -631,10 +748,13 @@ pub(crate) fn catch_up(
                 .iter()
                 .find(|known| known.name() == control)
                 .map_or(control.as_str(), |known| known.label());
-            held.note_press(
+            held.tell_press(
                 firing.id(),
                 firing.transition(),
-                format!("{label}: {failed}"),
+                format!(
+                    "{label}: {}",
+                    crate::said::refusal(&net.0, &net.0, &NetError::FiringFailed(failed))
+                ),
             );
         }
         false
@@ -664,97 +784,129 @@ pub(crate) fn catch_up(
         if *mode == RunMode::RepeatFire && firing.path().is_empty() {
             held.stop_repeat_fire(firing.id(), Some(firing.transition()), failure.to_string());
         } else {
-            stop_on_failure(&mut mode, &failure);
+            stop_on_failure(&mut mode, &mut log, &failure);
         }
     }
 }
 
-/// Whether Activate, on a net in process, sleeps until the next instant
-/// something is due: the net waits for a clock that moves, and nothing
-/// else can launch or is in flight. Meanwhile no frame is asked for it
-/// ([`DrawOnChangePlugin`](crate::DrawOnChangePlugin) wakes at that
-/// instant).
+/// Whether Activate, on a net in process, sleeps where the library's run
+/// sleeps: nothing can launch, nothing is in flight in the net or any net
+/// inside it, and on a clock that moves something a run wakes for is due
+/// later ([`sleeps_for_the_clock`]), a firing reserved beside it or not.
+/// Meanwhile no frame is asked for it
+/// ([`DrawOnChangePlugin`](crate::DrawOnChangePlugin) wakes at the clock's
+/// next due instant, that one or sooner).
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClockSleep(pub(crate) bool);
 
 /// Activate: every frame, the net's choice, which takes turns with the
 /// nets inside it as a step does; when that is a firing of the net's own,
 /// a maximal step of its own transitions beside it, as one step of the
-/// core's concurrent run launches. Both are held to the capacity in
-/// threads ([`Launch`]). It goes idle when nothing can launch and nothing
-/// is in flight, at quiescence or short of it, where the status line says
-/// what the net waits for; but a net that waits for a clock that moves is
-/// not at rest, and Activate sleeps until its next due instant
-/// ([`ClockSleep`]), as a runner's run does.
+/// core's concurrent run launches. Both are held to the thread limit
+/// ([`Launch`]). It goes idle when nothing can launch and nothing
+/// is in flight in the net or any net inside it, at quiescence or short of
+/// it, where the status line says what the net waits for; but where the
+/// library's run sleeps for a clock that moves, Activate sleeps until what
+/// is due ([`ClockSleep`]): a timed transition, or the next try or the
+/// net-time deadline of a firing between tries, a passive place's net
+/// included for those. There it carries on as the run does: the frame's
+/// [`catch_up`] launches the tries due and fails what is out of time, and
+/// Activate fires what that enables. And beside a function the engine
+/// abandoned, which keeps the net from launching, it stays on and waits for
+/// the return, as the run does, where the transition of every such function
+/// is one a failure switches off ([`Net::function_ending_runs`]).
 ///
 /// A firing inside is launched and landed in the one call, and is that
 /// frame's. The maximal step's members are those firable when it starts,
 /// which share one priority, and a launch in it lets no other in. A
-/// refusal of every launch is said on the status line and stops the mode
+/// refusal of every launch is said on the refusal's line and stops the mode
 /// ([`refuses_every_launch`]), and so does, with a warning, a choice the
 /// net cannot make (a priority that is not a finite number, a selector
-/// that declines or answers what it was not offered).
+/// that declines or answers what it was not offered), or a guard, a filter
+/// or a priority function that panics, said in the words the Rust runner's
+/// run stops with ([`caught`]).
 pub(crate) fn activate(
     mut mode: ResMut<RunMode>,
     executor: Res<Executor>,
     mut net: ResMut<NetRes>,
     mut launches: ResMut<Launches>,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
     mut sleep: ResMut<ClockSleep>,
 ) {
     if *mode != RunMode::Activate {
         sleep.0 = false;
         return;
     }
+    // The catch-up of the frame it returns in tells the return, and the net
+    // launches again.
+    if net.0.function_still_running().is_some() && net.0.function_ending_runs().is_none() {
+        sleep.0 = false;
+        return;
+    }
     let launch = executor.launch();
-    let firing = match net.0.fire_with(None, launch) {
+    let chosen = match caught(RUN_ACT, || net.0.fire_with(None, launch)) {
+        Ok(chosen) => chosen,
+        Err(said) => {
+            panicked(&mut mode, &mut log, &said);
+            return;
+        }
+    };
+    let firing = match chosen {
         Ok(Some(firing)) => {
             sleep.0 = false;
             firing
         }
         // Nothing that can launch anywhere: the mode goes idle once nothing
-        // is in the air either, unless the net waits for a clock that
-        // moves, when it sleeps until the next due instant. What is firable
-        // may wait for a firing in flight elsewhere, or for a thread, as
-        // the core's drivers stop short of quiescence; the status line says
-        // so.
+        // is in flight either, in the net or any net inside it, as a run
+        // waits for every firing in flight in its tree, a try the catch-up
+        // launched among them; unless the net waits for a clock that moves,
+        // when it sleeps until what is due. What is enabled may still wait,
+        // for a launch say, where a run ends short of quiescence; the
+        // status line says so.
         Ok(None) => {
-            if net.0.in_flight().is_empty() {
-                sleep.0 = waits_for_moving_clock(&net.0);
-                if !sleep.0 {
-                    *mode = RunMode::Idle;
-                }
+            let in_flight = net.0.in_flight_summary().in_flight > 0;
+            sleep.0 = !in_flight && sleeps_for_the_clock(&net.0);
+            if !in_flight && !sleep.0 {
+                *mode = RunMode::Idle;
             }
             return;
         }
         Err(error) => {
-            refused(&mut mode, &mut notes, &error, "Activate stopped");
+            refused(&mut mode, &mut log, &net.0, &error, "Activate stopped");
             return;
         }
     };
     if !firing.path().is_empty() {
         // A firing inside, launched and landed in the call: this frame's.
         if let Some(failed) = stopping(&firing) {
-            stop_on_failure(&mut mode, &failed);
+            stop_on_failure(&mut mode, &mut log, &failed);
         }
         return;
     }
     // A firing reserved waits for its launch, and is kept by what launches
     // it.
-    let launched = std::iter::once(firing).chain(match net.0.step_with(launch) {
-        Ok(firings) => firings,
-        Err(error) => {
-            refused(&mut mode, &mut notes, &error, "Activate stopped");
-            Vec::new()
-        }
-    });
+    let launched =
+        std::iter::once(firing).chain(match caught(STEP_ACT, || net.0.step_with(launch)) {
+            Ok(Ok(firings)) => firings,
+            Ok(Err(error)) => {
+                refused(&mut mode, &mut log, &net.0, &error, "Activate stopped");
+                Vec::new()
+            }
+            Err(said) => {
+                panicked(&mut mode, &mut log, &said);
+                Vec::new()
+            }
+        });
     launches
         .own
         .extend(launched.filter(|firing| !firing.is_reserved()));
 }
 
 /// Fire, Step and Repeat Fire: one phase of the [`Stepper`] per frame at
-/// most.
+/// most. Fire and Step wait for the net's own firings in flight, Repeat Fire
+/// for those of every net inside as well. A launch refused, or a guard, a filter or a priority function
+/// that panics ([`caught`]), is said on the refusal's line and stops Repeat
+/// Fire.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step(
     mut commands: Commands,
@@ -762,7 +914,7 @@ pub(crate) fn step(
     mut stepper: ResMut<Stepper>,
     (executor, pace, time): (Res<Executor>, Res<Pace>, Res<Time>),
     mut net: ResMut<NetRes>,
-    (mut launches, mut notes): (ResMut<Launches>, ResMut<OuterNotes>),
+    (mut launches, mut log): (ResMut<Launches>, ResMut<ViewerLog>),
     animating: Query<(), With<Tween>>,
     departing: Query<(&Departing, Option<&TakenBy>)>,
     mut places: Query<(Entity, &mut PlaceView), Without<InPane>>,
@@ -773,8 +925,15 @@ pub(crate) fn step(
                 return;
             };
             // One Fire or Step at a time: wait out the animation, and
-            // anything Activate left in the air.
-            if !animating.is_empty() || !net.0.in_flight().is_empty() {
+            // anything Activate left in the air. Repeat Fire waits for what
+            // is in flight in a net inside too, whose landing may let the
+            // net fire again, where it would else find nothing and stop.
+            let in_flight = if *mode == RunMode::RepeatFire {
+                net.0.in_flight_summary().in_flight > 0
+            } else {
+                !net.0.in_flight().is_empty()
+            };
+            if !animating.is_empty() || in_flight {
                 return;
             }
             if !stepper.rest.is_zero() {
@@ -783,7 +942,11 @@ pub(crate) fn step(
             }
             stepper.take_asked();
             let launch = executor.launch();
-            let firings = match action {
+            let act = match action {
+                Action::Fire => FIRE_ACT,
+                Action::Step => STEP_ACT,
+            };
+            let firings = caught(act, || match action {
                 // One firing, the net's choice, which takes turns with the
                 // nets inside it by its places' stepping rules (DESIGN §5).
                 Action::Fire => net
@@ -792,18 +955,24 @@ pub(crate) fn step(
                     .map(|fired| fired.into_iter().collect()),
                 // Every firing of the net's own that can start now.
                 Action::Step => net.0.step_with(launch),
-            };
+            });
             let firings: Vec<Firing> = match firings {
-                Ok(firings) => firings,
+                Ok(Ok(firings)) => firings,
+                // The net's own code panicked: said as a runner's answer
+                // is, and Repeat Fire stops.
+                Err(said) => {
+                    panicked(&mut mode, &mut log, &said);
+                    return;
+                }
                 // Refused whatever it would launch, or a choice the net
                 // cannot make: Repeat Fire stops, as a runner's `fire`
                 // refused or answered with an error stops it.
-                Err(error) => {
+                Ok(Err(error)) => {
                     let what = match action {
                         Action::Fire => "Fire fired nothing",
                         Action::Step => "Step fired nothing",
                     };
-                    refused(&mut mode, &mut notes, &error, what);
+                    refused(&mut mode, &mut log, &net.0, &error, what);
                     return;
                 }
             };
@@ -824,7 +993,7 @@ pub(crate) fn step(
                 // Fire.
                 if !firing.path().is_empty() {
                     if let Some(failed) = stopping(&firing) {
-                        stop_on_failure(&mut mode, &failed);
+                        stop_on_failure(&mut mode, &mut log, &failed);
                     }
                     stepper.rest = pace.step_tween;
                     continue;
@@ -948,12 +1117,13 @@ pub(crate) fn wanted_rate(request: ClockRequest, rate: Option<f64>) -> Option<f6
 
 /// Does what the controls of a simulated clock ask of a net in process:
 /// [`Net::advance`], or [`Net::set_clock_rate`]. A refusal is said on the
-/// status line in the library's words, `due_first` and
-/// `clock_not_simulated` among them, as a launch refused is.
+/// refusal's line, as a launch refused is, in the library's words with each net
+/// they name named as a runner names it ([`refusal`](crate::said::refusal)),
+/// `due_first` and `clock_not_simulated` among them.
 pub(crate) fn move_clock(
     mut requests: MessageReader<ClockRequest>,
     mut net: ResMut<NetRes>,
-    mut notes: ResMut<OuterNotes>,
+    mut log: ResMut<ViewerLog>,
 ) {
     for &request in requests.read() {
         let done = match request {
@@ -965,39 +1135,106 @@ pub(crate) fn move_clock(
         };
         if let Err(error) = done {
             info!("{error}");
-            notes.note_launch(crate::reader::by_name(&error.to_string()));
+            log.refuse(crate::marked::refusal_said(&net.0, &net.0, &error));
         }
     }
 }
 
-/// Whether the net waits for a clock that moves ([`Net::waiting`] says
-/// [`petritype::WAITS_FOR_CLOCK`], on the real clock or a simulated one at
-/// a rate above 0): not at rest, since what it waits for comes by itself.
-pub(crate) fn waits_for_moving_clock(net: &Net) -> bool {
-    net.clock_rate() != Some(0.0) && net.waiting().as_deref() == Some(petritype::WAITS_FOR_CLOCK)
+/// Whether a run of the net at rest would sleep for its clock: on the real
+/// clock or a simulated one at a rate above 0, with something a run wakes
+/// for due later ([`Net::due_later`], which the library's run and the
+/// runner's go by), a firing reserved beside it or not. What has come due in
+/// a net a firing holds is no such thing, since the clock brings nothing
+/// about there: the run ends, saying it waits for it. A guard that panics as
+/// the net is asked says so where the net next chooses.
+pub(crate) fn sleeps_for_the_clock(net: &Net) -> bool {
+    let due_later = std::panic::AssertUnwindSafe(|| net.due_later());
+    net.clock_rate() != Some(0.0)
+        && std::panic::catch_unwind(due_later).is_ok_and(|due| due.is_some())
 }
 
 /// A launch of the net's choice that the net refused, which it would
 /// refuse again next frame, so the mode stops, as a runner's running net
-/// stops. Every refusal is said on the status line in the library's words,
-/// each place and transition by its name ([`by_name`](crate::reader::by_name)),
-/// and logged after `what`: one that refuses every launch
-/// ([`refuses_every_launch`]) as news, any other, a choice the net cannot
-/// make (`NetError::SelectionFailed`) among them, as a warning.
-fn refused(mode: &mut RunMode, notes: &mut OuterNotes, error: &NetError, what: &str) {
+/// stops. Every refusal of `net` is said on the refusal's line in the
+/// library's words as a runner sends them ([`refusal`](crate::said::refusal)),
+/// and logged: one that refuses every launch ([`refuses_every_launch`]) as
+/// news; any other as a warning, after `what`, or, where what the call did
+/// stands or may ([`may_stand`]), a key's failure or a choice the net cannot
+/// make (`NetError::SelectionFailed`) among them, as `failed`.
+fn refused(mode: &mut RunMode, log: &mut ViewerLog, net: &Net, error: &NetError, what: &str) {
     if refuses_every_launch(error) {
         info!("{error}");
+    } else if may_stand(crate::reader::net_code(error)) {
+        // What the call launched or landed stands.
+        warn!("failed: {error}");
     } else {
         warn!("{what}: {error}");
     }
-    notes.note_launch(crate::reader::by_name(&error.to_string()));
+    let said = crate::marked::refusal_said(net, net, error);
+    log.tell(said, may_stand(crate::reader::net_code(error)), None);
+    *mode = RunMode::Idle;
+}
+
+/// What the Rust runner names Fire's call in its words for a panic the call
+/// meets: its `fire`.
+const FIRE_ACT: &str = "a firing";
+/// The same of Step's call, its `step`, and of the maximal step Activate
+/// launches beside a firing.
+const STEP_ACT: &str = "a step";
+/// The same of Activate's choice, a turn of its run.
+const RUN_ACT: &str = "the run's next firing";
+
+/// `call`, a launching call on a net in process, with a panic of the net's
+/// own code caught, a guard's, a filter's or a priority function's, which
+/// the library lets go on, as the Rust runner catches it: `Err` with the
+/// runner's words for it, `act` naming the call
+/// ([`panicked`](crate::said::panicked)). A key that failed as what the call
+/// landed changed a net its token carries is the call's error
+/// ([`without_panic`]). The net is left as the library leaves it.
+fn caught<T>(
+    act: &str,
+    call: impl FnOnce() -> Result<T, NetError>,
+) -> Result<Result<T, NetError>, String> {
+    without_panic(call).map_err(|payload| crate::said::panicked(act, payload.as_ref()))
+}
+
+/// What a panic goes on with.
+pub(crate) type Payload = Box<dyn std::any::Any + Send>;
+
+/// `call`, a call on a net in process, with a panic that would go on out of
+/// it, and stop the viewer, caught. A key that failed as a net its token
+/// carries changed, by what the call landed say, the library tells by a
+/// panic too, its payload the [`KeyRefused`], the call having done all it
+/// would have done: it is the call's error, [`NetError::KeyRefused`]. Any
+/// other panic is the net's own code's: `Err` with its payload.
+pub(crate) fn without_panic<T>(
+    call: impl FnOnce() -> Result<T, NetError>,
+) -> Result<Result<T, NetError>, Payload> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(came_to) => Ok(came_to),
+        Err(payload) => payload.downcast::<KeyRefused>().map(|refused| {
+            Err(NetError::KeyRefused {
+                refused,
+                also: Box::default(),
+            })
+        }),
+    }
+}
+
+/// A launching call that the net's own code panicked in, `said` in the
+/// Rust runner's words: said on the refusal's line and logged as that
+/// runner's `net_function_failed` is ([`refused`](crate::remote::drive::refused)),
+/// and the mode stops, as a runner's running net stops.
+fn panicked(mode: &mut RunMode, log: &mut ViewerLog, said: &str) {
+    crate::remote::drive::refused(log, &ErrorBody::of("net_function_failed", said));
     *mode = RunMode::Idle;
 }
 
 /// Whether the net refuses every launch, whatever would be chosen: while a
-/// function the engine abandoned still runs, in the net or a net inside
+/// function the engine abandoned has not returned, in the net or a net inside
 /// it, or a net it replaced at a reset (`NetError::FunctionStillRunning`),
-/// or when no thread can be had for a body (`NetError::ThreadUnavailable`).
+/// or when no thread can be had for a transition function
+/// (`NetError::ThreadUnavailable`).
 fn refuses_every_launch(error: &NetError) -> bool {
     matches!(
         error,
@@ -1008,11 +1245,17 @@ fn refuses_every_launch(error: &NetError) -> bool {
 /// Stops Repeat Fire or Activate on a failed firing, as a failure stops
 /// the core's drivers and a runner's running net; a single Fire or Step
 /// leaves the mode as it was.
-fn stop_on_failure(mode: &mut RunMode, failure: &dyn std::fmt::Display) {
+fn stop_on_failure(mode: &mut RunMode, log: &mut ViewerLog, failure: &dyn std::fmt::Display) {
     if *mode == RunMode::Idle {
         debug!("{failure}");
     } else {
-        info!("{mode:?} stopped: {failure}");
+        let button = match mode {
+            RunMode::RepeatFire => "Repeat Fire",
+            _ => "Activate",
+        };
+        let stopped = format!("{button} stopped: {failure}");
+        info!("{stopped}");
+        log.warn(stopped);
         *mode = RunMode::Idle;
     }
 }
@@ -1035,6 +1278,45 @@ pub(crate) fn clear_highlights(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A launch the net refuses is noted for the refusal's line in the
+    /// library's words as a runner sends them, a net inside named as the
+    /// wire names it, and stops the mode.
+    #[test]
+    fn a_launch_refused_is_noted_as_a_runner_sends_it_and_stops_the_mode() {
+        use petritype::{Lent, Net, NetBuilder, Priority, TakeArc};
+        let mut wheel = NetBuilder::new();
+        let spokes = wheel.place::<u32>("Spokes");
+        wheel.seed(spokes, [1]);
+        wheel
+            .transition(
+                "Turn",
+                (TakeArc::new(spokes).named("spokes"),),
+                (),
+                |_: Lent<u32>| (),
+            )
+            .priority(Priority::function("wobble", ("spokes",), |_: &u32| {
+                f64::NAN
+            }));
+        let mut b = NetBuilder::new();
+        let wheels = b.place_nested::<Net>("Wheels");
+        b.seed(wheels, [wheel.build().expect("a wheel")]);
+        let mut cart = b.build().expect("a cart");
+        let token = cart.tokens(wheels.id()).next().expect("the wheel").0;
+        let wheel = cart.nested(wheels.id(), token).expect("its net")[0].1.id();
+        let error = cart.fire(None).expect_err("no choice can be made");
+        let (mut mode, mut log) = (RunMode::Activate, ViewerLog::default());
+        refused(&mut mode, &mut log, &cart, &error, "Activate stopped");
+        assert_eq!(mode, RunMode::Idle);
+        assert_eq!(
+            log.refusal().map(str::to_string),
+            Some(format!(
+                "the priority of transition \"Turn\" inside the net with nested_id {wheel} is \
+                 NaN, which ranks neither above nor below any other, so no transition can be \
+                 chosen by it. A priority is a finite number"
+            ))
+        );
+    }
 
     /// The firings the viewer keeps go when they end, and so do those of a
     /// net an app has taken out of `NetRes`, which nothing will end.
@@ -1070,6 +1352,7 @@ mod tests {
         world.insert_resource(NetRes(first));
         world.init_resource::<RunMode>();
         world.init_resource::<HeldFailures>();
+        world.init_resource::<ViewerLog>();
         world.init_resource::<Launches>();
         world.resource_mut::<Launches>().own.push(firing);
         world.run_system_once(catch_up).expect("the system runs");
@@ -1223,8 +1506,9 @@ mod tests {
         world.insert_resource(Executor::Blocking);
         world.insert_resource(RunMode::Activate);
         world.init_resource::<HeldFailures>();
+        world.init_resource::<ViewerLog>();
         world.init_resource::<Launches>();
-        world.init_resource::<OuterNotes>();
+        world.init_resource::<ViewerLog>();
         world
             .run_system_once(|mut net: NetEvents| net.press("reserve", Value::None))
             .expect("the system runs");
@@ -1244,9 +1528,322 @@ mod tests {
             .expect("the system runs");
         assert_eq!(*world.resource::<RunMode>(), RunMode::Idle);
         assert_eq!(
-            world.resource::<OuterNotes>().press_note(),
+            world.resource::<ViewerLog>().refusal(),
             None,
             "not said as the press that reserved it"
+        );
+    }
+
+    /// `Double`, whose async function waits at `gate`, then doubles the
+    /// number it takes from `Inbox` into `Out`, on a resettable net that
+    /// calls `returned` as a function returns, and is given no spawner.
+    fn doubling(
+        gate: &crate::gate::AsyncGate,
+        returned: std::sync::mpsc::Sender<()>,
+    ) -> (Net, TransitionId, petritype::PlaceRef<u32>) {
+        use petritype::{Loan, NetBuilder, TakeArc};
+        let gate = gate.clone();
+        let mut b = NetBuilder::new();
+        b.resettable();
+        let inbox = b.place::<u32>("Inbox");
+        let out = b.place::<u32>("Out");
+        b.seed(inbox, [21]);
+        let double = b
+            .transition_async(
+                "Double",
+                (TakeArc::new(inbox).named("n"),),
+                (out.named("out"),),
+                move |n: Loan<u32>| {
+                    let gate = gate.clone();
+                    async move {
+                        gate.passed().await;
+                        (*n * 2,)
+                    }
+                },
+            )
+            .id();
+        let mut net = b.build().expect("the net builds");
+        let returned = std::sync::Mutex::new(returned);
+        net.wake_on_return(move || {
+            let _ = returned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .send(());
+        });
+        (net, double, out)
+    }
+
+    /// An app with the mirror on `net`, launching without waiting, its
+    /// moves taking no time, one frame in.
+    fn async_app(net: Net) -> App {
+        use crate::mirror::MirrorPlugin;
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(MirrorPlugin)
+            .insert_resource(NetRes(net))
+            .insert_resource(Executor::Threads)
+            .insert_resource(Pace {
+                step_tween: Duration::ZERO,
+                activate_tween: Duration::ZERO,
+            });
+        app.update();
+        app
+    }
+
+    /// The viewer gives a net in process that has no spawner one on Bevy's
+    /// task pool: a Fire launches an async function there, which takes no
+    /// thread of the net's and waits at its gate across frames, the firing
+    /// in flight; once it has returned, the next frame's catch-up lands it,
+    /// and the mirror draws its token. Nothing waits on the machine's
+    /// speed: the test waits for the function's return itself.
+    #[test]
+    fn an_async_function_on_bevys_task_pool_lands_at_a_frames_catch_up() {
+        let gate = crate::gate::AsyncGate::default();
+        let (returned, came) = std::sync::mpsc::channel();
+        let (net, double, out) = doubling(&gate, returned);
+        let mut app = async_app(net);
+
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        for _ in 0..3 {
+            app.update();
+        }
+        let net = &app.world().resource::<NetRes>().0;
+        assert_eq!(net.counts().launched, 1, "launched on the pool");
+        assert_eq!(net.counts().landed, 0, "waiting at its gate");
+        assert!(net.threads_in_use().is_empty(), "it takes no thread");
+        assert!(net.in_flight().contains(&double));
+        assert!(came.try_recv().is_err(), "not returned");
+
+        gate.open();
+        came.recv_timeout(Duration::from_secs(60))
+            .expect("the function returns on the pool");
+        app.update();
+        let net = &app.world().resource::<NetRes>().0;
+        assert_eq!(net.counts().landed, 1, "landed at that frame's catch-up");
+        let doubled: Vec<u32> = net
+            .tokens(out.id())
+            .filter_map(|(_, value)| value.downcast_ref::<u32>().copied())
+            .collect();
+        assert_eq!(doubled, [42]);
+        let mut drawn = app.world_mut().query::<&crate::view::TokenView>();
+        assert_eq!(
+            drawn
+                .iter(app.world())
+                .filter(|token| token.place == out.id())
+                .count(),
+            1,
+            "the mirror draws it"
+        );
+    }
+
+    /// `Pack`, whose async function sends `ran_on` the thread it runs on and
+    /// passes a box from `Boxes` to `Packed`, on a resettable net given no
+    /// spawner.
+    fn reporting(ran_on: std::sync::mpsc::Sender<std::thread::Thread>) -> Net {
+        use petritype::{Loan, NetBuilder, TakeArc};
+        let mut b = NetBuilder::new();
+        b.resettable();
+        let boxes = b.place::<u32>("Boxes");
+        let packed = b.place::<u32>("Packed");
+        b.seed(boxes, [1, 2]);
+        b.transition_async(
+            "Pack",
+            (TakeArc::new(boxes).named("box"),),
+            (packed.named("box").passing_on("box"),),
+            move |boxed: Loan<u32>| {
+                let ran_on = ran_on.clone();
+                async move {
+                    let _ = ran_on.send(std::thread::current());
+                    (boxed.pass_on(),)
+                }
+            },
+        );
+        b.build().expect("the net builds")
+    }
+
+    /// A net handed over with no spawner is given one on Bevy's task pool,
+    /// at the first frame that holds it: its async function runs on a
+    /// thread of the pool for async work.
+    #[test]
+    fn a_net_handed_over_with_no_spawner_is_given_bevys() {
+        let (ran_on, came) = std::sync::mpsc::channel();
+        let net = reporting(ran_on);
+        assert!(!net.has_spawner());
+        let mut app = async_app(net);
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        app.update();
+        let thread = came
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the function runs on the pool");
+        assert!(
+            thread
+                .name()
+                .is_some_and(|name| name.starts_with("Async Compute Task Pool")),
+            "{thread:?}"
+        );
+    }
+
+    /// A net handed over with a spawner of its program's keeps it, the
+    /// first, one swapped into `NetRes` and one a reset builds alike: its
+    /// async function is handed to that executor, here a queue the test
+    /// runs on its own thread, never to Bevy's task pool.
+    #[test]
+    fn a_net_handed_over_with_a_spawner_keeps_it() {
+        use crate::reset::{NetFactory, ResetNet};
+        let queue = crate::gate::TaskQueue::default();
+        let (ran_on, came) = std::sync::mpsc::channel();
+        let on_queue = {
+            let queue = queue.clone();
+            move |ran_on| {
+                let mut net = reporting(ran_on);
+                net.set_spawner(queue.spawner()).expect("the outermost net");
+                net
+            }
+        };
+        let mut app = async_app(on_queue(ran_on.clone()));
+        let (factory, sender) = (on_queue.clone(), std::sync::Mutex::new(ran_on.clone()));
+        app.insert_resource(NetFactory::new(move || {
+            let ran_on = sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Ok::<_, petritype::BuildError>(factory(ran_on))
+        }));
+        // What the queue was handed, the thread the function ran on, and
+        // whether it landed.
+        let fire_and_run = |app: &mut App| {
+            app.world_mut().resource_mut::<Stepper>().request_fire();
+            app.update();
+            let handed = queue.run();
+            app.update();
+            let ran = came.try_recv().ok().map(|thread| thread.id());
+            let landed = app.world().resource::<NetRes>().0.counts().landed;
+            (handed, ran, landed)
+        };
+        let here = Some(std::thread::current().id());
+        assert_eq!(fire_and_run(&mut app), (1, here, 1), "the first net");
+
+        app.insert_resource(NetRes(on_queue(ran_on)));
+        app.update();
+        assert_eq!(fire_and_run(&mut app), (1, here, 1), "a net swapped in");
+
+        app.world_mut().write_message(ResetNet);
+        app.update();
+        assert_eq!(fire_and_run(&mut app), (1, here, 1), "a net a reset built");
+    }
+
+    /// A net swapped into `NetRes`, and one a reset builds, with no spawner
+    /// is given Bevy's too: once each, at the first frame that holds it.
+    #[test]
+    fn a_net_swapped_in_or_built_by_a_reset_is_given_the_spawner() {
+        use crate::reset::{NetFactory, ResetNet};
+        let gate = crate::gate::AsyncGate::default();
+        gate.open();
+        let (returned, came) = std::sync::mpsc::channel();
+        let (first, ..) = doubling(&gate, returned.clone());
+        let mut app = async_app(first);
+        let built = gate.clone();
+        let sender = std::sync::Mutex::new(returned.clone());
+        app.insert_resource(NetFactory::new(move || {
+            let returned = sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            Ok::<_, petritype::BuildError>(doubling(&built, returned).0)
+        }));
+        let fire_and_land = |app: &mut App, came: &std::sync::mpsc::Receiver<()>| {
+            app.world_mut().resource_mut::<Stepper>().request_fire();
+            app.update();
+            came.recv_timeout(Duration::from_secs(60))
+                .expect("the function returns on the pool");
+            app.update();
+            let net = &app.world().resource::<NetRes>().0;
+            (net.counts().launched, net.counts().landed)
+        };
+        assert_eq!(fire_and_land(&mut app, &came), (1, 1), "the first net");
+
+        app.insert_resource(NetRes(doubling(&gate, returned).0));
+        app.update();
+        assert_eq!(fire_and_land(&mut app, &came), (1, 1), "a net swapped in");
+
+        app.world_mut().write_message(ResetNet);
+        app.update();
+        assert_eq!(
+            fire_and_land(&mut app, &came),
+            (1, 1),
+            "a net a reset built"
+        );
+    }
+
+    /// A reset stops an async function the old net has in flight, waiting
+    /// for what never comes, rather than leaving it to keep the new net
+    /// from launching: the old net cancels its firings, its future is
+    /// dropped, and the new net launches.
+    #[test]
+    fn a_reset_stops_an_async_function_that_waits() {
+        use crate::reset::{NetFactory, ResetNet};
+        /// Says when the future that holds it is dropped.
+        struct Dropped(std::sync::mpsc::Sender<()>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let never = crate::gate::AsyncGate::default();
+        let (polled, first_poll) = std::sync::mpsc::channel::<()>();
+        let (dropped, gone) = std::sync::mpsc::channel::<()>();
+        let (polled, dropped) = (
+            std::sync::Mutex::new(polled),
+            std::sync::Mutex::new(dropped),
+        );
+        let build = move || {
+            let lock = |sender: &std::sync::Mutex<std::sync::mpsc::Sender<()>>| {
+                sender
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            };
+            let (never, polled, dropped) = (never.clone(), lock(&polled), lock(&dropped));
+            let mut b = petritype::NetBuilder::new();
+            b.resettable();
+            let inbox = b.place::<u32>("Inbox");
+            b.seed(inbox, [1]);
+            b.transition_async(
+                "Wait",
+                (petritype::TakeArc::new(inbox).named("n"),),
+                (),
+                move |_: petritype::Loan<u32>| {
+                    let (never, polled) = (never.clone(), polled.clone());
+                    let guard = Dropped(dropped.clone());
+                    async move {
+                        let _guard = guard;
+                        let _ = polled.send(());
+                        never.passed().await;
+                    }
+                },
+            );
+            b.build()
+        };
+        let build = std::sync::Arc::new(build);
+        let mut app = async_app(build().expect("the net builds"));
+        let factory = std::sync::Arc::clone(&build);
+        app.insert_resource(NetFactory::new(move || factory()));
+        app.world_mut().resource_mut::<Stepper>().request_fire();
+        app.update();
+        first_poll
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the function begins on the pool");
+
+        app.world_mut().write_message(ResetNet);
+        app.update();
+        gone.recv_timeout(Duration::from_secs(60))
+            .expect("the reset stops the function");
+        app.update();
+        let net = &mut app.world_mut().resource_mut::<NetRes>().0;
+        assert!(net.abandoned().is_empty(), "nothing runs on");
+        assert!(
+            net.fire(None).expect("the new net launches").is_some(),
+            "the new net launches"
         );
     }
 

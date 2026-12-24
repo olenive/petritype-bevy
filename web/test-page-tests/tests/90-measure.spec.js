@@ -274,7 +274,7 @@ async function stepToFrame(page, standIn) {
       const answer = await fetch(`${api}/api/nets/${net}/execution/step`, { method: "POST", credentials: "include" });
       const answered = performance.now();
       const body = await answer.json();
-      const version = body.marking_version;
+      const version = body.marking_stamp;
       const deadline = performance.now() + 10000;
       let shown = null;
       while (performance.now() < deadline) {
@@ -368,7 +368,7 @@ async function hiddenSpell(browser, browserName, streamWhileHidden, seconds) {
       const result = {
         streamWhileHidden,
         hiddenSeconds: seconds,
-        firings: stoppedState.marking_version,
+        firings: stoppedState.marking_stamp,
         hiddenEvents,
         streamsWhileHidden: middle,
         before,
@@ -384,7 +384,7 @@ async function hiddenSpell(browser, browserName, streamWhileHidden, seconds) {
     const live = await until(async () => (await viewer.status().catch(() => "gone")) === "live", 120000);
     const liveMs = Date.now() - shownAt;
     const caughtUp = await until(
-      async () => ((await viewer.facts().catch(() => null))?.marking_version ?? -1) >= stoppedState.marking_version,
+      async () => ((await viewer.facts().catch(() => null))?.marking_version ?? -1) >= stoppedState.marking_stamp,
       180000,
     );
     const caughtUpMs = Date.now() - shownAt;
@@ -398,7 +398,7 @@ async function hiddenSpell(browser, browserName, streamWhileHidden, seconds) {
     const result = {
       streamWhileHidden,
       hiddenSeconds: seconds,
-      firings: stoppedState.marking_version,
+      firings: stoppedState.marking_stamp,
       hiddenEvents,
       streamsWhileHidden: middle,
       before,

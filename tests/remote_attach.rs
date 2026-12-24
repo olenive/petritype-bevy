@@ -179,14 +179,14 @@ fn the_view_follows_what_the_program_fires() {
     let fired = server.change(|net| net.fire_with(None, Launch::WAIT));
     assert!(
         landed(fired.expect("it launches")),
-        "the body does not fail"
+        "the transition function does not fail"
     );
     wait_for(&mut app, &mut server, "the first tick", move |app| {
         count_in(app, done) == 1
     });
     assert_eq!(count_in(&mut app, ticks), 1);
-    // Its launch and its landing, each a version.
-    assert_eq!(remote(&app).marking_version(), 2);
+    // Its launch and its landing, each a stamp.
+    assert_eq!(remote(&app).marking_stamp(), 2);
     assert_eq!(phase(&app), Phase::Live, "no gap, so no resync");
 }
 
@@ -197,7 +197,7 @@ fn a_view_attached_late_reads_the_state_as_it_is() {
         let fired = server.change(|net| net.fire_with(None, Launch::WAIT));
         assert!(
             landed(fired.expect("it launches")),
-            "the body does not fail"
+            "the transition function does not fail"
         );
     }
     let mut app = attached(&server);
@@ -206,7 +206,7 @@ fn a_view_attached_late_reads_the_state_as_it_is() {
     });
     let done = place_named(&mut app, "Done");
     assert_eq!(count_in(&mut app, done), 2);
-    assert_eq!(remote(&app).marking_version(), 4, "two versions a firing");
+    assert_eq!(remote(&app).marking_stamp(), 4, "two stamps a firing");
 }
 
 #[test]
@@ -233,7 +233,10 @@ fn the_view_descends_into_a_net_a_token_holds_and_follows_it() {
     // The world's own ticks first, then one firing inside the machine.
     for _ in 0..3 {
         let step = server.change(|net| net.fire_with(None, Launch::WAIT));
-        assert!(landed(step.expect("it launches")), "the body does not fail");
+        assert!(
+            landed(step.expect("it launches")),
+            "the transition function does not fail"
+        );
     }
     wait_for(&mut app, &mut server, "the first burn", move |app| {
         count_in(app, ash) == 1
@@ -322,7 +325,7 @@ fn the_view_follows_a_hosted_net_through_its_subnet_places() {
         let step = server.change(|net| net.fire_with(None, Launch::WAIT));
         assert!(
             landed(step.expect("it launches")),
-            "no body fails: {firing}, firing {fired}"
+            "no transition function fails: {firing}, firing {fired}"
         );
         wait_for(&mut app, &mut server, "the firing", move |app| {
             told(app, views) == fired
@@ -383,13 +386,13 @@ fn a_host_of_another_protocol_version_is_refused() {
         let request: Value = serde_json::from_str(&line).expect("JSON");
         assert_eq!(request["method"], json!("get_state"));
         let state = json!({"protocol_version": 2, "runtime": "rust", "net": "world",
-                           "generation": 1, "marking_version": 0, "running": false,
+                           "generation": 1, "marking_stamp": 0, "running": false, "running_stamp": 0,
                            "topology": {"places": [], "transitions": [], "arcs": [],
                                         "tie_break": "first_declared"},
                            "transitions": {}, "marking": {"places": {}},
                            "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                                         "last_landed": null, "last_progress_at": null},
-                           "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"}});
+                           "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"}});
         writeln!(stream, "{}", json!({"id": request["id"], "result": state}))
             .expect("the answer is written");
         // Held open until the view lets go.
@@ -411,7 +414,7 @@ fn a_host_of_another_protocol_version_is_refused() {
     assert_eq!(
         phase(&app),
         Phase::Closed(
-            "the runtime speaks protocol version 2, and this viewer needs version 3".into()
+            "the runtime speaks protocol version 2, and this viewer needs version 4".into()
         )
     );
     drop(app);

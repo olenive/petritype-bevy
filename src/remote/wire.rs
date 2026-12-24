@@ -5,7 +5,8 @@
 //! as both runners refuse it (protocol §2): a field always sent, and one
 //! always sent where the message itself says it is (a place's
 //! `serializable` but on a subnet place, an input arc's `count`, a step's
-//! `transition` where it fired, [`answer_lacks`]). A field the protocol
+//! `transition` where it fired, [`answer_lacks`], a stop's `waiting` where
+//! it stopped waiting, [`notification_lacks`]). A field the protocol
 //! may leave out defaults, unknown fields are ignored, a transition's
 //! `detail` is a free value, and a token's keys keep only the values a key
 //! may have (a string, a whole number, a boolean or a finite number with a
@@ -27,13 +28,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use bevy::log::{debug, warn};
+use bevy::log::debug;
+
+use crate::viewer_log::warned;
 use petritype::{ArcKey, Comparison, Counts, Does, KeyKind, KeyValue, Operand};
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
 use serde_json::Value;
 
 use super::PathStep;
+use crate::reader::BindingSummary;
 
 /// One line from the net process, read.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,19 +53,154 @@ pub(crate) enum Line {
     Notification(Notification),
 }
 
-/// `{"message", "code"}` of an error response.
+/// `{"message", "code", "data"?}` of an error response.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub(crate) struct ErrorBody {
     /// Free text for a human.
     pub(crate) message: String,
     /// One of the protocol's closed set of codes.
     pub(crate) code: String,
+    /// What the code carries beside its message, as it came: a failed
+    /// key's names ([`key`](ErrorBody::key)); absent for most codes.
+    #[serde(default)]
+    pub(crate) data: Option<Value>,
     /// Set by a relay, never by a net, on a refusal whose body carried no
     /// `reason`, which it could name only by its HTTP status
     /// (`http_<status>`): the word of the server or of something in front
     /// of it, not of the net (DESIGN §3.4).
     #[serde(default)]
     pub(crate) by_status: bool,
+    /// Set by the connection, never by a net, on the answer to a request
+    /// that waited for its firings: one refused a thread or an executor for
+    /// a later try has launched already (protocol §6.3).
+    #[serde(skip)]
+    pub(crate) waited: bool,
+}
+
+/// The code of an error whose request's change was made, or whose firings
+/// ended, where a key of a token could not be worked out again (protocol
+/// §13.1).
+pub(crate) const KEY_FAILED: &str = "key_failed";
+
+/// Whether an error of `code` leaves the change its request made, or what
+/// it launched, standing, or may: the net's own code failed after it
+/// (`key_failed`, `net_function_failed`), or something else did
+/// (`internal`), and what was done is told by its own lines (protocol §3).
+/// Any other code is a refusal, which changed nothing.
+pub(crate) fn may_stand(code: &str) -> bool {
+    matches!(code, KEY_FAILED | "net_function_failed" | "internal")
+}
+
+impl ErrorBody {
+    /// An error the viewer words itself, or a net in process's by the
+    /// protocol's code for it.
+    pub(crate) fn of(code: &str, message: impl Into<String>) -> Self {
+        ErrorBody {
+            message: message.into(),
+            code: code.to_string(),
+            ..ErrorBody::default()
+        }
+    }
+
+    /// Whether what the request asked for may have been done, all or in
+    /// part ([`may_stand`]): then it is no refusal, and is not called one.
+    pub(crate) fn may_stand(&self) -> bool {
+        may_stand(&self.code)
+            || self.waited && matches!(self.code.as_str(), "thread_unavailable" | "no_spawner")
+    }
+
+    /// What became of the request, for the log: `refused`, or `failed`
+    /// where what it asked for may have been done.
+    pub(crate) fn became(&self) -> &'static str {
+        if self.may_stand() {
+            "failed"
+        } else {
+            "refused"
+        }
+    }
+
+    /// The message with every reason in it (protocol §3), where the message
+    /// says the first three of a kind and counts the rest: its first reason,
+    /// then each of `data.also`. `None` where the message leaves none out.
+    pub(crate) fn in_full(&self) -> Option<String> {
+        use crate::said::{ALSO, joined};
+        let also: Vec<&str> = self
+            .data
+            .as_ref()?
+            .get("also")?
+            .as_array()?
+            .iter()
+            .filter_map(|reason| reason["message"].as_str())
+            .collect();
+        let bare = |reason: &str| reason.trim_end_matches('.').to_string();
+        let following = |reason: &str| self.message.find(&format!("{ALSO}{}", bare(reason)));
+        let Some(first) = following(also.first()?).map(|at| &self.message[..at]) else {
+            // Worded some other way: after the message, what it leaves out.
+            let mut left = also
+                .into_iter()
+                .filter(|reason| !self.message.contains(&bare(reason)))
+                .peekable();
+            left.peek()?;
+            return Some(joined(std::iter::once(self.message.as_str()).chain(left)));
+        };
+        let all = also.iter().all(|reason| following(reason).is_some());
+        (!all).then(|| joined(std::iter::once(first).chain(also)))
+    }
+
+    /// The key that failed, for `key_failed`.
+    pub(crate) fn key(&self) -> Option<KeyFailure> {
+        (self.code == KEY_FAILED).then_some(())?;
+        serde_json::from_value(self.data.clone()?).ok()
+    }
+
+    /// What an error of its code lacks that the protocol always sends with
+    /// it, or `None`: `key_failed` its `data` (§13.1).
+    fn lacks(&self) -> Option<String> {
+        if self.code != KEY_FAILED {
+            return None;
+        }
+        key_data_lacks(self.data.as_ref(), "`code: \"key_failed\"`")
+    }
+}
+
+/// The key of a token that could not be worked out again as a net the token
+/// carries changed (protocol §13.1): `{key, place, token, path?,
+/// nested_id?}`, the same in an error's `data` and in a stop's.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct KeyFailure {
+    /// The key.
+    pub(crate) key: String,
+    /// The place the token rests in.
+    pub(crate) place: String,
+    /// The token's id.
+    pub(crate) token: String,
+    /// The way down to the place's net; absent for the loaded net.
+    #[serde(default, deserialize_with = "some_path")]
+    pub(crate) path: Option<Vec<PathStep>>,
+    /// That net's nested id; absent for the loaded net.
+    #[serde(default)]
+    pub(crate) nested_id: Option<String>,
+}
+
+/// Reads a stop's `data` as the key it names; any other `data` as none,
+/// since one that must name a key and does not has refused the line before
+/// ([`notification_lacks`]).
+fn key_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<KeyFailure>, D::Error> {
+    let data = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(data).ok())
+}
+
+/// What `data`, sent with `given`, lacks of a key's failure
+/// ([`KeyFailure`]), or `None`.
+fn key_data_lacks(data: Option<&Value>, given: &str) -> Option<String> {
+    let Some(data) = data.filter(|data| !data.is_null()) else {
+        return Some(format!(
+            "missing field `data`, which the protocol always sends with {given}"
+        ));
+    };
+    KeyFailure::deserialize(data)
+        .err()
+        .map(|error| format!("the `data` sent with {given} could not be read: {error}"))
 }
 
 impl fmt::Display for ErrorBody {
@@ -80,27 +219,28 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
     let value: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(error) => {
-            warn!("skipped a line from the net process that is not JSON ({error}): {line}");
+            warned!("skipped a line from the net process that is not JSON ({error}): {line}");
             return None;
         }
     };
     let Value::Object(mut object) = value else {
-        warn!("skipped a line from the net process that is not an object: {line}");
+        warned!("skipped a line from the net process that is not an object: {line}");
         return None;
     };
     if let Some(Value::String(id)) = object.remove("id") {
         // A response always carries `result` or `error`, and an error its
-        // `message` and `code` (protocol §3): one that does not is refused
-        // as an error, naming what it lacks.
-        let unreadable = |why: String| ErrorBody {
-            message: why,
-            code: "internal".into(),
-            by_status: false,
-        };
+        // `message` and `code` (protocol §3), and `key_failed` its `data`
+        // (§13.1): one that does not is refused as an error, naming what it
+        // lacks and saying what it said.
+        let unreadable = |why: String| ErrorBody::of("internal", why);
         let outcome = match (object.remove("error"), object.remove("result")) {
-            (Some(error), _) => Err(serde_json::from_value(error).unwrap_or_else(|error| {
-                unreadable(format!("the error could not be read: {error}"))
-            })),
+            (Some(error), _) => Err(match serde_json::from_value::<ErrorBody>(error) {
+                Ok(error) => match error.lacks() {
+                    Some(why) => unreadable(format!("the error could not be read: {why}: {error}")),
+                    None => error,
+                },
+                Err(error) => unreadable(format!("the error could not be read: {error}")),
+            }),
             (None, Some(result)) => Ok(result),
             (None, None) => Err(unreadable(
                 "the response could not be read: missing field `result`".into(),
@@ -109,7 +249,7 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
         return Some(Line::Response { id, outcome });
     }
     let Some(Value::String(method)) = object.remove("method") else {
-        warn!(
+        warned!(
             "skipped a line from the net process that is neither a response nor a notification: {line}"
         );
         return None;
@@ -122,7 +262,7 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
             None
         }
         Err(error) => {
-            warn!("skipped a `{method}` notification that could not be read ({error}): {line}");
+            warned!("skipped a `{method}` notification that could not be read ({error}): {line}");
             None
         }
     }
@@ -144,11 +284,36 @@ fn read_notification(method: &str, params: Value) -> Result<Option<Notification>
             return Ok(None);
         }
     }
+    if let Some(why) = notification_lacks(method, &params) {
+        return Err(why);
+    }
     let tagged = serde_json::json!({ "method": method, "params": params });
     serde_json::from_value(tagged)
         .map(Some)
         .map_err(|error| error.to_string())
 }
+
+/// The field a notification `method` lacks that the protocol always sends
+/// where the notification says it is, or `None`: what a stop whose reason
+/// is `waiting` waits for (§6.3, §7.2), and the `data` that names the key of
+/// one whose reason is `key_failed` (§13.1), which both runners send.
+fn notification_lacks(method: &str, params: &Value) -> Option<String> {
+    if method != "execution_stopped" {
+        return None;
+    }
+    match params.get("reason").and_then(Value::as_str) {
+        Some(WAITING_REASON) if params.get("waiting").is_none_or(Value::is_null) => Some(format!(
+            "missing field `waiting`, which the protocol always sends with `reason: \
+             {WAITING_REASON:?}`"
+        )),
+        Some(KEY_FAILED) => key_data_lacks(params.get("data"), "`reason: \"key_failed\"`"),
+        _ => None,
+    }
+}
+
+/// The reason of an `execution_stopped` whose run stopped at rest with
+/// something to wait for, which its `waiting` says (§6.3).
+pub(super) const WAITING_REASON: &str = "waiting";
 
 /// The `event` of a `nested`: an object `{method, params}`, read as a line's
 /// notification is.
@@ -184,11 +349,19 @@ pub(crate) fn decode<T: for<'de> Deserialize<'de>>(
         .map_err(|error| format!("the answer to `{method}` could not be read: {error}"))
 }
 
-/// The field an answer to `method` lacks that the protocol always sends
-/// where the answer says it is, or `None`: what a firing it names carries
-/// by its `status` (§6.3, [`firing_lacks`]), a press's `reason` where it did
-/// nothing (§6.6), and a token's `value` or `text` by its `kind` (§6.5).
+/// The field an answer to `method` lacks that the protocol always sends,
+/// in every answer but `describe`'s ([`Running`], §6), or where the answer
+/// says it is, or `None`: what a firing it names carries by its `status`
+/// (§6.3, [`firing_lacks`]), a press's `reason` where it did nothing (§6.6),
+/// and a token's `value` or `text` by its `kind` (§6.5).
 fn answer_lacks(method: &str, answer: &Value) -> Option<String> {
+    if method != "describe"
+        && let Some(field) = ["running", "running_stamp"]
+            .into_iter()
+            .find(|field| answer.get(field).is_none())
+    {
+        return Some(format!("missing field `{field}`"));
+    }
     let lacks = |field: &str, given: &str| {
         answer.get(field).is_none().then(|| {
             format!("missing field `{field}`, which the protocol always sends with {given}")
@@ -249,6 +422,29 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 
 // ----- results ---------------------------------------------------------------
 
+/// Whether the net process is running on its own, and how often that has
+/// changed (protocol §4), which stand beside each other in every
+/// notification and in every answer but `describe`'s: what orders one word
+/// on `running` against another (`running`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct Running {
+    /// Whether it is running.
+    pub(crate) running: bool,
+    /// How often that has changed, from 0.
+    pub(crate) running_stamp: u64,
+}
+
+impl Running {
+    /// What an answer's `result` says, or `None` for one that does not say
+    /// both, `describe`'s among them.
+    pub(crate) fn of_answer(result: &Value) -> Option<Running> {
+        Some(Running {
+            running: result.get("running")?.as_bool()?,
+            running_stamp: result.get("running_stamp")?.as_u64()?,
+        })
+    }
+}
+
 /// The answer to `describe` (protocol §6.1).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct Describe {
@@ -285,8 +481,8 @@ pub(crate) struct NetDescription {
 pub(crate) struct LoadResult {
     /// The generation now loaded.
     pub(crate) generation: u64,
-    /// The version at the time.
-    pub(crate) marking_version: u64,
+    /// The marking stamp at the time.
+    pub(crate) marking_stamp: u64,
 }
 
 /// The answer to `get_state` (protocol §5).
@@ -302,10 +498,8 @@ pub(crate) struct State {
     pub(crate) net: String,
     /// Loads and resets so far.
     pub(crate) generation: u64,
-    /// The version this state reflects.
-    pub(crate) marking_version: u64,
-    /// Whether the net process is running on its own.
-    pub(crate) running: bool,
+    /// The marking stamp this state reflects.
+    pub(crate) marking_stamp: u64,
     /// The clock the net goes by, the loaded net's for every net inside it
     /// (protocol §5).
     pub(crate) clock: Clock,
@@ -321,9 +515,13 @@ pub(crate) struct State {
     /// have not been told returned (protocol §5, §6.3); empty when there
     /// are none.
     pub(crate) abandoned: Vec<AbandonedFiring>,
-    /// The loaded net's capacity in threads, and what of it is in use
-    /// (protocol §5, §6.3).
-    pub(crate) capacity: Capacity,
+    /// The loaded net's thread limit, and the threads in use (protocol
+    /// §5, §6.3).
+    pub(crate) threads: ThreadLimit,
+    /// What the net waits for, worked out as the state was read (protocol
+    /// §5); absent where nothing waits.
+    #[serde(default, deserialize_with = "checked")]
+    pub(crate) waiting: Option<Waiting>,
     /// The path of the inner net this is the state of (protocol §12.3);
     /// absent for the outer net.
     #[serde(default, deserialize_with = "some_path")]
@@ -436,7 +634,7 @@ fn declared_exposed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, 
         None => false,
         Some(Value::Bool(exposed)) => exposed,
         Some(other) => {
-            warn!("ignored a topology's `exposed`, which is neither true nor false: {other}");
+            warned!("ignored a topology's `exposed`, which is neither true nor false: {other}");
             false
         }
     })
@@ -500,7 +698,7 @@ fn controls<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Control>, 
             |value| match serde_json::from_value::<Control>(value.clone()) {
                 Ok(control) => Some(control),
                 Err(error) => {
-                    warn!("skipped a control that could not be read ({error}): {value}");
+                    warned!("skipped a control that could not be read ({error}): {value}");
                     None
                 }
             },
@@ -527,7 +725,7 @@ fn place_style<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Plac
     match serde_json::from_value::<PlaceStyle>(value.clone()) {
         Ok(style) => Ok(Some(style)),
         Err(error) => {
-            warn!("ignored a place style that could not be read ({error}): {value}");
+            warned!("ignored a place style that could not be read ({error}): {value}");
             Ok(None)
         }
     }
@@ -578,8 +776,7 @@ pub(crate) struct Place {
     #[serde(default)]
     pub(crate) group: Option<String>,
     /// The most tokens it may hold, 1 or more (§5.1), absent for a place
-    /// that declares none; a port in `ports` carries its own. Not the
-    /// state's `capacity`, which is in threads.
+    /// that declares none; a port in `ports` carries its own.
     #[serde(default)]
     pub(crate) capacity: Option<u32>,
     /// How many tokens a token leaving it must leave behind (§5.1), absent
@@ -603,18 +800,30 @@ pub(crate) struct Transition {
     /// does not fit its function refuses the topology, as a filter does.
     #[serde(default)]
     pub(crate) guard: Option<Guard>,
-    /// Whether its body runs on the engine's own thread rather than one of
-    /// its own (§5.1).
-    pub(crate) inline: bool,
+    /// Its binding function (§5.1, §13.5), absent for a transition with
+    /// none; one that does not fit its function refuses the topology, as a
+    /// guard does.
+    #[serde(default)]
+    pub(crate) binding_function: Option<BindingFunction>,
+    /// The name of its placement function (§5.1), absent for a transition
+    /// with none; one that is not its name alone refuses the topology, as
+    /// it does in the runners ([`placement_function`]).
+    #[serde(default, deserialize_with = "placement_function")]
+    pub(crate) placement_function: Option<String>,
+    /// How its transition function runs (§5.1): `"thread"`, `"inline"` or
+    /// `"async"`; the mirror reads any other word as not said, with a
+    /// warning.
+    pub(crate) runs: String,
     /// Whether a firing chosen for it is reserved and waits for a
     /// `launch` (§5.1, §6.3).
     pub(crate) waits_for_launch: bool,
     /// The seconds of real time one of its firings may take (§5.1, §6.3).
     pub(crate) real_time_limit: f64,
-    /// The most of its firings that may be in flight at once (§5.1); the
-    /// mirror reads one that is not at least 1 as not said, with a warning.
+    /// The most of its firings that may be reserved, in flight or between
+    /// tries at once (§5.1); the mirror reads one that is not at least 1 as
+    /// not said, with a warning.
     pub(crate) auto_concurrency: u64,
-    /// How many of its bodies share one of a run's threads (§5.1); the
+    /// How many of its calls share one of a run's threads (§5.1); the
     /// mirror reads one that is not at least 1 as not said, with a warning.
     pub(crate) per_thread: u64,
     /// Its priority as declared (§5.1): a number, or the name of its
@@ -880,7 +1089,7 @@ fn declared_priority<'de, D: Deserializer<'de>>(
         Value::Number(number) => number.as_f64().map(PrioritySummary::Number),
         Value::String(name) => Some(PrioritySummary::Function { name }),
         other => {
-            warn!("ignored a transition's priority, neither a number nor a name: {other}");
+            warned!("ignored a transition's priority, neither a number nor a name: {other}");
             None
         }
     })
@@ -976,10 +1185,10 @@ pub(crate) struct TopologyArc {
     #[serde(default)]
     pub(crate) filter: Option<Filter>,
     /// The places of its tokens' nets an input arc on a place of nets says
-    /// its body changes, each with what the body puts and removes there, in
-    /// the declared order (§5.1); absent, and so empty, for an arc that names
-    /// none. An entry that is no object with a `place` refuses the arc
-    /// ([`reaches`]).
+    /// its transition function changes, each with what the function puts
+    /// and removes there, in the declared order (§5.1); absent, and so empty,
+    /// for an arc that names none. An entry that is no object with a
+    /// `place` refuses the arc ([`reaches`]).
     #[serde(default, deserialize_with = "reaches")]
     pub(crate) reaches: Vec<ReachEntry>,
     /// Whether an input arc that takes cancels the firings reserved in the
@@ -988,20 +1197,26 @@ pub(crate) struct TopologyArc {
     /// other arc and as anything else ([`arc_lacks`]).
     #[serde(default)]
     pub(crate) cancels_reserved: Option<bool>,
+    /// On an input arc that takes, `"binding_function"` where its
+    /// transition's binding function chooses its tokens (§13.5); absent
+    /// otherwise, and refused on any other arc and as any other word.
+    #[serde(default)]
+    pub(crate) chosen_by: Option<String>,
 }
 
 /// An entry of an input arc's `reaches` (§5.1): the place, by its name in
 /// the nets the arc's tokens carry, and, where the entry declares them,
-/// what the body puts there for each net taken, in an output arc's forms,
-/// the input arc whose tokens it moves there, and what the body removes
-/// there, `removes` or `removes_at_least` and `removes_at_most`. A most of
-/// 0 for what is put is no longer sent, and refuses the topology: an entry
-/// whose body puts none there states a removal alone.
+/// what the transition function puts there for each net taken, in an output
+/// arc's forms, the input arc whose tokens it moves there, and what the
+/// function removes there, `removes` or `removes_at_least` and
+/// `removes_at_most`. A most of 0 for what is put is no longer sent, and
+/// refuses the topology: an entry that puts none there states a removal
+/// alone.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct ReachEntry {
     /// The place.
     pub(crate) place: String,
-    /// Exactly how many tokens the body puts there.
+    /// Exactly how many tokens the transition function puts there.
     #[serde(default)]
     pub(crate) count: Option<Count>,
     /// The least of its range, with `at_most`.
@@ -1010,10 +1225,11 @@ pub(crate) struct ReachEntry {
     /// The most of its range, with `at_least`.
     #[serde(default)]
     pub(crate) at_most: Option<AtMost>,
-    /// The input arc whose tokens the body moves there.
+    /// The input arc whose tokens the transition function moves there.
     #[serde(default)]
     pub(crate) passes_on: Option<String>,
-    /// Exactly how many tokens the body removes there, 1 or more.
+    /// Exactly how many tokens the transition function removes there, 1 or
+    /// more.
     #[serde(default)]
     pub(crate) removes: Option<u32>,
     /// The least of the range it removes, with `removes_at_most`.
@@ -1215,12 +1431,16 @@ fn arcs_in_full<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Topolo
     }
 }
 
+/// What `chosen_by` says of an arc, the one word the protocol writes there.
+const CHOSEN_BY: &str = "binding_function";
+
 /// The field the arc `arc` lacks that the protocol always sends there, or
 /// the field it carries where the protocol refuses it, or `None` (§5.1): an
 /// input arc's `does`; an arc that takes or reads carries no `count`, and
 /// its `at_least` where its `list_of` is `"all"`; an inhibitor arc its
 /// `count`; neither it nor an output arc a `list_of`; and only an arc that
-/// takes carries `cancels_reserved`, and only as `true`. An arc whose
+/// takes carries `cancels_reserved`, only as `true`, and `chosen_by`, only
+/// as `"binding_function"`. An arc whose
 /// `does` this version does not know is read as it stands.
 fn arc_lacks(arc: &Value) -> Option<String> {
     let text = |field: &str| arc.get(field).and_then(Value::as_str).unwrap_or_default();
@@ -1243,6 +1463,16 @@ fn arc_lacks(arc: &Value) -> Option<String> {
     let cancels = arc
         .get("cancels_reserved")
         .filter(|cancels| !cancels.is_null());
+    let chosen_by = arc.get("chosen_by").filter(|chooser| !chooser.is_null());
+    if let Some(chooser) = chosen_by.filter(|chooser| *chooser != CHOSEN_BY)
+        && let direction @ ("in" | "out") = text("direction")
+    {
+        let kind = if direction == "in" { "input" } else { "output" };
+        return refused(
+            kind,
+            &format!("`chosen_by: {chooser}`, where the protocol writes only {CHOSEN_BY:?}"),
+        );
+    }
     match text("direction") {
         "in" | "out" if cancels.is_some_and(|cancels| cancels != &Value::Bool(true)) => {
             let kind = if text("direction") == "in" {
@@ -1264,6 +1494,12 @@ fn arc_lacks(arc: &Value) -> Option<String> {
                 "`cancels_reserved`, which only an arc that takes declares",
             );
         }
+        "out" if chosen_by.is_some() => {
+            return refused(
+                "output",
+                "`chosen_by`: a binding function decides only arcs that take",
+            );
+        }
         _ => return None,
     }
     if !has("does") {
@@ -1275,6 +1511,13 @@ fn arc_lacks(arc: &Value) -> Option<String> {
             &format!(
                 "`cancels_reserved` and {}: only an arc that takes cancels what is reserved in \
                  the nets of the tokens it takes",
+                if does == "read" { "reads" } else { "inhibits" }
+            ),
+        ),
+        does @ ("read" | "inhibit") if chosen_by.is_some() => refused(
+            "input",
+            &format!(
+                "`chosen_by` and {}: a binding function decides only arcs that take",
                 if does == "read" { "reads" } else { "inhibits" }
             ),
         ),
@@ -1733,6 +1976,163 @@ impl<'de> Deserialize<'de> for Guard {
     }
 }
 
+/// A transition's binding function as the protocol writes it (§5.1, §13.5),
+/// in a filter's shape: `{"function": "as_much_as_fits", "arc": "parcels",
+/// "least": 1, "most": {"parameter": "load"}}`, the least and the most only
+/// where given; `{"function": "declaration_order", "arcs": ["a", "b"]}` and
+/// `even_shares` alike, `[]` naming none, so every arc of all; and a
+/// designer's by its name alone, `{"function": "heaviest_two"}`.
+///
+/// Read as the runners read one, strictly (see [`BindingFunction::read`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BindingFunction(pub(crate) BindingSummary);
+
+impl BindingFunction {
+    /// Reads a binding function as the runners read one: an object whose
+    /// `function` is a string of one character or more, a member given as
+    /// `null` being absent (§2). `as_much_as_fits` has `arc`, a name, and
+    /// perhaps `least`, a whole number of 0 or more, and `most`, one of 1 or
+    /// more, each a net parameter by its name instead; `declaration_order`
+    /// and `even_shares` have `arcs` alone, a list of names, perhaps empty;
+    /// any other function is a designer's, with nothing beside its name.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with the shape.
+    pub(crate) fn read(value: &Value) -> Result<Self, String> {
+        let Value::Object(object) = value else {
+            return Err("a binding function is an object".into());
+        };
+        let member = |name: &str| object.get(name).filter(|member| !member.is_null());
+        let function = match member("function") {
+            None => return Err("a binding function has a \"function\"".into()),
+            Some(Value::String(function)) if !function.is_empty() => function.as_str(),
+            Some(_) => {
+                return Err(
+                    "a binding function's \"function\" is a string of one character or more".into(),
+                );
+            }
+        };
+        let (required, optional): (&[&str], &[&str]) = match function {
+            "as_much_as_fits" => (&["arc"], &["least", "most"]),
+            "declaration_order" | "even_shares" => (&["arcs"], &[]),
+            _ => (&[], &[]),
+        };
+        if let Some((unknown, _)) = object.iter().find(|(name, member)| {
+            !member.is_null()
+                && *name != "function"
+                && !required.contains(&name.as_str())
+                && !optional.contains(&name.as_str())
+        }) {
+            return Err(format!("binding function {function:?} has no {unknown:?}"));
+        }
+        let name = |value: &Value| match value {
+            Value::String(name) if !name.is_empty() => Some(name.clone()),
+            _ => None,
+        };
+        let arcs = || {
+            member("arcs")
+                .and_then(Value::as_array)
+                .and_then(|arcs| arcs.iter().map(name).collect::<Option<Vec<String>>>())
+                .ok_or_else(|| {
+                    format!(
+                        "binding function {function:?} needs \"arcs\", a list of names, each of \
+                         one character or more"
+                    )
+                })
+        };
+        let bound = |which: &str, lowest: u32| {
+            member(which)
+                .map(|given| binding_bound(given, which, lowest))
+                .transpose()
+        };
+        Ok(BindingFunction(match function {
+            "as_much_as_fits" => BindingSummary::AsMuchAsFits {
+                arc: member("arc").and_then(name).ok_or(
+                    "binding function \"as_much_as_fits\" needs an \"arc\", a string of one \
+                     character or more",
+                )?,
+                least: bound("least", 0)?,
+                most: bound("most", 1)?,
+            },
+            "declaration_order" => BindingSummary::DeclarationOrder { arcs: arcs()? },
+            "even_shares" => BindingSummary::EvenShares { arcs: arcs()? },
+            designers => BindingSummary::Function {
+                name: designers.to_owned(),
+            },
+        }))
+    }
+}
+
+/// A bound of `as_much_as_fits`, its `least` or `most`, named `which`:
+/// `{"parameter": "<name>"}` alone, or a whole number of `lowest` or more.
+fn binding_bound(
+    given: &Value,
+    which: &str,
+    lowest: u32,
+) -> Result<petritype::BindingBound, String> {
+    let parameter = given
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("parameter"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(|name| petritype::BindingBound::Parameter(name.to_owned()));
+    let number = given
+        .as_u64()
+        .and_then(|number| u32::try_from(number).ok())
+        .filter(|number| *number >= lowest)
+        .map(petritype::BindingBound::Number);
+    parameter.or(number).ok_or_else(|| {
+        format!(
+            "binding function \"as_much_as_fits\" has a {which:?} that is a whole number, \
+             {lowest} or more, or {{\"parameter\": \"<name>\"}}, not {given}"
+        )
+    })
+}
+
+/// A topology's binding function is read as [`BindingFunction::read`] reads
+/// one: one that does not fit its function refuses the topology, as it does
+/// in the runners.
+impl<'de> Deserialize<'de> for BindingFunction {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        BindingFunction::read(&value).map_err(de::Error::custom)
+    }
+}
+
+/// Reads a transition's `placement_function` as the runners read one: its
+/// name alone, `{"function": "interleave"}`, a string of one character or
+/// more. Anything else, a member beside it among them, refuses the
+/// topology; a `placement_function` of `null` is none.
+fn placement_function<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let Value::Object(object) = &value else {
+        return Err(de::Error::custom(format!(
+            "a placement function is an object, its name alone as \"function\", not {value}"
+        )));
+    };
+    let name = match object.get("function") {
+        Some(Value::String(name)) if !name.is_empty() => name,
+        _ => {
+            return Err(de::Error::custom(format!(
+                "a placement function has its name, a string of one character or more, as \
+                 \"function\", not {value}"
+            )));
+        }
+    };
+    if let Some(other) = object.keys().find(|member| *member != "function") {
+        return Err(de::Error::custom(format!(
+            "placement function {name:?} is its name alone, with no {other:?}"
+        )));
+    }
+    Ok(Some(name.clone()))
+}
+
 /// A JSON value as a key value: a string, an integer that fits an `i64`, a
 /// boolean, or a finite number with a fraction (protocol §13.1); `None`
 /// for anything else, an integer too large for an `i64` among them.
@@ -1844,7 +2244,7 @@ fn path_from(value: Value) -> Option<Vec<PathStep>> {
     match serde_json::from_value::<Vec<PathStep>>(value.clone()) {
         Ok(path) => Some(path),
         Err(error) => {
-            warn!("ignored a path that could not be read ({error}): {value}");
+            warned!("ignored a path that could not be read ({error}): {value}");
             None
         }
     }
@@ -1898,8 +2298,8 @@ pub(crate) struct TransitionState {
     /// Whether it is firable: enabled, and held back by no transition of
     /// higher priority that is firable or in flight.
     pub(crate) firable: bool,
-    /// Whether it is firable, its tokens free, and its body does not fit
-    /// the capacity in threads.
+    /// Whether it is firable, its tokens free, and its transition function
+    /// does not fit the thread limit.
     pub(crate) waiting_for_thread: bool,
     /// Its firings since load or reset.
     #[serde(deserialize_with = "counts")]
@@ -1912,6 +2312,10 @@ pub(crate) struct TransitionState {
     /// when nothing does.
     #[serde(default)]
     pub(crate) outranked_by: Option<OutrankedBy>,
+    /// Whether its guard or a filter failed as its enabling was worked
+    /// out, which tells it not enabled: written only while it did.
+    #[serde(default)]
+    pub(crate) enabling_failed: bool,
     /// Whether its priority function failed.
     #[serde(default)]
     pub(crate) priority_failed: bool,
@@ -2020,6 +2424,11 @@ pub(crate) struct InFlightFiring {
     /// its first try's all the same.
     #[serde(default)]
     pub(crate) try_number: Option<u32>,
+    /// Whether its cancel was asked and it has not ended: `true` on the
+    /// wire once it was, the key absent otherwise. It ends as cancelled, so
+    /// that its deadline and its next try are due nowhere (protocol §6.3).
+    #[serde(default)]
+    pub(crate) cancel_asked: bool,
     /// On a batch firing, how many times it does its transition; absent
     /// on any other.
     #[serde(default)]
@@ -2063,6 +2472,10 @@ pub(crate) struct ReservedFiring {
     /// so empty, where it held none.
     #[serde(default)]
     pub(crate) left_behind: Vec<LeftBehind>,
+    /// Whether its cancel was asked and it has not ended: `true` on the
+    /// wire once it was, the key absent otherwise. It is never launched.
+    #[serde(default)]
+    pub(crate) cancel_asked: bool,
     /// On a batch firing, how many times it does its transition; absent
     /// on any other.
     #[serde(default)]
@@ -2116,7 +2529,7 @@ pub(crate) struct OutrankedBy {
 }
 
 /// A firing that holds a token or a net (protocol §5.3, §12.3): reserved,
-/// in flight, or its function, abandoned, still running.
+/// in flight, or abandoned, its function not returned.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 pub(crate) struct Holder {
     /// The firing's id, in the net it is a firing of.
@@ -2134,6 +2547,10 @@ pub(crate) struct Holder {
     /// is, the key absent otherwise.
     #[serde(default)]
     pub(crate) between_tries: bool,
+    /// Whether its cancel was asked and it has not ended: `true` on the
+    /// wire once it was, the key absent otherwise.
+    #[serde(default)]
+    pub(crate) cancel_asked: bool,
 }
 
 /// One place of a held net whose room changed (protocol §7.1): its new
@@ -2149,7 +2566,8 @@ pub(crate) struct HeldPlace {
 /// What an `enabled` notification tells of one transition (protocol §7.2):
 /// its enabling degree, whether it waits for a free token, whether it is
 /// firable, whether it waits for a thread, what outranks it, whether its
-/// priority function failed and, for a timed one, since when it has been
+/// guard or a filter failed, whether its priority function failed and, for
+/// a timed one, since when it has been
 /// enabled, when it is due and whether its timing failed, under a
 /// transition's state's names (§5.2). Enabled while either of the first
 /// two is said.
@@ -2161,12 +2579,16 @@ pub(crate) struct Enabling {
     pub(crate) waiting_for_free_token: bool,
     /// Whether it is firable.
     pub(crate) firable: bool,
-    /// Whether it is firable, its tokens free, and its body does not fit
-    /// the capacity in threads.
+    /// Whether it is firable, its tokens free, and its transition function
+    /// does not fit the thread limit.
     pub(crate) waiting_for_thread: bool,
     /// What holds it back by priority; absent when nothing does.
     #[serde(default)]
     pub(crate) outranked_by: Option<OutrankedBy>,
+    /// Whether its guard or a filter failed as its enabling was worked
+    /// out, which tells it not enabled: written only while it did.
+    #[serde(default)]
+    pub(crate) enabling_failed: bool,
     /// Whether its priority function failed.
     #[serde(default)]
     pub(crate) priority_failed: bool,
@@ -2185,17 +2607,181 @@ pub(crate) struct Enabling {
     pub(crate) held_back: Option<HeldBack>,
 }
 
-/// The loaded net's capacity in threads (protocol §5, §6.3): the cap, and
-/// what the bodies in flight on threads use, counted over the loaded net
-/// and every net inside it.
+/// What a net waits for (protocol §5 `waiting`), as a state, an `idle` or
+/// an `execution_stopped` tells it: the kind, the words for people, and the
+/// fields its kind carries, from which the status line is composed
+/// ([`Told::of_wire`](crate::marked::Told::of_wire)); nothing is read from
+/// the words. Read through [`checked`]: a wait that lacks a field its kind
+/// always carries is refused, naming the field, with the message that
+/// carries it (DESIGN §4.1). A kind, or a word of `what`, `use` or a
+/// holder's `state`, that this version does not know, and a path or an
+/// instant that does not read, leave the words to be shown as they are.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub(crate) struct Waiting {
+    /// `"launch"`, `"clock"`, `"switch"`, `"free_token"` or `"held"`.
+    pub(crate) kind: String,
+    /// The runtime's own words, which end where it is.
+    pub(crate) words: String,
+    /// For a launch, a switch, and a try or a deadline on the clock, the
+    /// firing.
+    #[serde(default)]
+    pub(crate) firing: Option<u64>,
+    /// The transition, by its name in its net; for every kind but `held`.
+    #[serde(default)]
+    pub(crate) transition: Option<String>,
+    /// The way down to the net it is about; absent for the loaded net.
+    #[serde(default)]
+    pub(crate) path: Option<Value>,
+    /// For the clock, the instant.
+    #[serde(default)]
+    pub(crate) at: Option<String>,
+    /// For the clock, what is due then: `"fire"`, `"recheck"`, `"try"` or
+    /// `"deadline"`.
+    #[serde(default)]
+    pub(crate) what: Option<String>,
+    /// For the clock, whether it is the deadline of a firing between tries
+    /// whose transition is switched off.
+    #[serde(default)]
+    pub(crate) switched_off: Option<bool>,
+    /// For a launch, what the net waits for on the clock beside it; absent
+    /// where nothing is.
+    #[serde(default)]
+    pub(crate) clock: Option<Box<Waiting>>,
+    /// For a free token and a net held still, the token; absent of kind
+    /// `held` where the net inside whose state it is, at `path`, is itself
+    /// held.
+    #[serde(default)]
+    pub(crate) token: Option<WaitingToken>,
+    /// For a free token, what the transition would do with it: `"take"`,
+    /// `"read"`, `"handed"` or `"at_place"`.
+    #[serde(default, rename = "use")]
+    pub(crate) token_use: Option<String>,
+    /// For a free token and a net held still, the firing that holds the
+    /// token; for the clock, the firing that holds the net something has
+    /// come due in, absent where none does.
+    #[serde(default)]
+    pub(crate) holder: Option<WaitingHolder>,
+}
+
+/// A token a wait names (protocol §5 `waiting`): `{place, port?, id}`, a
+/// port's by its subnet place and its name.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub(crate) struct Capacity {
-    /// The cap: how many threads the bodies may use at once.
-    pub(crate) threads: u64,
-    /// What is in use, as `[per_thread, bodies]` pairs in ascending
-    /// `per_thread`, each with `bodies` above 0; empty when no body is on a
+pub(crate) struct WaitingToken {
+    /// The place, or the subnet place whose port it is.
+    pub(crate) place: String,
+    /// The port, for a token at one.
+    #[serde(default)]
+    pub(crate) port: Option<String>,
+    /// Its id, a string.
+    pub(crate) id: String,
+}
+
+/// The firing that holds a token a wait names, or the net something due is
+/// in (protocol §5 `waiting`):
+/// `{firing?, transition, path?, nested_id?, state}`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct WaitingHolder {
+    /// The firing, where one is listed.
+    #[serde(default)]
+    pub(crate) firing: Option<u64>,
+    /// Its transition, by its name in its net.
+    pub(crate) transition: String,
+    /// The way down to its net; absent for the loaded net.
+    #[serde(default)]
+    pub(crate) path: Option<Value>,
+    /// How it holds the token: `"reads"`, `"keeps"`, `"in_flight"`,
+    /// `"reserved"` or `"between_tries"`.
+    pub(crate) state: String,
+}
+
+impl Waiting {
+    /// The field this wait lacks that the protocol always sends with its
+    /// kind, or with the clock beside a launch, or `None`; a kind this
+    /// version does not know needs none.
+    fn lacks(&self) -> Option<String> {
+        let kind = self.kind.as_str();
+        let has = |field: &'static str, present: bool| (!present).then_some(field);
+        let missing = match kind {
+            "launch" | "switch" => has("firing", self.firing.is_some())
+                .or_else(|| has("transition", self.transition.is_some())),
+            "clock" => has("at", self.at.is_some())
+                .or_else(|| has("what", self.what.is_some()))
+                .or_else(|| has("transition", self.transition.is_some()))
+                .or_else(|| has("switched_off", self.switched_off.is_some())),
+            "free_token" => has("transition", self.transition.is_some())
+                .or_else(|| has("token", self.token.is_some()))
+                .or_else(|| has("use", self.token_use.is_some()))
+                .or_else(|| has("holder", self.holder.is_some())),
+            // Its `token` is left out where the net the wait is of is itself
+            // held.
+            "held" => has("holder", self.holder.is_some()),
+            _ => None,
+        };
+        if let Some(field) = missing {
+            return Some(format!(
+                "missing field `{field}` of a wait, which the protocol always sends with \
+                 `kind: {kind:?}`"
+            ));
+        }
+        // A try or a deadline is a firing's.
+        if let Some(what @ ("try" | "deadline")) = self.what.as_deref()
+            && kind == "clock"
+            && self.firing.is_none()
+        {
+            return Some(format!(
+                "missing field `firing` of a wait, which the protocol always sends with \
+                 `what: {what:?}`"
+            ));
+        }
+        self.clock.as_deref().and_then(Waiting::lacks)
+    }
+}
+
+/// Reads a wait ([`Waiting`]), refusing one that lacks a field its kind
+/// always carries, naming the field ([`Waiting::lacks`]); `null` as none.
+fn checked<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Waiting>, D::Error> {
+    let waiting = Option::<Waiting>::deserialize(deserializer)?;
+    match waiting.as_ref().and_then(Waiting::lacks) {
+        Some(why) => Err(de::Error::custom(why)),
+        None => Ok(waiting),
+    }
+}
+
+/// [`checked`], boxed, for a notification, which a wait would make large.
+fn checked_boxed<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Waiting>>, D::Error> {
+    checked(deserializer).map(|waiting| waiting.map(Box::new))
+}
+
+/// The loaded net's thread limit (protocol §5, §6.3): how many threads the
+/// calls may use at once, what the calls in flight on threads use, counted
+/// over the loaded net and every net inside it, and whether the system
+/// refuses a thread in that tree.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct ThreadLimit {
+    /// The thread limit `load` set.
+    pub(crate) limit: u64,
+    /// What is in use, as `[per_thread, count]` pairs in ascending
+    /// `per_thread`, each with `count` above 0; empty when no call is on a
     /// thread.
     pub(crate) in_use: Vec<(u64, u64)>,
+    /// Whether the system refuses a thread: written `true` while it does,
+    /// and left out otherwise ([`only_true`]).
+    #[serde(default, deserialize_with = "only_true")]
+    pub(crate) refused: bool,
+}
+
+/// Reads a field the protocol writes only as `true` and leaves out
+/// otherwise, refusing `false`, as both runners refuse it.
+fn only_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(true)
+    } else {
+        Err(de::Error::custom(
+            "`refused: false`, which the protocol never writes: `refused` is `true` or left out",
+        ))
+    }
 }
 
 impl Enabling {
@@ -2371,9 +2957,36 @@ pub(crate) struct NetRef {
     /// The template that built it, when the runtime knows one.
     #[serde(default)]
     pub(crate) template: Option<String>,
+    /// Its own marking stamp, which its `count` is as of: which of its
+    /// lines the count has in it, and whether what a reader holds of the
+    /// net is older.
+    pub(crate) marking_stamp: u64,
     /// How many tokens it holds over all its places: a hint, read with the
     /// outer state.
     pub(crate) count: usize,
+}
+
+impl NetRef {
+    /// Counts a line of the net that brought it to `stamp` and moved its
+    /// count by `delta`, unless the entry is as of that stamp or a later
+    /// one, and so has it already; whether it counted.
+    pub(crate) fn count_line(&mut self, stamp: u64, delta: isize) -> bool {
+        if stamp <= self.marking_stamp {
+            return false;
+        }
+        self.marking_stamp = stamp;
+        self.count = self.count.saturating_add_signed(delta);
+        true
+    }
+
+    /// Takes the count of `other`, an entry of the same net, where that is
+    /// as of a later stamp.
+    pub(crate) fn no_older_than(&mut self, other: &NetRef) {
+        if other.nested_id == self.nested_id && other.marking_stamp > self.marking_stamp {
+            self.marking_stamp = other.marking_stamp;
+            self.count = other.count;
+        }
+    }
 }
 
 /// The runner's firing statistics (protocol §5.4).
@@ -2392,7 +3005,7 @@ pub(crate) struct Progress {
     pub(crate) last_progress_at: Option<String>,
 }
 
-/// A firing whose function the engine abandoned, still running, as a
+/// A firing whose function the engine abandoned has not returned, as a
 /// state lists it (protocol §5, §6.3).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct AbandonedFiring {
@@ -2404,7 +3017,7 @@ pub(crate) struct AbandonedFiring {
     /// state's: a `reset` or `load` cancelled it while its function ran.
     #[serde(default)]
     pub(crate) generation: Option<u64>,
-    /// Why it was abandoned: `timed_out` or `cancelled`.
+    /// Why it was abandoned: `timed_out`, `deadline_passed` or `cancelled`.
     pub(crate) kind: String,
     /// When its firing was launched.
     pub(crate) launched_at: String,
@@ -2419,8 +3032,8 @@ pub(crate) struct PlaceTokens {
     /// The port asked for, of the subnet place `place` (§12.7).
     #[serde(default)]
     pub(crate) port: Option<String>,
-    /// The version the page reflects.
-    pub(crate) marking_version: u64,
+    /// The marking stamp the page reflects.
+    pub(crate) marking_stamp: u64,
     /// The true count.
     pub(crate) count: usize,
     /// Where the page starts.
@@ -2456,6 +3069,9 @@ pub(crate) struct TokenValue {
     #[serde(deserialize_with = "present")]
     #[allow(dead_code)]
     pub(crate) type_name: Option<String>,
+    /// The marking stamp of the net the token is in, which the answer is
+    /// as of.
+    pub(crate) marking_stamp: u64,
     /// `"json"` or `"text"`.
     pub(crate) kind: String,
     /// The value, for `kind: "json"`.
@@ -2486,11 +3102,9 @@ pub(crate) struct FireResult {
     /// shaped as those under `firings`; absent when it reserved none.
     #[serde(default)]
     pub(crate) reserved: Vec<AnsweredFiring>,
-    /// The version after the launches.
+    /// The marking stamp after the launches.
     #[allow(dead_code)]
-    pub(crate) marking_version: u64,
-    /// Whether the net process is running.
-    pub(crate) running: bool,
+    pub(crate) marking_stamp: u64,
 }
 
 /// One firing an answer names (protocol §6.3): its id and transition, the
@@ -2545,16 +3159,16 @@ pub(crate) struct PressResult {
     /// same, and nothing waits for the firing.
     #[serde(default)]
     pub(crate) reserved: Option<Vec<AnsweredFiring>>,
-    /// The version after whatever it did.
+    /// The marking stamp after whatever it did.
     #[allow(dead_code)]
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
 }
 
 /// The answer to `query` (protocol §13.3).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct QueryResult {
-    /// The version it reflects.
-    pub(crate) marking_version: u64,
+    /// The marking stamp it reflects.
+    pub(crate) marking_stamp: u64,
     /// How many tokens matched.
     pub(crate) count: usize,
     /// The first `token_limit` of them.
@@ -2579,9 +3193,9 @@ pub(crate) struct QueryMatch {
 /// The answer to `distinct` (protocol §13.3).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub(crate) struct DistinctResult {
-    /// The version it reflects.
+    /// The marking stamp it reflects.
     #[allow(dead_code)]
-    pub(crate) marking_version: u64,
+    pub(crate) marking_stamp: u64,
     /// The key asked about.
     pub(crate) key: String,
     /// Its values, in order of first appearance.
@@ -2747,16 +3361,16 @@ pub(crate) struct Longest {
     pub(crate) nested_id: Option<String>,
 }
 
-/// A notification (protocol §7), each carrying the version after it and
-/// whether the net process is running.
+/// A notification (protocol §7), each carrying the marking stamp after it,
+/// whether the net process is running and how often that has changed.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
 #[allow(dead_code)]
 pub(crate) enum Notification {
     /// A firing reserved, for a transition that waits for its launch: the
-    /// tokens it takes are out of their places, held for it, and its body
-    /// waits for a `launch`. It is told `launched` at its launch, or
-    /// `failed` when a cancel ends it first.
+    /// tokens it takes are out of their places, held for it, and its
+    /// transition function waits for a `launch`. It is told `launched` at
+    /// its launch, or `failed` when a cancel ends it first.
     Reserved {
         /// The firing's id in its net, which the notifications that launch
         /// and end it carry too.
@@ -2782,23 +3396,25 @@ pub(crate) enum Notification {
         /// fixed from here; absent on any other.
         #[serde(default)]
         times: Option<u32>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        subnet_marking_stamps: BTreeMap<String, u64>,
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
-        /// The version after it.
-        marking_version: u64,
+        outer_marking_stamp: Option<u64>,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A firing launched: the tokens it takes are out of their places,
-    /// and its body may run. Every firing is told so, and then as
-    /// `landed` or `failed` with the same `firing`; a firing reserved
-    /// first was told `reserved` with its tokens.
+    /// and its transition function may run. Every firing is told so, and
+    /// then as `landed` or `failed` with the same `firing`; a firing
+    /// reserved first was told `reserved` with its tokens.
     Launched {
         /// The firing's id in its net, which the notification that ends
         /// it carries too: what pairs the two.
@@ -2838,20 +3454,23 @@ pub(crate) enum Notification {
         /// whose `reserved` told it.
         #[serde(default)]
         times: Option<u32>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        subnet_marking_stamps: BTreeMap<String, u64>,
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
-        /// The version after it.
-        marking_version: u64,
+        outer_marking_stamp: Option<u64>,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
-    /// A firing landed: what its body produced is in its places.
+    /// A firing landed: what its transition function produced is in its
+    /// places.
     Landed {
         /// The firing's id, as its `launched` gave it.
         firing: u64,
@@ -2859,25 +3478,27 @@ pub(crate) enum Notification {
         transition: String,
         /// The tokens it made, with their arcs.
         produced: Vec<Produced>,
-        /// How long the body was in flight.
+        /// How long the firing was in flight.
         #[serde(deserialize_with = "present")]
         duration_ms: Option<f64>,
-        /// What the firing meant, as its body handed it back; absent when
-        /// the body set none.
+        /// What the firing meant, as its transition function handed it
+        /// back; absent when the function set none.
         #[serde(default)]
         note: Option<String>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        subnet_marking_stamps: BTreeMap<String, u64>,
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
-        /// The version after it.
-        marking_version: u64,
+        outer_marking_stamp: Option<u64>,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A firing failed: nothing landed, and what it took is back.
     Failed {
@@ -2885,32 +3506,38 @@ pub(crate) enum Notification {
         firing: u64,
         /// The transition whose firing failed.
         transition: String,
-        /// What failed: `"body"`, `"result"` for a result that could not be
-        /// placed, `"timed_out"` for a firing past its real-time limit, or
-        /// `"cancelled"` for a firing cancelled or dropped; a word this
-        /// version does not know reads.
+        /// What failed: `"transition_function"`, `"placement_function"` or
+        /// `"net_function"` for the function that failed, `"token_copy"` or
+        /// `"parameter_copy"` for a copy of a token or a net parameter that
+        /// failed as a later try launched, `"result"` for a result that
+        /// could not be placed, `"timed_out"` for a firing past its
+        /// real-time limit, `"deadline_passed"` for one past its net-time
+        /// deadline, or `"cancelled"` for a firing cancelled or dropped; a
+        /// word this version does not know reads.
         kind: String,
         /// The error's text.
         error: String,
         /// The tokens the firing took, each back where it stood.
         put_back: Vec<PutBack>,
-        /// Whether its function still runs, abandoned: it holds the tokens
-        /// its firing read and those put back until its
+        /// Whether its function, abandoned, has not returned: it holds the
+        /// tokens its firing read and those put back until its
         /// `function_returned`.
         #[serde(default)]
         abandoned: bool,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        subnet_marking_stamps: BTreeMap<String, u64>,
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
-        /// The version after it.
-        marking_version: u64,
+        outer_marking_stamp: Option<u64>,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A try of a firing failed and another follows (protocol §6.3): the
     /// firing is between tries, its tokens and room with it, and nothing
@@ -2922,21 +3549,24 @@ pub(crate) enum Notification {
         transition: String,
         /// The number of the try that failed: 1 for the first.
         try_number: u32,
-        /// `"body"` or `"timed_out"`, as a `failed` gives it; a word this
-        /// version does not know reads.
+        /// `"transition_function"`, `"placement_function"` or
+        /// `"timed_out"`, as a `failed` gives it; a word this version does
+        /// not know reads.
         kind: String,
         /// The error's text.
         error: String,
         /// When the next try is due, on the net's clock.
         next_try_at: String,
-        /// Whether the try's function still runs, abandoned: the next try
-        /// waits for its return.
+        /// Whether the try's function, abandoned, has not returned: the
+        /// next try waits for its return.
         #[serde(default)]
         abandoned: bool,
-        /// The version after it.
-        marking_version: u64,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A try of a firing after its first was launched (protocol §6.3).
     TryLaunched {
@@ -2948,10 +3578,12 @@ pub(crate) enum Notification {
         try_number: u32,
         /// When this try was launched.
         launched_at: String,
-        /// The version after it.
-        marking_version: u64,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// The function of a failed firing, which the engine abandoned,
     /// returned: the net's `abandoned` no longer lists it.
@@ -2964,19 +3596,26 @@ pub(crate) enum Notification {
         /// one than the net's now.
         #[serde(default)]
         generation: Option<u64>,
-        /// The new version of each subnet whose port places it changed,
+        /// What went wrong as the function ended, once abandoned, in the
+        /// words a `failed`'s `error` has; absent for a return that went
+        /// well.
+        #[serde(default)]
+        error: Option<String>,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7): what the function kept there
         /// coming free. Empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        subnet_marking_stamps: BTreeMap<String, u64>,
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
-        /// The version after it.
-        marking_version: u64,
+        outer_marking_stamp: Option<u64>,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Who holds a net a token carries directly changed, or the room its
     /// holder reserved in it (protocol §7.1, §12.3): told on that net's
@@ -2989,10 +3628,12 @@ pub(crate) enum Notification {
         /// new value; absent when no room changed.
         #[serde(default)]
         places: Vec<HeldPlace>,
-        /// The version after it.
-        marking_version: u64,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A token arrived from outside.
     Added {
@@ -3003,8 +3644,9 @@ pub(crate) enum Notification {
         port: Option<String>,
         /// Its id.
         id: String,
-        /// For a write a body made into a net its firing's token
-        /// carries: that firing's id, in the net that holds the token.
+        /// For a write a transition function made into a net its firing's
+        /// token carries: that firing's id, in the net that holds the
+        /// token.
         #[serde(default)]
         firing: Option<u64>,
         /// Its label.
@@ -3015,18 +3657,20 @@ pub(crate) enum Notification {
         /// Its keys, when its place declares some.
         #[serde(default, deserialize_with = "keys")]
         keys: Option<BTreeMap<String, KeyValue>>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        subnet_marking_stamps: BTreeMap<String, u64>,
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
-        /// The version after it.
-        marking_version: u64,
+        outer_marking_stamp: Option<u64>,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A token was removed from outside.
     Removed {
@@ -3037,22 +3681,25 @@ pub(crate) enum Notification {
         port: Option<String>,
         /// Its id.
         id: String,
-        /// For a write a body made into a net its firing's token
-        /// carries: that firing's id, in the net that holds the token.
+        /// For a write a transition function made into a net its firing's
+        /// token carries: that firing's id, in the net that holds the
+        /// token.
         #[serde(default)]
         firing: Option<u64>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        subnet_marking_stamps: BTreeMap<String, u64>,
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
-        /// The version after it.
-        marking_version: u64,
+        outer_marking_stamp: Option<u64>,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A token changed in place.
     Mutated {
@@ -3063,8 +3710,9 @@ pub(crate) enum Notification {
         port: Option<String>,
         /// Its id.
         id: String,
-        /// For a write a body made into a net its firing's token
-        /// carries: that firing's id, in the net that holds the token.
+        /// For a write a transition function made into a net its firing's
+        /// token carries: that firing's id, in the net that holds the
+        /// token.
         #[serde(default)]
         firing: Option<u64>,
         /// Its new label.
@@ -3077,21 +3725,23 @@ pub(crate) enum Notification {
         /// Its keys after the change, when its place declares some.
         #[serde(default, deserialize_with = "keys")]
         keys: Option<BTreeMap<String, KeyValue>>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        subnet_marking_stamps: BTreeMap<String, u64>,
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
-        /// The version after it.
-        marking_version: u64,
+        outer_marking_stamp: Option<u64>,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Stands in for an `added`, `removed` or `mutated` about a token the
-    /// connection's filter hides (§13.4): it moves the version, and says
+    /// connection's filter hides (§13.4): it moves the marking stamp, and says
     /// only where and what.
     Hidden {
         /// `"added"`, `"removed"` or `"mutated"`.
@@ -3101,18 +3751,20 @@ pub(crate) enum Notification {
         /// The port of the subnet place `place` it happened in (§12.7).
         #[serde(default)]
         port: Option<String>,
-        /// The new version of each subnet whose port places it changed,
+        /// The new marking stamp of each subnet whose port places it changed,
         /// by subnet place (protocol §12.7); empty when it changed none.
         #[serde(default)]
-        subnet_marking_versions: BTreeMap<String, u64>,
-        /// The new version of the net around this one, a subnet, when it
+        subnet_marking_stamps: BTreeMap<String, u64>,
+        /// The new marking stamp of the net around this one, a subnet, when it
         /// changed one of this net's port places (§12.7).
         #[serde(default)]
-        outer_marking_version: Option<u64>,
-        /// The version after it.
-        marking_version: u64,
+        outer_marking_stamp: Option<u64>,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A switch changed.
     Switched {
@@ -3120,19 +3772,23 @@ pub(crate) enum Notification {
         transition: String,
         /// Its switch now.
         switched_on: bool,
-        /// The version after it.
-        marking_version: u64,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// `set_param` took effect.
     ParamChanged {
         /// The parameter's name.
         param: String,
-        /// The version after it.
-        marking_version: u64,
+        /// The marking stamp after it.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// The marking was replaced wholesale: refetch.
     Reloaded {
@@ -3140,23 +3796,27 @@ pub(crate) enum Notification {
         generation: u64,
         /// `"load"`, `"reset"` or `"resync"`.
         reason: String,
-        /// The version now.
-        marking_version: u64,
+        /// The marking stamp now.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Each transition whose enabling degree or waiting changed since the
     /// last `enabled`; one no longer enabled is told at 0, not waiting.
     Enabled {
         /// By name, only those whose entry changed; may be none.
         transitions: BTreeMap<String, Enabling>,
-        /// The loaded net's capacity, when what is in use changed.
+        /// The loaded net's thread limit, when the threads in use changed.
         #[serde(default)]
-        capacity: Option<Capacity>,
-        /// The version now.
-        marking_version: u64,
+        threads: Option<ThreadLimit>,
+        /// The marking stamp now.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// The loaded net's clock was moved or given a new rate (protocol
     /// §6.3, §7.2): its reading, its rate and the earliest instant anything
@@ -3170,44 +3830,64 @@ pub(crate) enum Notification {
         /// absent when nothing is.
         #[serde(default)]
         next_due: Option<String>,
-        /// The version now.
-        marking_version: u64,
+        /// The marking stamp now.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
-    /// A `"24/7"` net found nothing enabled.
+    /// A `"24/7"` net found nothing to fire.
     Idle {
         /// When the spell began.
         #[serde(deserialize_with = "present")]
         idle_since: Option<String>,
-        /// The earliest instant anything is due, while it waits for the
-        /// clock.
+        /// The earliest instant anything is due in the tree, while
+        /// anything is.
         #[serde(default)]
         next_due: Option<String>,
-        /// The version now.
-        marking_version: u64,
+        /// What it waits for, where it waits.
+        #[serde(default, deserialize_with = "checked_boxed")]
+        waiting: Option<Box<Waiting>>,
+        /// The marking stamp now.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// The net stopped running on its own.
     ExecutionStopped {
         /// Why.
         reason: String,
-        /// The kind of failure, for a failure: Rust's `"error"`, or the
-        /// Python exception's class (§6.3).
+        /// The kind of failure, for a failure: Rust's `"error"`,
+        /// `"selection"` or `"panic"`, or the Python exception's class
+        /// (§6.3).
         #[serde(default)]
         error_type: Option<String>,
         /// The failure's text.
         #[serde(default)]
         message: Option<String>,
-        /// For `"waiting_for_clock"`, the earliest instant anything is due
-        /// in the loaded net's tree.
+        /// For `"key_failed"`, the key, always sent then
+        /// ([`notification_lacks`]).
+        #[serde(default, deserialize_with = "key_data")]
+        data: Option<KeyFailure>,
+        /// Beside a wait for the clock, the earliest instant anything is
+        /// due in the loaded net's tree.
         #[serde(default)]
         next_due: Option<String>,
-        /// The version now.
-        marking_version: u64,
+        /// For `"waiting"`, what it waits for, always sent then
+        /// ([`notification_lacks`]); for `"until_reached"`, what was due by
+        /// then and had not launched, where a turn more, or a landing, could
+        /// let it launch.
+        #[serde(default, deserialize_with = "checked_boxed")]
+        waiting: Option<Box<Waiting>>,
+        /// The marking stamp now.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Periodic while loaded: four counts over the whole tree, and the
     /// firing that has run longest.
@@ -3224,10 +3904,12 @@ pub(crate) enum Notification {
         /// The firing in flight launched earliest; absent when none is.
         #[serde(default)]
         longest: Option<Longest>,
-        /// The version now.
-        marking_version: u64,
+        /// The marking stamp now.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// Progress of a `load`.
     LoadProgress {
@@ -3237,14 +3919,16 @@ pub(crate) enum Notification {
         /// Free text.
         #[serde(deserialize_with = "present")]
         message: Option<String>,
-        /// The version now.
-        marking_version: u64,
+        /// The marking stamp now.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// An event inside an inner net (protocol §12.4): the notification
     /// that net would send on its own, wrapped once whatever the depth. Not
-    /// a state notification of the outer net: `marking_version` is the
+    /// a state notification of the outer net: `marking_stamp` is the
     /// outer net's, unchanged, and the inner net's is in `event`.
     Nested {
         /// The inner net's path as the marking stood when the event
@@ -3256,14 +3940,16 @@ pub(crate) enum Notification {
         /// The inner notification, read as a line's is.
         #[serde(deserialize_with = "inner_event")]
         event: Box<Notification>,
-        /// The outer net's version, which this does not move.
-        marking_version: u64,
+        /// The outer net's marking stamp, which this does not move.
+        marking_stamp: u64,
         /// Whether the net process is running.
         running: bool,
+        /// How often that has changed.
+        running_stamp: u64,
     },
     /// A relay lost part of what the net process said (protocol §9): refetch.
     /// Never sent by a net process; the HTTP transport writes it. It carries
-    /// no version and says nothing of `running`.
+    /// no marking stamp and says nothing of `running`.
     StreamGap {
         /// Why, in the relay's words: `evicted`, `restarted`, `reconnected`,
         /// `worker unavailable: ...`; `unknown` when it does not say.
@@ -3275,8 +3961,8 @@ pub(crate) enum Notification {
     /// petritype-server's `projection {net_id, filters}`): every one, the
     /// loaded net's first, an inner net's with its `nested_id`; none when
     /// the list is empty or missing. One line per net. Never sent by a net
-    /// process; the HTTP transport passes it on. It carries no version and
-    /// says nothing of `running`.
+    /// process; the HTTP transport passes it on. It carries no marking stamp
+    /// and says nothing of `running`.
     Projection {
         /// The filters held, by address.
         #[serde(default)]
@@ -3352,142 +4038,114 @@ impl Notification {
         "projection",
     ];
 
-    /// The version a state notification moves the marking to, or `None`
+    /// The marking stamp a state notification moves the marking to, or `None`
     /// for one that does not move it (protocol §7.2).
-    pub(crate) fn state_version(&self) -> Option<u64> {
+    pub(crate) fn state_stamp(&self) -> Option<u64> {
         match self {
-            Notification::Reserved {
-                marking_version, ..
-            }
-            | Notification::Launched {
-                marking_version, ..
-            }
-            | Notification::Landed {
-                marking_version, ..
-            }
-            | Notification::Failed {
-                marking_version, ..
-            }
-            | Notification::TryFailed {
-                marking_version, ..
-            }
-            | Notification::TryLaunched {
-                marking_version, ..
-            }
-            | Notification::FunctionReturned {
-                marking_version, ..
-            }
-            | Notification::Held {
-                marking_version, ..
-            }
-            | Notification::Added {
-                marking_version, ..
-            }
-            | Notification::Removed {
-                marking_version, ..
-            }
-            | Notification::Mutated {
-                marking_version, ..
-            }
-            | Notification::Hidden {
-                marking_version, ..
-            }
-            | Notification::Switched {
-                marking_version, ..
-            }
-            | Notification::ParamChanged {
-                marking_version, ..
-            } => Some(*marking_version),
+            Notification::Reserved { marking_stamp, .. }
+            | Notification::Launched { marking_stamp, .. }
+            | Notification::Landed { marking_stamp, .. }
+            | Notification::Failed { marking_stamp, .. }
+            | Notification::TryFailed { marking_stamp, .. }
+            | Notification::TryLaunched { marking_stamp, .. }
+            | Notification::FunctionReturned { marking_stamp, .. }
+            | Notification::Held { marking_stamp, .. }
+            | Notification::Added { marking_stamp, .. }
+            | Notification::Removed { marking_stamp, .. }
+            | Notification::Mutated { marking_stamp, .. }
+            | Notification::Hidden { marking_stamp, .. }
+            | Notification::Switched { marking_stamp, .. }
+            | Notification::ParamChanged { marking_stamp, .. } => Some(*marking_stamp),
             _ => None,
         }
     }
 
-    /// The new version of each subnet whose port places this changed, by
+    /// The new marking stamp of each subnet whose port places this changed, by
     /// subnet place (protocol §12.7): what the views of those subnets move
     /// to. `None` for a notification that changed none.
-    pub(crate) fn subnet_versions(&self) -> Option<&BTreeMap<String, u64>> {
+    pub(crate) fn subnet_stamps(&self) -> Option<&BTreeMap<String, u64>> {
         match self {
             Notification::Reserved {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Launched {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Landed {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Failed {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::FunctionReturned {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Added {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Removed {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Mutated {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
             }
             | Notification::Hidden {
-                subnet_marking_versions,
+                subnet_marking_stamps,
                 ..
-            } => Some(subnet_marking_versions).filter(|versions| !versions.is_empty()),
+            } => Some(subnet_marking_stamps).filter(|stamps| !stamps.is_empty()),
             _ => None,
         }
     }
 
-    /// The new version of the net around this one, a subnet, when this
+    /// The new marking stamp of the net around this one, a subnet, when this
     /// changed one of this net's port places (protocol §12.7): what the
     /// mirror of that net moves to.
-    pub(crate) fn outer_version(&self) -> Option<u64> {
+    pub(crate) fn outer_stamp(&self) -> Option<u64> {
         match self {
             Notification::Reserved {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Launched {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Landed {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Failed {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::FunctionReturned {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Added {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Removed {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Mutated {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
             }
             | Notification::Hidden {
-                outer_marking_version,
+                outer_marking_stamp,
                 ..
-            } => *outer_marking_version,
+            } => *outer_marking_stamp,
             _ => None,
         }
     }
@@ -3506,107 +4164,124 @@ impl Notification {
         )
     }
 
-    /// Whether the net process said it is running, or `None` for a
-    /// relay's `stream_gap` or `projection`, which do not say.
-    pub(crate) fn running(&self) -> Option<bool> {
-        match self {
-            Notification::Reserved { running, .. }
-            | Notification::Launched { running, .. }
-            | Notification::Landed { running, .. }
-            | Notification::Failed { running, .. }
-            | Notification::TryFailed { running, .. }
-            | Notification::TryLaunched { running, .. }
-            | Notification::FunctionReturned { running, .. }
-            | Notification::Held { running, .. }
-            | Notification::Added { running, .. }
-            | Notification::Removed { running, .. }
-            | Notification::Mutated { running, .. }
-            | Notification::Hidden { running, .. }
-            | Notification::Switched { running, .. }
-            | Notification::ParamChanged { running, .. }
-            | Notification::Reloaded { running, .. }
-            | Notification::Enabled { running, .. }
-            | Notification::Clock { running, .. }
-            | Notification::Idle { running, .. }
-            | Notification::ExecutionStopped { running, .. }
-            | Notification::Heartbeat { running, .. }
-            | Notification::LoadProgress { running, .. }
-            | Notification::Nested { running, .. } => Some(*running),
-            Notification::StreamGap { .. } | Notification::Projection { .. } => None,
-        }
-    }
-
-    /// The loaded net's marking version it was said at, which a
-    /// notification that moves no version gives as the version now, or
-    /// `None` for a relay's `stream_gap` or `projection`, which give none.
-    pub(crate) fn said_version(&self) -> Option<u64> {
+    /// Whether the net process said it is running, and how often that has
+    /// changed, or `None` for a relay's `stream_gap` or `projection`, which
+    /// do not say.
+    pub(crate) fn running(&self) -> Option<Running> {
         match self {
             Notification::Reserved {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Launched {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Landed {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Failed {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::TryFailed {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::TryLaunched {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::FunctionReturned {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Held {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Added {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Removed {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Mutated {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Hidden {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Switched {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::ParamChanged {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Reloaded {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Enabled {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Clock {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Idle {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::ExecutionStopped {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Heartbeat {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::LoadProgress {
-                marking_version, ..
+                running,
+                running_stamp,
+                ..
             }
             | Notification::Nested {
-                marking_version, ..
-            } => Some(*marking_version),
+                running,
+                running_stamp,
+                ..
+            } => Some(Running {
+                running: *running,
+                running_stamp: *running_stamp,
+            }),
             Notification::StreamGap { .. } | Notification::Projection { .. } => None,
         }
     }
@@ -3624,6 +4299,15 @@ mod tests {
         }
     }
 
+    /// What a line says that a net at rest from the start says running, or
+    /// not: its stamp 1 or 0.
+    fn says(running: bool) -> Option<Running> {
+        Some(Running {
+            running,
+            running_stamp: u64::from(running),
+        })
+    }
+
     fn result(line: &str) -> Value {
         match parse_line(line) {
             Some(Line::Response {
@@ -3638,15 +4322,15 @@ mod tests {
     /// state of its own: what a test adds to, or takes a field from.
     fn full_state(transitions: Value) -> Value {
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
-            "marking_version": 4, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
+            "marking_stamp": 4, "running": false, "running_stamp": 0,
             "topology": {"places": [], "transitions": transitions, "arcs": [],
                          "tie_break": "first_declared"},
             "transitions": {},
             "marking": {"places": {}},
             "progress": {"counts": {"reserved": 0, "launched": 0, "landed": 0, "failed": 0},
                          "last_landed": null, "last_progress_at": null},
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
@@ -3661,28 +4345,70 @@ mod tests {
         json!({"name": name, "type_name": null, "serializable": false})
     }
 
+    /// A refusal's message counts the reasons past the third of a kind,
+    /// which `data.also` names: the log's words have them all, the first in
+    /// the words it has alone, whatever way the message is worded.
+    #[test]
+    fn an_error_is_told_in_full_from_its_message_and_the_others_in_its_data() {
+        let error = |message: &str, also: &[&str]| {
+            let also: Vec<Value> = also
+                .iter()
+                .map(|message| json!({"code": "tokens_being_read", "message": message}))
+                .collect();
+            ErrorBody {
+                message: message.to_string(),
+                code: "below_minimum".to_string(),
+                data: Some(json!({ "also": also })),
+                ..ErrorBody::default()
+            }
+        };
+        let told = "the shelf keeps 2; also, a reads; also, b reads; also, c reads, and 2 more";
+        assert_eq!(
+            error(
+                told,
+                &["a reads.", "b reads.", "c reads.", "d reads.", "e reads."]
+            )
+            .in_full()
+            .as_deref(),
+            Some(
+                "the shelf keeps 2; also, a reads; also, b reads; also, c reads; also, d reads; \
+                 also, e reads."
+            )
+        );
+        assert_eq!(
+            error("the shelf keeps 2, and a reads", &["a reads", "b reads"])
+                .in_full()
+                .as_deref(),
+            Some("the shelf keeps 2, and a reads; also, b reads"),
+            "worded another way"
+        );
+        assert_eq!(
+            error("the shelf keeps 2; also, a reads", &["a reads"]).in_full(),
+            None,
+            "none left out"
+        );
+        assert_eq!(ErrorBody::of("not_enabled", "no").in_full(), None);
+    }
+
     #[test]
     fn a_firing_is_read_as_its_launch_and_its_landing_each_naming_it() {
         let launched = notification(
             r##"{"method":"launched","params":{"firing":7,"transition":"Sort",
                 "launched_at":"2026-12-08T10:00:00.000Z","tokens":[{"arc":"parcel","place":"Receiving","id":"1","does":"take"},
                           {"arc":"rates","place":"Rates","id":"3","does":"read","extra":1}],
-                "marking_version":6,"running":false}}"##,
+                "marking_stamp":6,"running":false,"running_stamp":0}}"##,
         );
         let Notification::Launched {
             firing,
             transition,
             tokens,
-            marking_version,
+            marking_stamp,
             ..
         } = launched
         else {
             panic!("not launched: {launched:?}");
         };
-        assert_eq!(
-            (firing, transition.as_str(), marking_version),
-            (7, "Sort", 6)
-        );
+        assert_eq!((firing, transition.as_str(), marking_stamp), (7, "Sort", 6));
         let tokens = tokens.expect("a launch not reserved lists its tokens");
         assert_eq!(
             tokens,
@@ -3707,13 +4433,13 @@ mod tests {
             r##"{"method":"landed","params":{"firing":7,"transition":"Sort",
                 "produced":[{"arc":"sorted","place":"Sorting","id":"9","label":"Parcel(id=1)","fill":"#d94f4f"},
                             {"arc":"sorted","place":"Sorting","id":"10","label":"Parcel(id=2)"}],
-                "duration_ms":3.5,"marking_version":7,"running":false}}"##,
+                "duration_ms":3.5,"marking_stamp":7,"running":false,"running_stamp":0}}"##,
         );
         let Notification::Landed {
             firing,
             produced,
             duration_ms,
-            marking_version,
+            marking_stamp,
             ..
         } = landed
         else {
@@ -3725,7 +4451,7 @@ mod tests {
         assert_eq!(produced[0].fill.as_deref(), Some("#d94f4f"));
         assert_eq!(produced[0].label, "Parcel(id=1)");
         assert_eq!(produced[1].fill, None);
-        assert_eq!((duration_ms, marking_version), (Some(3.5), 7));
+        assert_eq!((duration_ms, marking_stamp), (Some(3.5), 7));
     }
 
     /// A state tells each firing in flight with its launch and every
@@ -3809,6 +4535,7 @@ mod tests {
                     nested_id: None,
                     reserved: false,
                     between_tries: false,
+                    cancel_asked: false,
                 },
                 Holder {
                     firing: 2,
@@ -3816,6 +4543,7 @@ mod tests {
                     nested_id: Some("5".into()),
                     reserved: true,
                     between_tries: false,
+                    cancel_asked: false,
                 }
             ]
         );
@@ -3852,7 +4580,7 @@ mod tests {
                         "outranked_by":{"transition":"Dismiss","priority":1.0}},
                 "Rush":{"enabling_degree":1,"waiting_for_free_token":false,"firable":false,
                         "waiting_for_thread":false,"priority_failed":true}},
-                "marking_version":7,"running":false}}"#,
+                "marking_stamp":7,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Enabled { transitions, .. } = n else {
             panic!("an enabled");
@@ -3868,7 +4596,7 @@ mod tests {
 
         let launched = r#"{"method":"launched","params":{"firing":7,"transition":"Sort",
             "launched_at":"2026-12-08T10:00:00.000Z","tokens":[],
-            "marking_version":5,"running":false}}"#;
+            "marking_stamp":5,"running":false,"running_stamp":0}}"#;
         assert!(matches!(
             notification(launched),
             Notification::Launched { launched_at, .. } if launched_at == "2026-12-08T10:00:00.000Z"
@@ -3878,7 +4606,7 @@ mod tests {
 
         let added = notification(
             r#"{"method":"added","params":{"place":"Door","id":"50","label":"x","firing":3,
-                "marking_version":6,"running":false}}"#,
+                "marking_stamp":6,"running":false,"running_stamp":0}}"#,
         );
         assert!(matches!(
             added,
@@ -3892,7 +4620,7 @@ mod tests {
             r#"{"method":"heartbeat","params":{"reserved":0,"in_flight":3,"between_tries":0,"abandoned":1,
                 "longest":{"firing":7,"transition":"Sort","launched_at":"2026-12-08T10:00:00.000Z",
                            "path":[{"place":"Depot","token":"17","net":"cabin"}],"nested_id":"3"},
-                "marking_version":42,"running":true}}"#,
+                "marking_stamp":42,"running":true,"running_stamp":1}}"#,
         );
         let Notification::Heartbeat {
             in_flight,
@@ -3917,16 +4645,16 @@ mod tests {
     #[test]
     fn a_failure_names_its_firing_its_kind_and_what_it_put_back() {
         let n = notification(
-            r#"{"method":"failed","params":{"firing":8,"transition":"Glaze","kind":"body",
+            r#"{"method":"failed","params":{"firing":8,"transition":"Glaze","kind":"transition_function",
                 "error":"cracked","put_back":[{"arc":"cup","place":"Bench","id":"2"}],
-                "marking_version":9,"running":false}}"#,
+                "marking_stamp":9,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
             n,
             Notification::Failed {
                 firing: 8,
                 transition: "Glaze".into(),
-                kind: "body".into(),
+                kind: "transition_function".into(),
                 error: "cracked".into(),
                 put_back: vec![PutBack {
                     arc: "cup".into(),
@@ -3934,10 +4662,11 @@ mod tests {
                     id: "2".into(),
                 }],
                 abandoned: false,
-                subnet_marking_versions: BTreeMap::new(),
-                outer_marking_version: None,
-                marking_version: 9,
+                subnet_marking_stamps: BTreeMap::new(),
+                outer_marking_stamp: None,
+                marking_stamp: 9,
                 running: false,
+                running_stamp: 0,
             }
         );
     }
@@ -3951,14 +4680,16 @@ mod tests {
             r#"["Receiving","1"]"#,
         ] {
             let line = format!(
-                r#"{{"method":"launched","params":{{"firing":1,"transition":"Sort","launched_at":"2026-12-08T10:00:00.000Z","tokens":[{token}],"marking_version":1,"running":false}}}}"#
+                r#"{{"method":"launched","params":{{"firing":1,"transition":"Sort","launched_at":"2026-12-08T10:00:00.000Z","tokens":[{token}],"marking_stamp":1,
+                "running":false,"running_stamp":0}}}}"#
             );
             assert_eq!(parse_line(&line), None, "{token}");
         }
-        let unnamed = r#"{"method":"landed","params":{"transition":"Sort","produced":[],"duration_ms":1.0,"marking_version":1,"running":false}}"#;
+        let unnamed = r#"{"method":"landed","params":{"transition":"Sort","produced":[],"duration_ms":1.0,"marking_stamp":1,
+        "running":false,"running_stamp":0}}"#;
         assert_eq!(parse_line(unnamed), None, "a landing that names no firing");
         let old = serde_json::json!({"transition": "Sort", "consumed": [["Receiving", "1"]],
-            "marking_version": 1});
+            "marking_stamp": 1});
         assert_eq!(
             read_notification("fired", old),
             Ok(None),
@@ -3969,11 +4700,11 @@ mod tests {
     #[test]
     fn a_python_state_with_a_free_detail_hints_and_fills_is_read() {
         let value = result(
-            r##"{"id":"3","result":{"protocol_version":3,"runtime":"python","net":"n",
-                "generation":1,"marking_version":0,"running":false,"extra":{"a":1},
+            r##"{"id":"3","result":{"protocol_version":4,"runtime":"python","net":"n",
+                "generation":1,"marking_stamp":0,"running":false,"running_stamp":0,"extra":{"a":1},
                 "topology":{"places":[{"name":"A","type_name":"Parcel","serializable":true,"shiny":true}],
                   "transitions":[{"name":"T","detail":{"function_name":"t","signature":"(p: Parcel) -> Parcel","docstring":null},
-                                  "inline":false, "waits_for_launch":false,"real_time_limit":300.0,"tries":1,"switched_off_when_failed":false,"auto_concurrency":1,
+                                  "runs":"thread", "waits_for_launch":false,"real_time_limit":300.0,"tries":1,"switched_off_when_failed":false,"auto_concurrency":1,
                                   "per_thread":1,"priority":0.0}],
                   "arcs":[{"name":"p","place":"A","transition":"T","direction":"in",
                            "does":"take"}],
@@ -3986,7 +4717,7 @@ mod tests {
                 "marking":{"places":{"A":{"count":1,"tokens":[{"id":"1","label":"P","fill":"#00ff00"}]}}},
                 "progress":{"counts":{"reserved":0, "launched":0,"landed":0,"failed":0},"last_landed":null,
                             "last_progress_at":null},
-                "abandoned":[],"capacity":{"threads":4,"in_use":[]},
+                "abandoned":[],"threads":{"limit":4,"in_use":[]},
                 "clock":{"kind":"real","now":"2026-12-08T10:00:00.000Z"}}}"##,
         );
         let state: State = decode("get_state", value).expect("the state reads");
@@ -4015,7 +4746,7 @@ mod tests {
         let mut twice = crate::remote::testing::transition("T");
         twice["auto_concurrency"] = json!(2);
         let mut state = full_state(json!([twice, crate::remote::testing::transition("U")]));
-        state["marking_version"] = json!(9);
+        state["marking_stamp"] = json!(9);
         state["transitions"] = json!({
             "T": {"switched_on": true, "enabled": true,
                   "reserved": [], "between_tries": [], "in_flight": [{"firing": 1, "launched_at": "2026-12-08T10:00:00.000Z", "tokens": []}],
@@ -4091,21 +4822,22 @@ mod tests {
         assert_eq!(read.transitions["T"].counts, counts(0, 0, 0));
     }
 
-    /// A transition says whether it runs inline and its real-time limit,
-    /// a net's state the firings whose functions were abandoned, each with
-    /// why and its launch, and a failure may be out of time and say its
-    /// function was abandoned; a state, a transition or an abandoned entry
-    /// that leaves them out is refused, naming the field, as each is
-    /// always sent.
+    /// A transition says how its transition function runs and its real-time
+    /// limit, a net's state the firings whose functions were abandoned,
+    /// each with why and its launch, and a failure may be out of time and
+    /// say its function was abandoned; a state, a transition or an
+    /// abandoned entry that leaves them out is refused, naming the field,
+    /// as each is always sent.
     #[test]
-    fn the_limit_inline_and_the_abandoned_functions_are_read() {
-        let transition = |name: &str, inline: bool, limit: f64| {
-            json!({"name": name, "inline": inline, "waits_for_launch": false, "real_time_limit": limit, "tries": 1, "switched_off_when_failed": false,
+    fn how_a_transition_function_runs_its_limit_and_the_abandoned_functions_are_read() {
+        let transition = |name: &str, runs: &str, limit: f64| {
+            json!({"name": name, "runs": runs, "waits_for_launch": false, "real_time_limit": limit, "tries": 1, "switched_off_when_failed": false,
                    "auto_concurrency": 1, "per_thread": 1, "priority": 0.0})
         };
         let mut state = full_state(json!([
-            transition("Dry", false, 0.05),
-            transition("Glaze", true, 300.0)
+            transition("Dry", "thread", 0.05),
+            transition("Glaze", "inline", 300.0),
+            transition("Ship", "async", 0.05)
         ]));
         state["abandoned"] = json!([{"firing": 3, "transition": "Dry", "kind": "timed_out",
                                      "launched_at": "2026-12-08T10:00:00.000Z"},
@@ -4117,9 +4849,16 @@ mod tests {
             .topology
             .transitions
             .iter()
-            .map(|t| (t.name.as_str(), t.inline, t.real_time_limit))
+            .map(|t| (t.name.as_str(), t.runs.as_str(), t.real_time_limit))
             .collect();
-        assert_eq!(told, [("Dry", false, 0.05), ("Glaze", true, 300.0)]);
+        assert_eq!(
+            told,
+            [
+                ("Dry", "thread", 0.05),
+                ("Glaze", "inline", 300.0),
+                ("Ship", "async", 0.05)
+            ]
+        );
         assert_eq!(
             read.abandoned,
             [
@@ -4141,7 +4880,7 @@ mod tests {
             "one of an earlier generation, by the same id"
         );
 
-        for field in ["inline", "real_time_limit"] {
+        for field in ["runs", "real_time_limit"] {
             let mut bare = state.clone();
             bare["topology"]["transitions"][1]
                 .as_object_mut()
@@ -4163,9 +4902,9 @@ mod tests {
 
         let failed = notification(
             r#"{"method":"failed","params":{"firing":3,"transition":"Dry","kind":"timed_out",
-                "error":"the firing ran past its real-time limit of 50ms",
+                "error":"firing 3 of transition 'Dry' ran out of its real_time_limit of 0.05 s: it ended late, and its result is refused",
                 "put_back":[{"arc":"pot","place":"Rack","id":"1"}],
-                "marking_version":5,"running":false}}"#,
+                "marking_stamp":5,"running":false,"running_stamp":0}}"#,
         );
         assert!(matches!(
             &failed,
@@ -4173,8 +4912,8 @@ mod tests {
         ));
         let abandoned = notification(
             r#"{"method":"failed","params":{"firing":3,"transition":"Dry","kind":"timed_out",
-                "error":"firing 3 of transition 'Dry' ran past its real_time_limit of 0.05 s",
-                "put_back":[],"abandoned":true,"marking_version":5,"running":false}}"#,
+                "error":"firing 3 of transition 'Dry' ran out of its real_time_limit of 0.05 s: its function, abandoned, has not returned, and no net launches beside it until it returns",
+                "put_back":[],"abandoned":true,"marking_stamp":5,"running":false,"running_stamp":0}}"#,
         );
         assert!(matches!(
             &abandoned,
@@ -4185,15 +4924,15 @@ mod tests {
         ));
     }
 
-    /// A transition says its auto-concurrency and how many of its bodies
+    /// A transition says its auto-concurrency and how many of its calls
     /// share a thread, and its state its enabling degree and whether it
     /// waits for a free token; a transition or a state that leaves one out
     /// is refused, naming it, as each is always sent.
     #[test]
     fn the_auto_concurrency_the_enabling_degree_and_the_waiting_are_read() {
-        let transition = |name: &str, firings: u64, bodies: u64| {
-            json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
-                   "auto_concurrency": firings, "per_thread": bodies, "priority": 0.0})
+        let transition = |name: &str, firings: u64, calls: u64| {
+            json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+                   "auto_concurrency": firings, "per_thread": calls, "priority": 0.0})
         };
         let mut state = full_state(json!([
             transition("Check the Front", 2, 10),
@@ -4268,7 +5007,7 @@ mod tests {
     fn the_declared_priority_the_firable_and_the_bindings_priority_are_read() {
         use crate::reader::PrioritySummary;
         let transition = |name: &str, priority: Value| {
-            json!({"name": name, "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+            json!({"name": name, "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
                    "auto_concurrency": 1, "per_thread": 1, "priority": priority})
         };
         let mut state = full_state(json!([
@@ -4340,33 +5079,91 @@ mod tests {
         }
     }
 
-    /// A state says the loaded net's capacity in threads, the cap and what
-    /// is in use by `per_thread`, and one without it is refused: the
-    /// protocol always sends it.
+    /// A state says the loaded net's thread limit and what is in use by
+    /// `per_thread`, as `threads`, and one without it is refused, the old
+    /// `capacity` in its place too: the protocol always sends it.
     #[test]
-    fn a_state_says_the_capacity_in_threads_and_one_without_it_is_refused() {
+    fn a_state_says_the_thread_limit_and_one_without_it_is_refused() {
         let mut state = crate::remote::testing::city(0);
-        state["capacity"] = json!({"threads": 4, "in_use": [[1, 2], [10, 3]]});
+        state["threads"] = json!({"limit": 4, "in_use": [[1, 2], [10, 3]]});
         let read: State = decode("get_state", state.clone()).expect("the state reads");
         assert_eq!(
-            read.capacity,
-            Capacity {
-                threads: 4,
+            read.threads,
+            ThreadLimit {
+                limit: 4,
                 in_use: vec![(1, 2), (10, 3)],
+                refused: false,
             }
         );
-        state.as_object_mut().unwrap().remove("capacity");
+        state.as_object_mut().unwrap().remove("threads");
+        let refused = decode::<State>("get_state", state.clone()).expect_err("refused");
+        assert!(refused.contains("`threads`"), "{refused}");
+        state["capacity"] = json!({"threads": 4, "in_use": [[1, 2], [10, 3]]});
+        let refused = decode::<State>("get_state", state.clone()).expect_err("refused");
+        assert!(refused.contains("`threads`"), "the old name: {refused}");
+        state["threads"] = json!({"threads": 4, "in_use": []});
         let refused = decode::<State>("get_state", state).expect_err("refused");
-        assert!(refused.contains("`capacity`"), "{refused}");
+        assert!(refused.contains("`limit`"), "the old inner name: {refused}");
+    }
+
+    /// `threads` says while the system refuses a thread, `refused: true`,
+    /// in a state and in an `enabled` that may carry nothing else; absent,
+    /// it does not. `false`, which the protocol never writes, is refused
+    /// naming the field, as both runners refuse it: the state is not read
+    /// and the line is skipped.
+    #[test]
+    fn threads_say_while_the_system_refuses_a_thread() {
+        let mut state = crate::remote::testing::city(0);
+        state["threads"] = json!({"limit": 2, "in_use": [[1, 1]], "refused": true});
+        let read: State = decode("get_state", state.clone()).expect("the state reads");
+        assert_eq!(
+            read.threads,
+            ThreadLimit {
+                limit: 2,
+                in_use: vec![(1, 1)],
+                refused: true,
+            }
+        );
+        state["threads"] = json!({"limit": 2, "in_use": [[1, 1]]});
+        let read: State = decode("get_state", state.clone()).expect("the state reads");
+        assert!(!read.threads.refused, "absent, it does not");
+        state["threads"]["refused"] = json!(false);
+        let refused = decode::<State>("get_state", state).expect_err("refused");
+        assert!(refused.contains("`refused`"), "{refused}");
+
+        let begins = notification(
+            r#"{"method":"enabled","params":{"transitions":{},
+                "threads":{"limit":2,"in_use":[[1,1]],"refused":true},
+                "marking_stamp":8,"running":false,"running_stamp":0}}"#,
+        );
+        assert_eq!(
+            begins,
+            Notification::Enabled {
+                transitions: BTreeMap::new(),
+                threads: Some(ThreadLimit {
+                    limit: 2,
+                    in_use: vec![(1, 1)],
+                    refused: true,
+                }),
+                marking_stamp: 8,
+                running: false,
+                running_stamp: 0,
+            },
+            "the refusal alone"
+        );
+        let line = r#"{"method":"enabled","params":{"transitions":{},
+            "threads":{"limit":2,"in_use":[],"refused":false},
+            "marking_stamp":9,"running":false,"running_stamp":0}}"#;
+        assert!(parse_line(line).is_none(), "skipped");
     }
 
     /// `enabled` tells, by name, each transition whose enabling degree,
     /// waiting, firable or waiting for a thread changed, and is enabled
     /// while either of the first two is said, firable or not; an entry that
     /// leaves one of the four out does not read, nor does the enabled set as
-    /// a list, as it was before, and the line is skipped. The capacity
-    /// comes when what is in use changed, and then the transitions may be
-    /// none.
+    /// a list, as it was before, and the line is skipped. The thread limit
+    /// comes, as `threads`, when what is in use changed, and then the
+    /// transitions may be none.
     #[test]
     fn enabled_tells_each_transition_that_changed_by_name() {
         let n = notification(
@@ -4377,7 +5174,7 @@ mod tests {
                            "waiting_for_thread":false},
                 "Inspect":{"enabling_degree":1,"waiting_for_free_token":false,"firable":true,
                            "waiting_for_thread":true}},
-                "marking_version":7,"running":false}}"#,
+                "marking_stamp":7,"running":false,"running_stamp":0}}"#,
         );
         let enabling =
             |enabling_degree, waiting_for_free_token, firable, waiting_for_thread| Enabling {
@@ -4398,28 +5195,31 @@ mod tests {
                     ("Dismiss".to_string(), enabling(0, true, true, false)),
                     ("Inspect".to_string(), enabling(1, false, true, true)),
                 ]),
-                capacity: None,
-                marking_version: 7,
+                threads: None,
+                marking_stamp: 7,
                 running: false,
+                running_stamp: 0,
             }
         );
-        let capacity = notification(
+        let threads = notification(
             r#"{"method":"enabled","params":{"transitions":{},
-                "capacity":{"threads":4,"in_use":[[1,2],[10,3]]},
-                "marking_version":8,"running":false}}"#,
+                "threads":{"limit":4,"in_use":[[1,2],[10,3]]},
+                "marking_stamp":8,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
-            capacity,
+            threads,
             Notification::Enabled {
                 transitions: BTreeMap::new(),
-                capacity: Some(Capacity {
-                    threads: 4,
+                threads: Some(ThreadLimit {
+                    limit: 4,
                     in_use: vec![(1, 2), (10, 3)],
+                    refused: false,
                 }),
-                marking_version: 8,
+                marking_stamp: 8,
                 running: false,
+                running_stamp: 0,
             },
-            "the capacity alone"
+            "the threads alone"
         );
         assert!(
             enabling(2, false, false, false).enabled(),
@@ -4434,11 +5234,12 @@ mod tests {
             "waiting for a thread is enabled"
         );
         assert!(!enabling(0, false, false, false).enabled());
-        assert_eq!(n.state_version(), None, "it moves no version");
+        assert_eq!(n.state_stamp(), None, "it moves no stamp");
         assert!(
             read_notification(
                 "enabled",
-                json!({"transitions": ["Check the Front"], "marking_version": 7, "running": false})
+                json!({"transitions": ["Check the Front"], "marking_stamp": 7,
+                       "running": false, "running_stamp": 0})
             )
             .is_err()
         );
@@ -4453,8 +5254,8 @@ mod tests {
             entry.as_object_mut().unwrap().remove(field);
             let refused = read_notification(
                 "enabled",
-                json!({"transitions": {"Dismiss": entry}, "marking_version": 7,
-                       "running": false}),
+                json!({"transitions": {"Dismiss": entry}, "marking_stamp": 7,
+                       "running": false, "running_stamp": 0}),
             )
             .expect_err("refused");
             assert!(refused.contains(&format!("`{field}`")), "{refused}");
@@ -4462,13 +5263,14 @@ mod tests {
     }
 
     /// `function_returned` names the firing whose abandoned function
-    /// returned, and is a state notification: it moves the version by one.
+    /// returned, and what went wrong as it ended, if anything did; it is a
+    /// state notification: it moves the marking stamp by one.
     #[test]
-    fn a_function_returned_is_read_and_moves_the_version() {
+    fn a_function_returned_is_read_and_moves_the_stamp() {
         assert!(Notification::METHODS.contains(&"function_returned"));
         let n = notification(
             r#"{"method":"function_returned","params":{"firing":3,"transition":"Dry",
-                "marking_version":6,"running":false}}"#,
+                "marking_stamp":6,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
             n,
@@ -4476,15 +5278,37 @@ mod tests {
                 firing: 3,
                 transition: "Dry".into(),
                 generation: None,
-                subnet_marking_versions: BTreeMap::new(),
-                outer_marking_version: None,
-                marking_version: 6,
+                error: None,
+                subnet_marking_stamps: BTreeMap::new(),
+                outer_marking_stamp: None,
+                marking_stamp: 6,
                 running: false,
+                running_stamp: 0,
+            }
+        );
+        // The Rust runner's line, word for word.
+        let failed = notification(
+            r#"{"method":"function_returned","params":{"firing":4,"transition":"Dry",
+                "generation":2,"error":"panicked: Cracked dish broke as it cooled",
+                "subnet_marking_stamps":{"Kiln":5},"marking_stamp":9,"running":false,"running_stamp":0}}"#,
+        );
+        assert_eq!(
+            failed,
+            Notification::FunctionReturned {
+                firing: 4,
+                transition: "Dry".into(),
+                generation: Some(2),
+                error: Some("panicked: Cracked dish broke as it cooled".into()),
+                subnet_marking_stamps: BTreeMap::from([("Kiln".to_string(), 5)]),
+                outer_marking_stamp: None,
+                marking_stamp: 9,
+                running: false,
+                running_stamp: 0,
             }
         );
         let earlier = notification(
             r#"{"method":"function_returned","params":{"firing":3,"transition":"Dry",
-                "generation":1,"marking_version":7,"running":false}}"#,
+                "generation":1,"marking_stamp":7,"running":false,"running_stamp":0}}"#,
         );
         assert!(
             matches!(
@@ -4496,39 +5320,38 @@ mod tests {
             ),
             "of an earlier generation: {earlier:?}"
         );
-        assert_eq!(n.state_version(), Some(6));
-        assert_eq!(n.said_version(), Some(6));
-        assert_eq!(n.running(), Some(false));
+        assert_eq!(n.state_stamp(), Some(6));
+        assert_eq!(n.running(), says(false));
         assert!(!n.fires(), "nothing fires");
-        assert_eq!((n.subnet_versions(), n.outer_version()), (None, None));
+        assert_eq!((n.subnet_stamps(), n.outer_stamp()), (None, None));
         // What an abandoned function kept at a port comes free at its
         // return, a change of the port for the net across (§12.7).
         let across = notification(
             r#"{"method":"function_returned","params":{"firing":3,"transition":"Dry",
-                "subnet_marking_versions":{"Rack":4},"outer_marking_version":9,
-                "marking_version":8,"running":false}}"#,
+                "subnet_marking_stamps":{"Rack":4},"outer_marking_stamp":9,
+                "marking_stamp":8,"running":false,"running_stamp":0}}"#,
         );
         assert_eq!(
-            across.subnet_versions(),
+            across.subnet_stamps(),
             Some(&BTreeMap::from([("Rack".to_string(), 4)]))
         );
-        assert_eq!(across.outer_version(), Some(9));
+        assert_eq!(across.outer_stamp(), Some(9));
     }
 
     /// `held` tells who holds a net a token carries and the room its holder
     /// reserved there, inside `nested`: a state notification of that net,
-    /// moving its version by one. `places` is absent when no room changed;
-    /// a line without `held_by` is refused, naming it.
+    /// moving its marking stamp by one. `places` is absent when no room
+    /// changed; a line without `held_by` is refused, naming it.
     #[test]
-    fn a_held_line_is_read_inside_nested_and_moves_the_held_nets_version() {
+    fn a_held_line_is_read_inside_nested_and_moves_the_held_nets_stamp() {
         assert!(Notification::METHODS.contains(&"held"));
         let n = notification(
             r#"{"method":"nested","params":{"path":[{"place":"Crates","token":"4","net":""}],
                 "nested_id":"7","event":{"method":"held","params":{
                 "held_by":[{"firing":9,"transition":"Pack","reserved":true}],
                 "places":[{"place":"Slots","coming":1}],
-                "marking_version":3,"running":false}},
-                "marking_version":12,"running":false}}"#,
+                "marking_stamp":3,"running":false,"running_stamp":0}},
+                "marking_stamp":12,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Nested { event, .. } = &n else {
             panic!("a nested line: {n:?}");
@@ -4542,22 +5365,23 @@ mod tests {
                     nested_id: None,
                     reserved: true,
                     between_tries: false,
+                    cancel_asked: false,
                 }],
                 places: vec![HeldPlace {
                     place: "Slots".into(),
                     coming: 1,
                 }],
-                marking_version: 3,
+                marking_stamp: 3,
                 running: false,
+                running_stamp: 0,
             }
         );
-        assert_eq!(event.state_version(), Some(3));
-        assert_eq!(event.said_version(), Some(3));
-        assert_eq!(event.running(), Some(false));
+        assert_eq!(event.state_stamp(), Some(3));
+        assert_eq!(event.running(), says(false));
         assert!(!event.fires());
         let let_go = read_notification(
             "held",
-            json!({"held_by": [], "marking_version": 4, "running": true}),
+            json!({"held_by": [], "marking_stamp": 4, "running": true, "running_stamp": 1}),
         )
         .expect("read")
         .expect("known");
@@ -4566,12 +5390,17 @@ mod tests {
             Notification::Held {
                 held_by: vec![],
                 places: vec![],
-                marking_version: 4,
+                marking_stamp: 4,
                 running: true,
+                running_stamp: 1,
             }
         );
-        let refused = read_notification("held", json!({"marking_version": 4, "running": true}))
-            .expect_err("refused");
+        let refused = read_notification(
+            "held",
+            json!({"marking_stamp": 4,
+                                                       "running": true, "running_stamp": 1}),
+        )
+        .expect_err("refused");
         assert!(refused.contains("`held_by`"), "{refused}");
     }
 
@@ -4593,7 +5422,7 @@ mod tests {
     #[test]
     fn an_unknown_notification_is_skipped() {
         assert_eq!(
-            parse_line(r#"{"method":"teleported","params":{"marking_version":3}}"#),
+            parse_line(r#"{"method":"teleported","params":{"marking_stamp":3}}"#),
             None
         );
     }
@@ -4614,7 +5443,7 @@ mod tests {
                 reason: "evicted".into()
             }
         );
-        assert_eq!((gap.state_version(), gap.running()), (None, None));
+        assert_eq!((gap.state_stamp(), gap.running()), (None, None));
         let gap = notification(r#"{"method":"stream_gap","params":{}}"#);
         assert_eq!(
             gap,
@@ -4679,7 +5508,7 @@ mod tests {
             ],
             "as set_filter carries them"
         );
-        assert_eq!((held.state_version(), held.running()), (None, None));
+        assert_eq!((held.state_stamp(), held.running()), (None, None));
         let none =
             notification(r#"{"method":"projection","params":{"net_id":"n-1","filters":[]}}"#);
         assert_eq!(none, Notification::Projection { filters: vec![] });
@@ -4694,15 +5523,16 @@ mod tests {
                 "nested_id":"3",
                 "event":{"method":"launched","params":{"firing":1,"transition":"Sit",
                          "launched_at":"2026-12-08T10:00:00.000Z","tokens":[{"arc":"guest","place":"Door","id":"1","does":"take"}],
-                         "marking_version":4,"running":false}},
-                "marking_version":42,"running":true}}"#,
+                         "marking_stamp":4,"running":false,"running_stamp":0}},
+                "marking_stamp":42,"running":true,"running_stamp":1}}"#,
         );
         let Notification::Nested {
             path,
             nested_id,
             event,
-            marking_version,
+            marking_stamp,
             running,
+            running_stamp,
         } = &n
         else {
             panic!("not nested: {n:?}");
@@ -4711,28 +5541,24 @@ mod tests {
             (&path[..], nested_id.as_str()),
             (&[PathStep::token("Depot", "17", "cabin")][..], "3")
         );
-        assert_eq!((*marking_version, *running), (42, true));
-        assert_eq!(
-            event.state_version(),
-            Some(4),
-            "the inner version is inside"
-        );
+        assert_eq!((*marking_stamp, *running, *running_stamp), (42, true, 1));
+        assert_eq!(event.state_stamp(), Some(4), "the inner stamp is inside");
         assert!(
             matches!(**event, Notification::Launched { ref transition, .. } if transition == "Sit")
         );
         assert_eq!(
-            n.state_version(),
+            n.state_stamp(),
             None,
             "not a state notification of the outer net"
         );
-        assert_eq!(n.running(), Some(true));
+        assert_eq!(n.running(), says(true));
 
         // One around a method this viewer does not know is skipped, quietly.
         assert_eq!(
             parse_line(
                 r#"{"method":"nested","params":{"path":[{"place":"p"}],"nested_id":"3",
-                    "event":{"method":"teleported","params":{}},"marking_version":1,
-                    "running":false}}"#
+                    "event":{"method":"teleported","params":{}},"marking_stamp":1,
+                    "running":false,"running_stamp":0}}"#
             ),
             None
         );
@@ -4741,8 +5567,8 @@ mod tests {
             parse_line(
                 r#"{"method":"nested","params":{"path":[{"place":"p"}],"nested_id":"3",
                     "event":{"method":"added","params":{"place":7,"id":"1","label":"x",
-                             "marking_version":1,"running":false}},
-                    "marking_version":1,"running":false}}"#
+                             "marking_stamp":1,"running":false,"running_stamp":0}},
+                    "marking_stamp":1,"running":false,"running_stamp":0}}"#
             ),
             None
         );
@@ -4752,7 +5578,7 @@ mod tests {
     fn nets_nested_places_and_an_inner_state_are_read() {
         let mut value = full_state(json!([]));
         value["net"] = json!("cabin");
-        value["marking_version"] = json!(2);
+        value["marking_stamp"] = json!(2);
         value["path"] = json!([{"place": "Depot", "token": "1", "net": "cabin"}]);
         value["nested_id"] = json!("3");
         value["template"] = json!("Cabin");
@@ -4765,7 +5591,7 @@ mod tests {
             {"id": "1", "label": "Bus", "nets": [
                 {"name": "cabin", "nested_id": "3",
                  "path": [{"place": "Depot", "token": "1", "net": "cabin"}],
-                 "template": "Cabin", "count": 2, "unknown": true}]},
+                 "template": "Cabin", "marking_stamp": 2, "count": 2, "unknown": true}]},
             {"id": "2", "label": "Tram"},
         ]}}});
         let state: State = decode("get_state", value).expect("it reads");
@@ -4792,6 +5618,7 @@ mod tests {
                 nested_id: "3".into(),
                 path: vec![PathStep::token("Depot", "1", "cabin")],
                 template: Some("Cabin".into()),
+                marking_stamp: 2,
                 count: 2,
             }]
         );
@@ -4809,8 +5636,8 @@ mod tests {
                     {"place":"#Lobby","token":"4","net":"","extra":1}],
                 "nested_id":"9",
                 "event":{"method":"added","params":{"place":"#Door/1","id":"2","label":"x",
-                         "marking_version":3,"running":false}},
-                "marking_version":7,"running":false}}"##,
+                         "marking_stamp":3,"running":false,"running_stamp":0}},
+                "marking_stamp":7,"running":false,"running_stamp":0}}"##,
         );
         let Notification::Nested { path, event, .. } = &n else {
             panic!("not nested: {n:?}");
@@ -4845,8 +5672,9 @@ mod tests {
             json!([{"place": "Depot", "token": 1, "net": "cabin"}]),
         ] {
             let page: PlaceTokens = serde_json::from_value(
-                json!({"place": "Door", "marking_version": 3, "count": 0, "offset": 0,
-                       "limit": 200, "tokens": [], "has_more": false, "path": bad,
+                json!({"place": "Door", "marking_stamp": 3, "count": 0, "offset": 0,
+                       "limit": 200, "tokens": [],
+                       "running": false, "running_stamp": 0, "has_more": false, "path": bad,
                        "nested_id": "3"}),
             )
             .expect("the page reads");
@@ -4868,7 +5696,7 @@ mod tests {
                              "keys":{"species":"Robin","legs":2,"weight":0.5,
                                      "wings":2.0,"eggs":18446744073709551615,"nest":null}},
                             {"arc":"kite","place":"Sky","id":"10","label":"Kite","fill":"#ff0000"}],
-                "duration_ms":1.0,"marking_version":4,"running":false}}"##,
+                "duration_ms":1.0,"marking_stamp":4,"running":false,"running_stamp":0}}"##,
         );
         let Notification::Landed { produced, .. } = n else {
             panic!("not landed");
@@ -4896,7 +5724,7 @@ mod tests {
 
         let n = notification(
             r#"{"method":"mutated","params":{"place":"Forest","id":"1",
-                "keys":{"class":"Bird","flies":true},"marking_version":5,"running":false}}"#,
+                "keys":{"class":"Bird","flies":true},"marking_stamp":5,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Mutated { keys, label, .. } = n else {
             panic!("not mutated");
@@ -4905,7 +5733,7 @@ mod tests {
         assert_eq!(keys.expect("keys")["flies"], KeyValue::Bool(true));
         let n = notification(
             r#"{"method":"added","params":{"place":"Forest","id":"1","label":"x","keys":[1],
-                "marking_version":6,"running":false}}"#,
+                "marking_stamp":6,"running":false,"running_stamp":0}}"#,
         );
         assert!(
             matches!(n, Notification::Added { keys: None, .. }),
@@ -4919,7 +5747,8 @@ mod tests {
     #[test]
     fn hidden_is_a_state_notification() {
         let n = notification(
-            r#"{"method":"hidden","params":{"kind":"added","place":"Forest","marking_version":7,"running":true}}"#,
+            r#"{"method":"hidden","params":{"kind":"added","place":"Forest","marking_stamp":7,
+            "running":true,"running_stamp":1}}"#,
         );
         assert_eq!(
             n,
@@ -4927,13 +5756,14 @@ mod tests {
                 kind: "added".into(),
                 place: "Forest".into(),
                 port: None,
-                subnet_marking_versions: BTreeMap::new(),
-                outer_marking_version: None,
-                marking_version: 7,
+                subnet_marking_stamps: BTreeMap::new(),
+                outer_marking_stamp: None,
+                marking_stamp: 7,
                 running: true,
+                running_stamp: 1,
             }
         );
-        assert_eq!((n.state_version(), n.running()), (Some(7), Some(true)));
+        assert_eq!((n.state_stamp(), n.running()), (Some(7), says(true)));
     }
 
     /// Every shape of filter protocol §13.2 gives reads, as the runners
@@ -5189,6 +6019,46 @@ mod tests {
                 serde_json::from_value::<Topology>(topology).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    /// A transition's placement function reads by its name alone (protocol
+    /// §5.1); one of `null`, or none, is none. One that is not an object,
+    /// has no string `function` or names it by the empty string, or has
+    /// any member beside it, even `null`, refuses the topology, as it does
+    /// in the runners.
+    #[test]
+    fn a_transition_carries_its_placement_function_by_its_name_alone() {
+        let read = |placement: Option<Value>| {
+            let mut line_up = crate::remote::testing::transition("Line Up");
+            if let Some(placement) = placement {
+                line_up["placement_function"] = placement;
+            }
+            serde_json::from_value::<Topology>(full_topology(
+                json!([]),
+                json!([line_up]),
+                json!([]),
+            ))
+            .map(|topology| topology.transitions[0].placement_function.clone())
+        };
+        assert_eq!(
+            read(Some(json!({"function": "soup_salad_soup"}))).expect("it reads"),
+            Some("soup_salad_soup".to_string())
+        );
+        assert_eq!(read(Some(Value::Null)).expect("it reads"), None);
+        assert_eq!(read(None).expect("it reads"), None);
+        for bad in [
+            json!("soup_salad_soup"),
+            json!(["soup_salad_soup"]),
+            json!({}),
+            json!({"name": "soup_salad_soup"}),
+            json!({"function": 3}),
+            json!({"function": null}),
+            json!({"function": ""}),
+            json!({"function": "soup_salad_soup", "arcs": ["soups_out", "salad_out"]}),
+            json!({"function": "soup_salad_soup", "arcs": null}),
+        ] {
+            assert!(read(Some(bad.clone())).is_err(), "{bad}");
         }
     }
 
@@ -5644,14 +6514,14 @@ mod tests {
     }
 
     /// Protocol §5.1: an input arc on a place of nets may carry `reaches`,
-    /// the places of its tokens' nets its body changes, each an object with
-    /// its `place` and, where it declares them, `count` or `at_least` and
-    /// `at_most`, and `passes_on`, in the order written; a field this
-    /// version does not know is passed over. Absent, there are none. An
-    /// entry that is no object with a `place`, a list of names as an older
-    /// runner sent it among them, refuses the topology, and so does
-    /// `reaches` that is no list, and an entry whose number is in no form of
-    /// its own.
+    /// the places of its tokens' nets its transition function changes, each
+    /// an object with its `place` and, where it declares them, `count` or
+    /// `at_least` and `at_most`, and `passes_on`, in the order written; a
+    /// field this version does not know is passed over. Absent, there are
+    /// none. An entry that is no object with a `place`, a list of names as
+    /// an older runner sent it among them, refuses the topology, and so
+    /// does `reaches` that is no list, and an entry whose number is in no
+    /// form of its own.
     #[test]
     fn an_arc_reads_the_places_it_reaches_and_refuses_an_entry_that_is_no_object() {
         let topology = reaching_topology;
@@ -5713,16 +6583,16 @@ mod tests {
         }
     }
 
-    /// Protocol §5.1, §12.7: a reach entry carries what its body removes
-    /// there where it states it, `removes`, a number of 1 or more, or
-    /// `removes_at_least` and `removes_at_most`, a number of 1 or more or
-    /// `"any"`, beside what it puts, as the conformance nets `trays` and
-    /// `transit` send them. A removal in no form of its own refuses the
-    /// topology, as both runners refuse it, and so does a most of 0 for what
-    /// is put, which the protocol no longer sends: an entry whose body puts
-    /// none there states a removal alone.
+    /// Protocol §5.1, §12.7: a reach entry carries what the transition
+    /// function removes there where it states it, `removes`, a number of 1
+    /// or more, or `removes_at_least` and `removes_at_most`, a number of 1
+    /// or more or `"any"`, beside what it puts, as the conformance nets
+    /// `trays` and `transit` send them. A removal in no form of its own
+    /// refuses the topology, as both runners refuse it, and so does a most
+    /// of 0 for what is put, which the protocol no longer sends: an entry
+    /// that puts none there states a removal alone.
     #[test]
-    fn a_reach_entry_reads_what_its_body_removes_and_refuses_a_most_of_0_for_what_it_puts() {
+    fn a_reach_entry_reads_what_its_function_removes_and_refuses_a_most_of_0_for_what_it_puts() {
         let read = reaching_topology(Some(json!([
             {"place": "Shots Out", "removes_at_least": 1, "removes_at_most": "any"},
             {"place": "Orders In", "count": {"as_many_as": "change"}, "passes_on": "change",
@@ -5945,7 +6815,7 @@ mod tests {
         let marking: Marking = serde_json::from_value(json!({"places": {
             "Crane": {"count": 5, "out": 1, "coming": 2, "tokens": []},
             "Inbox": {"count": 1, "tokens": []},
-            "Garage": {"subnet": {"nested_id": "2", "path": [], "count": 1},
+            "Garage": {"subnet": {"nested_id": "2", "path": [], "marking_stamp": 0, "count": 1},
                        "ports": {"Bay": {"count": 1, "out": 0, "coming": 1, "tokens": []}}},
         }}))
         .expect("the marking reads");
@@ -5986,11 +6856,11 @@ mod tests {
     /// each shaped as one in flight with the tries made and when the next
     /// is due, both required, and a firing in flight past its first try
     /// says its try; a holder says it is between tries; and `try_failed`
-    /// and `try_launched` are state notifications that move the version and
-    /// are firings, `abandoned` absent read as false.
+    /// and `try_launched` are state notifications that move the marking stamp
+    /// and are firings, `abandoned` absent read as false.
     #[test]
     fn tries_firings_between_tries_and_the_notifications_of_a_try_are_read() {
-        let polish = json!({"name": "Polish", "inline": true, "waits_for_launch": false,
+        let polish = json!({"name": "Polish", "runs": "inline", "waits_for_launch": false,
                             "real_time_limit": 300.0, "auto_concurrency": 1, "per_thread": 1,
                             "priority": 0.0, "tries": 2, "switched_off_when_failed": true,
                             "wait_between_tries": {"function": "doubling", "length": 1.0}});
@@ -6047,8 +6917,9 @@ mod tests {
 
         let failed = notification(
             r#"{"method":"try_failed","params":{"firing":1,"transition":"Polish","try_number":1,
-                "kind":"body","error":"Bowl needs another coat",
-                "next_try_at":"2026-12-14T08:00:01.000Z","marking_version":5,"running":false}}"#,
+                "kind":"transition_function","error":"Bowl needs another coat",
+                "next_try_at":"2026-12-14T08:00:01.000Z","marking_stamp":5,
+                "running":false,"running_stamp":0}}"#,
         );
         assert!(matches!(
             &failed,
@@ -6061,19 +6932,20 @@ mod tests {
         ));
         let launched = notification(
             r#"{"method":"try_launched","params":{"firing":1,"transition":"Polish","try_number":2,
-                "launched_at":"2026-12-14T08:00:01.000Z","marking_version":6,"running":true}}"#,
+                "launched_at":"2026-12-14T08:00:01.000Z","marking_stamp":6,
+                "running":true,"running_stamp":1}}"#,
         );
         assert!(matches!(
             &launched,
             Notification::TryLaunched { try_number: 2, .. }
         ));
         assert_eq!(
-            (failed.state_version(), launched.state_version()),
+            (failed.state_stamp(), launched.state_stamp()),
             (Some(5), Some(6))
         );
         assert_eq!(
             (failed.running(), launched.running()),
-            (Some(false), Some(true))
+            (says(false), says(true))
         );
         assert!(failed.fires() && launched.fires());
     }
@@ -6206,17 +7078,17 @@ mod tests {
                 told(
                     r#"{"method":"reserved","params":{"firing":1,"transition":"Throw",
                         "reserved_at":"2026-12-14T08:00:00.000Z","tokens":[],"times":2,
-                        "marking_version":2,"running":false}}"#
+                        "marking_stamp":2,"running":false,"running_stamp":0}}"#
                 ),
                 told(
                     r#"{"method":"launched","params":{"firing":1,"transition":"Throw",
-                        "launched_at":"2026-12-14T08:00:00.000Z","marking_version":3,
-                        "running":false}}"#
+                        "launched_at":"2026-12-14T08:00:00.000Z","marking_stamp":3,
+                        "running":false,"running_stamp":0}}"#
                 ),
                 told(
                     r#"{"method":"launched","params":{"firing":2,"transition":"Throw",
                         "launched_at":"2026-12-14T08:00:00.000Z","tokens":[],"times":3,
-                        "marking_version":4,"running":false}}"#
+                        "marking_stamp":4,"running":false,"running_stamp":0}}"#
                 ),
             ],
             [Some(2), None, Some(3)]
@@ -6303,7 +7175,7 @@ mod tests {
 
         let told = |method: &str, at: &str, extra: Value| {
             let mut params = json!({"firing": 5, "transition": "Lift", at: "2026-12-08T10:00:00.000Z",
-                                    "tokens": [], "marking_version": 3, "running": false});
+                                    "tokens": [], "marking_stamp": 3, "running": false, "running_stamp": 0});
             if let (Some(params), Value::Object(extra)) = (params.as_object_mut(), extra) {
                 params.extend(extra);
             }
@@ -6391,7 +7263,7 @@ mod tests {
                                        "port": "Bay"}},
                 "Sort": {"enabling_degree": 1, "waiting_for_free_token": false,
                          "firable": true, "waiting_for_thread": false},
-            }, "marking_version": 3, "running": false}})
+            }, "marking_stamp": 3, "running": false, "running_stamp": 0}})
             .to_string(),
         ) else {
             panic!("an enabled");
@@ -6424,14 +7296,14 @@ mod tests {
     }
 
     /// Protocol §12.7: a port is named by its pair, `port` beside `place`
-    /// wherever a place is named; and the two version fields.
+    /// wherever a place is named; and the two marking stamp fields.
     #[test]
     fn a_port_is_read_by_its_pair_wherever_a_place_is_named() {
         let n = notification(
             r#"{"method":"launched","params":{"firing":3,"transition":"Climb",
                 "launched_at":"2026-12-08T10:00:00.000Z","tokens":[{"arc":"hero","place":"Level 1","port":"Exit Hall","id":"4","does":"take"}],
-                "subnet_marking_versions":{"Level 1":8},
-                "marking_version":5,"running":false}}"#,
+                "subnet_marking_stamps":{"Level 1":8},
+                "marking_stamp":5,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Launched {
             tokens: Some(tokens),
@@ -6445,22 +7317,22 @@ mod tests {
             r#"{"method":"landed","params":{"firing":3,"transition":"Climb",
                 "produced":[{"arc":"hero","place":"Level 2","port":"Lobby","id":"1",
                              "label":"{\"name\":\"Ada\",\"xp\":1,\"fought\":false}"}],
-                "subnet_marking_versions":{"Level 1":8,"Level 2":1},
-                "duration_ms":1.0,"marking_version":6,"running":false}}"#,
+                "subnet_marking_stamps":{"Level 1":8,"Level 2":1},
+                "duration_ms":1.0,"marking_stamp":6,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Landed { produced, .. } = &n else {
             panic!("not landed: {n:?}");
         };
         assert_eq!(produced[0].place, PlaceName::port("Level 2", "Lobby"));
-        let versions = n.subnet_versions().expect("both levels moved");
-        assert_eq!((versions["Level 1"], versions["Level 2"]), (8, 1));
-        assert_eq!((n.outer_version(), n.state_version()), (None, Some(6)));
+        let stamps = n.subnet_stamps().expect("both levels moved");
+        assert_eq!((stamps["Level 1"], stamps["Level 2"]), (8, 1));
+        assert_eq!((n.outer_stamp(), n.state_stamp()), (None, Some(6)));
         // A pair and a name side by side.
         let n = notification(
-            r#"{"method":"failed","params":{"firing":4,"transition":"Leave","kind":"body",
+            r#"{"method":"failed","params":{"firing":4,"transition":"Leave","kind":"transition_function",
                 "error":"lost","put_back":[{"arc":"hero","place":"Level 2","port":"Exit Hall","id":"3"},
                                            {"arc":"map","place":"Maps","id":"2"}],
-                "subnet_marking_versions":{"Level 2":9},"marking_version":7,"running":false}}"#,
+                "subnet_marking_stamps":{"Level 2":9},"marking_stamp":7,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Failed { put_back, .. } = &n else {
             panic!("not failed: {n:?}");
@@ -6472,15 +7344,15 @@ mod tests {
             r#"{"method":"nested","params":{"path":[{"place":"Level 1"}],"nested_id":"5",
                 "event":{"method":"launched","params":{"firing":1,"transition":"Walk In",
                          "launched_at":"2026-12-08T10:00:00.000Z","tokens":[{"arc":"guest","place":"Lobby","id":"4","does":"take"}],
-                         "outer_marking_version":45,
-                         "marking_version":9,"running":false}},
-                "marking_version":45,"running":false}}"#,
+                         "outer_marking_stamp":45,
+                         "marking_stamp":9,"running":false,"running_stamp":0}},
+                "marking_stamp":45,"running":false,"running_stamp":0}}"#,
         );
         let Notification::Nested { event, .. } = &n else {
             panic!("not nested: {n:?}");
         };
         assert_eq!(
-            (event.outer_version(), event.subnet_versions()),
+            (event.outer_stamp(), event.subnet_stamps()),
             (Some(45), None)
         );
         assert!(event.fires());
@@ -6488,7 +7360,7 @@ mod tests {
         let n = notification(
             r#"{"method":"added","params":{"place":"Level 1","port":"Lobby","id":"5",
                 "label":"{\"name\":\"Bram\",\"xp\":0,\"fought\":false}",
-                "subnet_marking_versions":{"Level 1":9},"marking_version":8,"running":false}}"#,
+                "subnet_marking_stamps":{"Level 1":9},"marking_stamp":8,"running":false,"running_stamp":0}}"#,
         );
         assert!(
             matches!(&n, Notification::Added { place, port: Some(port), .. }
@@ -6498,7 +7370,8 @@ mod tests {
         // read.
         for bad in [r#"{"place":"Level 1"}"#, r#""Level 1","port":7"#, "7"] {
             let line = format!(
-                r#"{{"method":"launched","params":{{"firing":1,"transition":"T","launched_at":"2026-12-08T10:00:00.000Z","tokens":[{{"arc":"a","place":{bad},"id":"1","does":"take"}}],"marking_version":1,"running":false}}}}"#
+                r#"{{"method":"launched","params":{{"firing":1,"transition":"T","launched_at":"2026-12-08T10:00:00.000Z","tokens":[{{"arc":"a","place":{bad},"id":"1","does":"take"}}],"marking_stamp":1,
+                "running":false,"running_stamp":0}}}}"#
             );
             assert_eq!(parse_line(&line), None, "{bad}");
         }
@@ -6516,7 +7389,7 @@ mod tests {
         state["transitions"] = json!({"Enter": crate::remote::testing::transition_state(1)});
         state["marking"] = json!({"places": {"Level 1": {
             "subnet": {"nested_id": "5", "path": [{"place": "Level 1"}],
-                       "template": "Level", "count": 2},
+                       "template": "Level", "marking_stamp": 7, "count": 2},
             "ports": {
                 "Lobby": {"count": 1, "tokens": [{"id": "3",
                     "label": r#"{"name":"Bram","xp":0,"fought":false}"#}]},
@@ -6555,6 +7428,83 @@ mod tests {
         };
         assert_eq!(id, "2");
         assert_eq!(error.to_string(), "unknown_net: no such net");
+    }
+
+    /// A key that failed is named by the same object in an answer's error
+    /// and in a stop (protocol §13.1): read by its fields, in a net inside
+    /// too; and one that lacks it, or one of its names, is refused naming
+    /// what is missing, the answer keeping what it said.
+    #[test]
+    fn a_failed_key_is_read_from_an_answer_and_a_stop_and_one_unnamed_is_refused() {
+        let whole = json!({"key": "crates", "place": "Bays", "token": "3",
+                           "path": [{"place": "Yards", "token": "1", "net": ""}],
+                           "nested_id": "7"});
+        let expected = KeyFailure {
+            key: "crates".into(),
+            place: "Bays".into(),
+            token: "3".into(),
+            path: Some(vec![PathStep::token("Yards", "1", "")]),
+            nested_id: Some("7".into()),
+        };
+        let answered = |data: Option<&Value>| {
+            let mut error = json!({"code": "key_failed", "message": "no crates to count"});
+            if let Some(data) = data {
+                error["data"] = data.clone();
+            }
+            match parse_line(&json!({"id": "2", "error": error}).to_string()) {
+                Some(Line::Response {
+                    outcome: Err(error),
+                    ..
+                }) => error,
+                other => panic!("not an error: {other:?}"),
+            }
+        };
+        let stopped = |data: Option<&Value>| {
+            let mut params = json!({"reason": "key_failed", "error_type": "KeyRefused",
+                                    "message": "no crates to count", "marking_stamp": 5,
+                                    "running": false, "running_stamp": 2});
+            if let Some(data) = data {
+                params["data"] = data.clone();
+            }
+            read_notification("execution_stopped", params)
+        };
+        let error = answered(Some(&whole));
+        assert_eq!(error.key().as_ref(), Some(&expected));
+        assert_eq!(error.data.as_ref(), Some(&whole), "kept as it came");
+        assert!(matches!(
+            stopped(Some(&whole)),
+            Ok(Some(Notification::ExecutionStopped { data: Some(data), .. })) if data == expected
+        ));
+        let mut here = whole.clone();
+        for field in ["path", "nested_id"] {
+            here.as_object_mut().expect("an object").remove(field);
+        }
+        assert!(answered(Some(&here)).key().is_some(), "the loaded net's");
+
+        let mut lacking: Vec<(Option<Value>, &str)> =
+            vec![(None, "`data`"), (Some(Value::Null), "`data`")];
+        for field in ["key", "place", "token"] {
+            let mut bare = whole.clone();
+            bare.as_object_mut().expect("an object").remove(field);
+            lacking.push((Some(bare), field));
+        }
+        for (data, named) in lacking {
+            let error = answered(data.as_ref());
+            assert_eq!(error.code, "internal", "{named}");
+            for said in [named, "key_failed: no crates to count"] {
+                assert!(error.message.contains(said), "{said}: {error}");
+            }
+            let refused = stopped(data.as_ref()).expect_err("refused");
+            assert!(refused.contains(named), "{refused}");
+        }
+        // Any other error's `data` is kept, and any other stop needs none.
+        let line = json!({"id": "2", "error": {"code": "overtaken", "message": "late",
+                                               "data": {"last_applied": 6}}});
+        assert!(matches!(
+            parse_line(&line.to_string()),
+            Some(Line::Response { outcome: Err(error), .. })
+                if error.data == Some(json!({"last_applied": 6})) && error.key().is_none()
+        ));
     }
 
     #[test]
@@ -6630,11 +7580,14 @@ mod tests {
             "absent when the net declares none"
         );
 
-        let pressed: PressResult =
-            serde_json::from_value(json!({"status": "pressed", "marking_version": 9})).unwrap();
+        let pressed: PressResult = serde_json::from_value(
+            json!({"status": "pressed", "marking_stamp": 9, "running": false, "running_stamp": 0}),
+        )
+        .unwrap();
         assert_eq!((pressed.status.as_str(), pressed.reason), ("pressed", None));
         let nothing: PressResult = serde_json::from_value(
-            json!({"status": "nothing", "reason": "Change is not enabled", "marking_version": 9}),
+            json!({"status": "nothing", "reason": "Change is not enabled", "marking_stamp": 9,
+                   "running": false, "running_stamp": 0}),
         )
         .unwrap();
         assert_eq!(nothing.reason.as_deref(), Some("Change is not enabled"));
@@ -6647,7 +7600,7 @@ mod tests {
     fn an_answer_lists_the_firings_it_reserved() {
         let reserved = json!({"firing": 4, "transition": "Approve"});
         let only_reserved = json!({"firings": [], "reserved": [reserved],
-                                   "marking_version": 3, "running": false});
+                                   "marking_stamp": 3, "running": false, "running_stamp": 0});
         for method in ["fire", "step"] {
             let answer: FireResult =
                 decode(method, only_reserved.clone()).expect("an answer that reserved");
@@ -6668,7 +7621,7 @@ mod tests {
         }
         let none: FireResult = decode(
             "fire",
-            json!({"firings": [], "marking_version": 3, "running": false}),
+            json!({"firings": [], "marking_stamp": 3, "running": false, "running_stamp": 0}),
         )
         .expect("an answer that reserved nothing");
         assert!(none.reserved.is_empty());
@@ -6676,7 +7629,8 @@ mod tests {
         let pressed: PressResult = decode(
             "press",
             json!({"status": "pressed", "firings": [], "reserved": [reserved],
-                   "marking_version": 3}),
+                   "running": false, "running_stamp": 0,
+                   "marking_stamp": 3}),
         )
         .expect("a press that reserved");
         assert_eq!(pressed.status, "pressed");
@@ -6697,7 +7651,7 @@ mod tests {
     #[test]
     fn a_message_that_lacks_a_field_the_protocol_always_sends_is_refused_naming_it() {
         let mut whole = full_state(json!([
-            {"name": "Ship", "inline": false, "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
+            {"name": "Ship", "runs": "thread", "waits_for_launch": false, "real_time_limit": 300.0, "tries": 1, "switched_off_when_failed": false,
              "auto_concurrency": 1, "per_thread": 1, "priority": 0.0}
         ]));
         whole["topology"]["places"] = json!([
@@ -6727,7 +7681,7 @@ mod tests {
             "Dock": {"count": 1, "tokens": [{"id": "1", "label": "Crate(1)"}]},
             "Shelf": {"count": 0, "tokens": []},
             "Yard": {"count": 0, "tokens": []},
-            "Hold": {"subnet": {"nested_id": "7", "path": [], "count": 0},
+            "Hold": {"subnet": {"nested_id": "7", "path": [], "marking_stamp": 0, "count": 0},
                      "ports": {"Bay": {"count": 0, "tokens": []}}},
         }});
         decode::<State>("get_state", whole.clone()).expect("the whole state reads");
@@ -6745,8 +7699,9 @@ mod tests {
             ("", "runtime"),
             ("", "net"),
             ("", "generation"),
-            ("", "marking_version"),
+            ("", "marking_stamp"),
             ("", "running"),
+            ("", "running_stamp"),
             ("", "topology"),
             ("", "transitions"),
             ("", "marking"),
@@ -6762,7 +7717,7 @@ mod tests {
             ("/topology/places/3", "ports"),
             ("/topology/places/3", "stepping"),
             ("/topology/places/3/ports/0", "serializable"),
-            ("/topology/transitions/0", "inline"),
+            ("/topology/transitions/0", "runs"),
             ("/topology/transitions/0", "real_time_limit"),
             ("/topology/transitions/0", "auto_concurrency"),
             ("/topology/transitions/0", "per_thread"),
@@ -6788,6 +7743,7 @@ mod tests {
             ("/marking/places/Hold", "ports"),
             ("/marking/places/Hold/subnet", "nested_id"),
             ("/marking/places/Hold/subnet", "path"),
+            ("/marking/places/Hold/subnet", "marking_stamp"),
             ("/marking/places/Hold/subnet", "count"),
             ("/marking/places/Hold/ports/Bay", "tokens"),
             ("/progress", "counts"),
@@ -6824,7 +7780,7 @@ mod tests {
             ),
             (
                 "try_failed",
-                json!({"firing": 1, "transition": "Ship", "try_number": 1, "kind": "body",
+                json!({"firing": 1, "transition": "Ship", "try_number": 1, "kind": "transition_function",
                        "error": "no", "next_try_at": "2026-12-08T10:00:01.000Z"}),
             ),
             (
@@ -6863,8 +7819,9 @@ mod tests {
         ];
         for (method, params) in notifications {
             let mut whole = params;
-            whole["marking_version"] = json!(5);
+            whole["marking_stamp"] = json!(5);
             whole["running"] = json!(false);
+            whole["running_stamp"] = json!(0);
             assert!(
                 matches!(read_notification(method, whole.clone()), Ok(Some(_))),
                 "{method} reads whole"
@@ -6893,19 +7850,19 @@ mod tests {
         }
         let produced = json!({"firing": 1, "transition": "Ship", "duration_ms": 0.5,
                               "produced": [{"arc": "out", "place": "Dock", "id": "3"}],
-                              "marking_version": 5, "running": false});
+                              "marking_stamp": 5, "running": false, "running_stamp": 0});
         let refused = read_notification("landed", produced).expect_err("a produced token's label");
         assert!(refused.contains("`label`"), "{refused}");
         let nested = |event: Value| {
             json!({"path": [], "nested_id": "7", "event": event,
-                   "marking_version": 5, "running": false})
+                   "marking_stamp": 5, "running": false, "running_stamp": 0})
         };
         let inner = json!({"method": "removed",
-                           "params": {"place": "Bay", "id": "1", "running": false}});
-        let refused = read_notification("nested", nested(inner)).expect_err("inner version");
-        assert!(refused.contains("`marking_version`"), "{refused}");
+                           "params": {"place": "Bay", "id": "1", "running": false, "running_stamp": 0}});
+        let refused = read_notification("nested", nested(inner)).expect_err("inner stamp");
+        assert!(refused.contains("`marking_stamp`"), "{refused}");
         let mut wrapper = nested(json!({"method": "removed", "params": {
-            "place": "Bay", "id": "1", "marking_version": 2, "running": false}}));
+            "place": "Bay", "id": "1", "marking_stamp": 2, "running": false, "running_stamp": 0}}));
         assert!(matches!(
             read_notification("nested", wrapper.clone()),
             Ok(Some(_))
@@ -6917,15 +7874,15 @@ mod tests {
         // An answer whose own fields say a field is sent.
         let answer = |method: &str, answer: Value| decode::<Value>(method, answer);
         let launched = |firing: Value| {
-            json!({"firings": [firing], "marking_version": 5,
-                                              "running": false})
+            json!({"firings": [firing], "marking_stamp": 5,
+                                              "running": false, "running_stamp": 0})
         };
         for method in ["fire", "step"] {
             let landed = launched(json!({"firing": 1, "transition": "T", "status": "landed"}));
             assert!(answer(method, landed).is_err_and(|e| e.contains("`produced`")));
             for (field, other) in [("kind", "error"), ("error", "kind")] {
                 let mut failed = json!({"firing": 1, "transition": "T", "status": "failed"});
-                failed[other] = json!("body");
+                failed[other] = json!("transition_function");
                 assert!(
                     answer(method, launched(failed))
                         .is_err_and(|e| e.contains(&format!("`{field}`")))
@@ -6933,33 +7890,60 @@ mod tests {
             }
             let in_flight = launched(json!({"firing": 1, "transition": "T"}));
             assert!(answer(method, in_flight).is_ok(), "in flight, no end");
-            let none = json!({"firings": [], "marking_version": 5, "running": false});
+            let none =
+                json!({"firings": [], "marking_stamp": 5, "running": false, "running_stamp": 0});
             assert!(answer(method, none).is_ok(), "nothing launched");
         }
-        let press = json!({"status": "nothing", "marking_version": 5});
+        let press =
+            json!({"status": "nothing", "marking_stamp": 5, "running": false, "running_stamp": 0});
         assert!(answer("press", press).is_err_and(|e| e.contains("`reason`")));
-        let pressed = json!({"status": "pressed", "marking_version": 5});
+        let pressed = json!({"status": "pressed", "marking_stamp": 5,
+                             "running": false, "running_stamp": 0});
         assert!(answer("press", pressed).is_ok());
-        let fired = json!({"status": "pressed", "marking_version": 5,
+        let fired = json!({"status": "pressed", "marking_stamp": 5,
+                           "running": false, "running_stamp": 0,
                            "firings": [{"firing": 2, "transition": "T", "status": "landed"}]});
         assert!(answer("press", fired).is_err_and(|e| e.contains("`produced`")));
         let token = |kind: &str| {
-            json!({"id": "1", "place": "Dock", "type_name": "Crate",
-                                        "kind": kind})
+            json!({"id": "1", "place": "Dock", "type_name": "Crate", "kind": kind,
+                   "running": false, "running_stamp": 0})
         };
         assert!(answer("get_token", token("json")).is_err_and(|e| e.contains("`value`")));
         assert!(answer("get_token", token("text")).is_err_and(|e| e.contains("`text`")));
-        let describe = json!({"protocol_version": 3, "runtime": "rust", "nets": []});
+        let describe = json!({"protocol_version": 4, "runtime": "rust", "nets": []});
         assert!(
             decode::<Describe>("describe", describe)
                 .is_err_and(|e| e.contains("`runtime_version`"))
         );
-        let tokens = json!({"place": "Dock", "marking_version": 5, "count": 1, "offset": 0,
-                            "limit": 200, "tokens": []});
+        let tokens = json!({"place": "Dock", "marking_stamp": 5, "count": 1, "offset": 0,
+                            "limit": 200, "tokens": [], "running": false, "running_stamp": 0});
         assert!(
             decode::<PlaceTokens>("get_place_tokens", tokens)
                 .is_err_and(|e| e.contains("`has_more`"))
         );
+
+        // Every answer says whether the net runs and how often that has
+        // changed, but `describe`'s.
+        let says = json!({"running": false, "running_stamp": 0});
+        for method in [
+            "load",
+            "get_token",
+            "query",
+            "distinct",
+            "press",
+            "launch",
+            "start",
+        ] {
+            for field in ["running", "running_stamp"] {
+                let mut bare = says.clone();
+                bare.as_object_mut().expect("an answer").remove(field);
+                let refused = answer(method, bare).expect_err(&format!("{method} {field}"));
+                assert!(
+                    refused.contains(&format!("`{field}`")),
+                    "{method}: {refused}"
+                );
+            }
+        }
 
         // A response with neither `result` nor `error`, and an error
         // without its `code`, are errors naming what they lack.
@@ -6979,6 +7963,37 @@ mod tests {
             panic!("an error");
         };
         assert!(error.message.contains("`code`"), "{error}");
+    }
+
+    /// A runner that names a net's marking stamp its version, as protocol
+    /// version 4 did before the release, says `protocol_version: 4` too: its
+    /// lines are refused, naming the field they lack. The stamps of the nets
+    /// across a port are read by their names now.
+    #[test]
+    fn a_line_with_the_earlier_name_of_the_marking_stamp_is_refused_naming_the_stamp() {
+        let removed = json!({"place": "Dock", "id": "2", "marking_version": 5,
+                             "running": false, "running_stamp": 0});
+        let refused = read_notification("removed", removed).expect_err("the earlier name");
+        assert!(refused.contains("`marking_stamp`"), "{refused}");
+        let mut state = full_state(json!([]));
+        let fields = state.as_object_mut().expect("a state");
+        let stamp = fields.remove("marking_stamp").expect("a stamp");
+        fields.insert("marking_version".to_string(), stamp);
+        let refused = decode::<State>("get_state", state).expect_err("the earlier name");
+        assert!(refused.contains("`marking_stamp`"), "{refused}");
+        let answer = json!({"firings": [], "marking_version": 5, "running": false,
+                            "running_stamp": 0});
+        let refused = decode::<FireResult>("fire", answer).expect_err("the earlier name");
+        assert!(refused.contains("`marking_stamp`"), "{refused}");
+
+        let across = json!({"place": "Hold", "port": "Bay", "id": "1", "marking_stamp": 5,
+                            "subnet_marking_stamps": {"Hold": 3}, "outer_marking_stamp": 9,
+                            "running": false, "running_stamp": 0});
+        let read = read_notification("removed", across)
+            .expect("it reads")
+            .expect("known");
+        assert_eq!(read.subnet_stamps().map(|stamps| stamps["Hold"]), Some(3));
+        assert_eq!(read.outer_stamp(), Some(9));
     }
 
     /// A topology carries its `tie_break`, always, as a word kept as it
@@ -7005,7 +8020,9 @@ mod tests {
 
     /// A2. A transition's state, an `enabled`, `idle`, `execution_stopped`,
     /// `clock` and the kind of failure `deadline_passed` read as the wire
-    /// writes them, and a state without its clock is refused.
+    /// writes them, and a state without its clock is refused. What the net
+    /// waits for, `waiting`, is read from the Rust runner's state, from a
+    /// stop `waiting` and from an `idle`; a stop for nothing carries none.
     #[test]
     fn every_new_field_of_the_wire_is_read_and_a_state_without_its_clock_is_refused() {
         use crate::remote::testing::{BakeryTransport, SIX};
@@ -7032,6 +8049,18 @@ mod tests {
             read.transitions["Stir"].due.as_deref(),
             Some("2026-12-12T06:10:00.000Z")
         );
+        let waiting = read
+            .waiting
+            .as_ref()
+            .expect("the state says what the net waits for");
+        assert_eq!(
+            (waiting.kind.as_str(), waiting.at.as_deref()),
+            ("clock", Some("2026-12-12T06:10:00.000Z"))
+        );
+        assert_eq!(
+            waiting.words,
+            "waits for the clock: transition \"Stir\" is due to fire at 2026-12-12T06:10:00.000Z"
+        );
         let mut bare = state;
         bare.as_object_mut().expect("an object").remove("clock");
         let refused = wire::decode::<wire::State>("get_state", bare).expect_err("refused");
@@ -7043,32 +8072,69 @@ mod tests {
         };
         let clock = notification(json!({"method": "clock", "params": {
             "now": "2026-12-12T06:10:00.000Z", "rate": 60, "next_due": "2026-12-12T06:30:00.000Z",
-            "marking_version": 4, "running": false}}));
-        assert_eq!(clock.said_version(), Some(4));
-        assert_eq!(clock.running(), Some(false));
+            "marking_stamp": 4, "running": false, "running_stamp": 0}}));
+        assert!(matches!(
+            clock,
+            Notification::Clock {
+                marking_stamp: 4,
+                ..
+            }
+        ));
+        assert_eq!(clock.running(), says(false));
         assert!(matches!(&clock, Notification::Clock { rate, .. } if *rate == 60.0));
+        let rise = json!({"kind": "clock", "words": "waits for the clock: transition \"Rise\" is due to fire at 2026-12-12T07:00:00.000Z",
+                          "at": "2026-12-12T07:00:00.000Z", "what": "fire", "transition": "Rise", "switched_off": false});
         let stopped = notification(json!({"method": "execution_stopped", "params": {
-            "reason": "waiting_for_clock", "next_due": "2026-12-12T07:00:00.000Z",
-            "marking_version": 4, "running": false}}));
-        assert!(
-            matches!(&stopped, Notification::ExecutionStopped { next_due: Some(due), .. } if due == "2026-12-12T07:00:00.000Z")
+            "reason": "waiting", "next_due": "2026-12-12T07:00:00.000Z", "waiting": rise,
+            "marking_stamp": 4, "running": false, "running_stamp": 0}}));
+        let Notification::ExecutionStopped {
+            reason,
+            next_due,
+            waiting,
+            ..
+        } = &stopped
+        else {
+            panic!("a stop");
+        };
+        assert_eq!(
+            (reason.as_str(), next_due.as_deref()),
+            ("waiting", Some("2026-12-12T07:00:00.000Z"))
         );
+        let rise_read = Waiting {
+            kind: "clock".to_string(),
+            words: "waits for the clock: transition \"Rise\" is due to fire at \
+                    2026-12-12T07:00:00.000Z"
+                .to_string(),
+            at: Some("2026-12-12T07:00:00.000Z".to_string()),
+            transition: Some("Rise".to_string()),
+            what: Some("fire".to_string()),
+            switched_off: Some(false),
+            ..Waiting::default()
+        };
+        assert_eq!(waiting.as_deref(), Some(&rise_read));
         let idle = notification(json!({"method": "idle", "params": {
             "idle_since": "2026-12-12T06:10:00.000Z", "next_due": "2026-12-12T07:00:00.000Z",
-            "marking_version": 4, "running": true}}));
+            "waiting": rise, "marking_stamp": 4, "running": true, "running_stamp": 1}}));
         assert!(matches!(
             &idle,
             Notification::Idle {
                 next_due: Some(_),
+                waiting: Some(waiting),
                 ..
-            }
+            } if **waiting == rise_read
+        ));
+        let quiet = notification(json!({"method": "execution_stopped", "params": {
+            "reason": "no_enabled_transitions", "marking_stamp": 4, "running": false, "running_stamp": 0}}));
+        assert!(matches!(
+            &quiet,
+            Notification::ExecutionStopped { waiting: None, .. }
         ));
         let enabled = notification(
             json!({"method": "enabled", "params": {"transitions": {"Rise": {
             "enabling_degree": 1, "waiting_for_free_token": false, "firable": false,
             "waiting_for_thread": false, "enabled_since": "2026-12-12T06:00:00.000Z",
             "due": "2026-12-12T07:00:00.000Z", "timing_failed": true}},
-            "marking_version": 4, "running": false}}),
+            "marking_stamp": 4, "running": false, "running_stamp": 0}}),
         );
         let Notification::Enabled { transitions, .. } = enabled else {
             panic!("an enabled");
@@ -7090,6 +8156,195 @@ mod tests {
             crate::remote::mirror::failure_kind("deadline_passed"),
             petritype::FailureKind::DeadlinePassed
         );
+    }
+
+    /// Every kind of wait whole, as the protocol writes it (§5
+    /// `waiting`), each field its kind always carries present and each it
+    /// may leave out absent.
+    fn whole_waits() -> Vec<Value> {
+        let holder = json!({"transition": "Look", "state": "reads"});
+        vec![
+            json!({"kind": "launch", "words": "w", "firing": 4, "transition": "Hold",
+                   "clock": {"kind": "clock", "words": "w", "at": "2026-12-08T11:00:00.000Z",
+                             "what": "fire", "transition": "Ring", "switched_off": false}}),
+            json!({"kind": "clock", "words": "w", "at": "2026-12-08T11:00:00.000Z",
+                   "what": "fire", "transition": "Ring", "switched_off": false}),
+            json!({"kind": "clock", "words": "w", "at": "2026-12-08T11:00:00.000Z",
+                   "what": "try", "firing": 2, "transition": "Charge", "switched_off": false}),
+            json!({"kind": "clock", "words": "w", "at": "2026-12-08T11:00:00.000Z",
+                   "what": "deadline", "firing": 2, "transition": "Charge",
+                   "switched_off": true}),
+            json!({"kind": "clock", "words": "w", "at": "2026-12-08T09:00:00.000Z",
+                   "what": "fire", "transition": "Ring", "switched_off": false,
+                   "holder": holder}),
+            json!({"kind": "switch", "words": "w", "firing": 2, "transition": "Charge"}),
+            json!({"kind": "free_token", "words": "w", "transition": "Change",
+                   "token": {"place": "Light", "id": "0"}, "use": "take", "holder": holder}),
+            json!({"kind": "held", "words": "w", "token": {"place": "Shelf", "id": "0"},
+                   "holder": holder}),
+        ]
+    }
+
+    /// A wait that lacks a field its kind always carries (protocol §5
+    /// `waiting`), a token or a holder that lacks one of its own, or a
+    /// launch whose clock beside it lacks one, is refused naming the field,
+    /// as any message that lacks a field the protocol always sends (DESIGN
+    /// §4.1): the state that carries it is not read, and an `idle` or an
+    /// `execution_stopped` that carries it is skipped. The fields a wait
+    /// may leave out (`path`, `nested_id`, a launch's `clock`, the `token` of
+    /// a net itself held, a token's `port`, a holder's `firing` and `path`)
+    /// are not needed.
+    #[test]
+    fn a_wait_that_lacks_a_field_its_kind_always_carries_is_refused_naming_it() {
+        let state_with = |waiting: &Value| {
+            let mut state = full_state(json!([]));
+            state["waiting"] = waiting.clone();
+            decode::<State>("get_state", state)
+        };
+        let stopped_with = |waiting: &Value| {
+            read_notification(
+                "execution_stopped",
+                json!({"reason": "waiting", "waiting": waiting, "marking_stamp": 5,
+                       "running": false, "running_stamp": 0}),
+            )
+        };
+        let idle_with = |waiting: &Value| {
+            read_notification(
+                "idle",
+                json!({"idle_since": null, "waiting": waiting, "marking_stamp": 5,
+                       "running": true, "running_stamp": 1}),
+            )
+        };
+        for whole in whole_waits() {
+            assert!(state_with(&whole).is_ok(), "{whole}");
+            assert!(matches!(stopped_with(&whole), Ok(Some(_))), "{whole}");
+            assert!(matches!(idle_with(&whole), Ok(Some(_))), "{whole}");
+            // Each field it carries, each of a token's and a holder's, and
+            // each of the clock beside a launch, which may itself be left
+            // out.
+            let mut pointers: Vec<String> = Vec::new();
+            let object = whole.as_object().expect("a wait");
+            for (field, value) in object {
+                // A clock wait's holder is there only where a firing holds
+                // the net, and a held net's token only where a token
+                // carries it.
+                let may_be_left_out = field == "clock"
+                    || (field == "holder" && object["kind"] == "clock")
+                    || (field == "token" && object["kind"] == "held");
+                if !may_be_left_out {
+                    pointers.push(format!("/{field}"));
+                }
+                if let Some(inner) = value.as_object() {
+                    pointers.extend(inner.keys().map(|key| format!("/{field}/{key}")));
+                }
+            }
+            for pointer in pointers {
+                let (parent, field) = pointer.rsplit_once('/').expect("a pointer");
+                let mut bare = whole.clone();
+                bare.pointer_mut(parent)
+                    .and_then(Value::as_object_mut)
+                    .expect("an object")
+                    .remove(field);
+                let named = format!("`{field}`");
+                let refused = state_with(&bare).expect_err(&format!("{whole}: {pointer}"));
+                assert!(refused.contains(&named), "{pointer}: {refused}");
+                let refused = stopped_with(&bare).expect_err(&format!("{whole}: {pointer}"));
+                assert!(refused.contains(&named), "{pointer}: {refused}");
+                assert!(
+                    idle_with(&bare).is_err_and(|refused| refused.contains(&named)),
+                    "{pointer}"
+                );
+                assert_eq!(
+                    parse_line(
+                        &json!({"method": "execution_stopped", "params": {
+                            "reason": "waiting", "waiting": bare, "marking_stamp": 5,
+                            "running": false, "running_stamp": 0}})
+                        .to_string()
+                    ),
+                    None,
+                    "{pointer}: skipped"
+                );
+            }
+        }
+        // What a wait may leave out.
+        let path = json!([{"place": "Tills", "token": "0", "net": ""}]);
+        for mut wait in whole_waits() {
+            wait["path"] = path.clone();
+            wait["nested_id"] = json!("7");
+            if wait.get("token").is_some() {
+                wait["token"]["port"] = json!("Inbox");
+            }
+            if wait.get("holder").is_some() {
+                wait["holder"]["firing"] = json!(3);
+                wait["holder"]["path"] = path.clone();
+                wait["holder"]["nested_id"] = json!("7");
+            }
+            assert!(state_with(&wait).is_ok(), "{wait}");
+        }
+        let mut launch = whole_waits().remove(0);
+        launch.as_object_mut().expect("a wait").remove("clock");
+        assert!(
+            state_with(&launch).is_ok(),
+            "a launch with nothing beside it"
+        );
+        // A net inside that is itself held says so with no token (protocol
+        // §5 `waiting`, since 2026-12-23).
+        let mut held = whole_waits().pop().expect("a wait");
+        assert_eq!(held["kind"], "held");
+        held.as_object_mut().expect("a wait").remove("token");
+        held["holder"]["state"] = json!("between_tries");
+        let read = state_with(&held).expect("the state reads").waiting;
+        assert!(read.is_some_and(|waits| waits.token.is_none()));
+        // A field of the wrong kind does not read.
+        let mut odd = whole_waits().remove(5);
+        odd["firing"] = json!("two");
+        assert!(state_with(&odd).is_err(), "a firing is a number");
+    }
+
+    /// A stop whose reason is `waiting` always carries what the net waits
+    /// for (protocol §6.3, §7.2), as both runners send it: one without it,
+    /// or with `null`, is refused naming the field, and the line skipped,
+    /// as any message that lacks a field the protocol always sends (DESIGN
+    /// §4.1). A stop for any other reason needs none.
+    #[test]
+    fn a_stop_waiting_that_carries_no_wait_is_refused_naming_it() {
+        for waiting in [None, Some(Value::Null)] {
+            let mut params = json!({"reason": "waiting", "marking_stamp": 5,
+                                    "running": false, "running_stamp": 0});
+            if let Some(waiting) = waiting {
+                params["waiting"] = waiting;
+            }
+            let refused =
+                read_notification("execution_stopped", params.clone()).expect_err("refused");
+            assert!(refused.contains("`waiting`"), "{refused}");
+            let line = json!({"method": "execution_stopped", "params": params});
+            assert_eq!(parse_line(&line.to_string()), None, "skipped");
+        }
+        let whole = json!({"reason": "waiting", "waiting": whole_waits().remove(5),
+                           "marking_stamp": 5, "running": false, "running_stamp": 0});
+        assert!(matches!(
+            read_notification("execution_stopped", whole),
+            Ok(Some(Notification::ExecutionStopped {
+                waiting: Some(_),
+                ..
+            }))
+        ));
+        for reason in [
+            "no_enabled_transitions",
+            "until_reached",
+            "transition_failed",
+        ] {
+            assert!(
+                matches!(
+                    read_notification(
+                        "execution_stopped",
+                        json!({"reason": reason, "marking_stamp": 5, "running": false, "running_stamp": 0})
+                    ),
+                    Ok(Some(Notification::ExecutionStopped { waiting: None, .. }))
+                ),
+                "{reason}"
+            );
+        }
     }
 
     /// A2. A timing of no shape refuses the topology, as both runners refuse

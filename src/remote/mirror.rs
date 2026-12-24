@@ -20,7 +20,7 @@
 //! the net has for its ports right after it, in its `ports` order, as the
 //! core lists them for a net in process (DESIGN §3.12). A change of a port
 //! that the net on the other side of the port told is applied with
-//! [`Mirror::apply_told`], at the version the notification gives for this
+//! [`Mirror::apply_told`], at the stamp the notification gives for this
 //! net (protocol §12.7).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -28,10 +28,12 @@ use std::fmt;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use bevy::log::{debug, warn};
+use bevy::log::debug;
+
+use crate::viewer_log::warned;
 use petritype::{
     AtMost, Count, Counts, Does, Event, ExternalState, FailureKind, Filter, FiringId, InputToken,
-    KeyKind, KeyValue, Keys, Net, Operand, OutputCount, PlaceId, PlacedToken, Query, Removal,
+    KeyKind, KeyValue, Keys, Net, Operand, OutputCount, PlaceId, PlacedToken, Query, Removal, Runs,
     Stepping, TokenId, TransitionId,
 };
 use serde_json::Value;
@@ -44,10 +46,10 @@ use super::PathStep;
 use super::wire::{self, Enabling, NetRef, Notification, PlaceName, PlaceTokens, State};
 use crate::clock::{LaunchTime, NetClock};
 use crate::reader::{
-    AbandonedFiring, ArcSummary, BetweenTries, Capacity, ControlInfo, FilterSummary, FiringLimits,
-    GuardSummary, HeldBackSummary, HoldingSummary, KeySummary, LeftBehindSummary, LimitPlace,
-    LimitSummary, PlaceSummary, PrioritySummary, ReachSummary, RoomReservedSummary, SubnetActivity,
-    TieBreakSummary, TransitionSummary,
+    AbandonedFiring, ArcSummary, BetweenTries, BindingSummary, ControlInfo, FilterSummary,
+    FiringLimits, FiringWaits, GuardSummary, HeldBackSummary, HoldingSummary, KeySummary,
+    LeftBehindSummary, LimitPlace, LimitSummary, PlaceSummary, PrioritySummary, ReachSummary,
+    RoomReservedSummary, SubnetActivity, ThreadLimit, TieBreakSummary, TransitionSummary,
 };
 use crate::view::InputDoes;
 use crate::waiting::Outranker;
@@ -266,19 +268,24 @@ pub(crate) struct RemoteTransition {
     pub(crate) group: Option<String>,
     /// Its guard, or `None`.
     pub(crate) guard: Option<GuardSummary>,
-    /// Whether its body runs on the thread that runs its firing, or `None`
-    /// when the topology does not say.
-    pub(crate) inline: Option<bool>,
+    /// Its binding function, or `None`.
+    pub(crate) binding_function: Option<BindingSummary>,
+    /// The name of its placement function, or `None`.
+    pub(crate) placement_function: Option<String>,
+    /// How its function runs, or `None` when the topology does not say, or
+    /// says what the protocol does not name.
+    pub(crate) runs: Option<Runs>,
     /// Whether a firing chosen for it is reserved and waits for its
     /// launch, as the topology says.
     pub(crate) waits_for_launch: bool,
     /// Its real-time limit, or `None` when the topology does not say, or
     /// says what no limit is.
     pub(crate) real_time_limit: Option<Duration>,
-    /// The most of its firings that may be in flight at once, or `None`
-    /// when the topology says what is not at least 1.
+    /// The most of its firings that may be reserved, in flight or between
+    /// tries at once, or `None` when the topology says what is not at least
+    /// 1.
     pub(crate) auto_concurrency: Option<u32>,
-    /// How many of its bodies share one of a run's threads, or `None` when
+    /// How many of its calls share one of a run's threads, or `None` when
     /// the topology says what is not at least 1.
     pub(crate) per_thread: Option<u32>,
     /// How many more of its firings could start now, as the state gave it,
@@ -291,13 +298,17 @@ pub(crate) struct RemoteTransition {
     /// higher priority. As the state gave it, set since by each `enabled`
     /// that names it.
     pub(crate) firable: bool,
-    /// Whether it is firable, its tokens free, and its body does not fit
-    /// the capacity in threads: as the state gave it, set since by each
-    /// `enabled` that names it.
+    /// Whether it is firable, its tokens free, and its transition function
+    /// does not fit the thread limit: as the state gave it, set
+    /// since by each `enabled` that names it.
     pub(crate) waiting_for_thread: bool,
     /// What holds it back by priority, as the library names it: as the
     /// state gave it, set since by each `enabled` that names it.
     pub(crate) outranked_by: Option<Outranker>,
+    /// Whether its guard or a filter failed as its enabling was worked
+    /// out, which tells it not enabled: as the state gave it, set since by
+    /// each `enabled` that names it.
+    pub(crate) enabling_failed: bool,
     /// Whether its priority function failed: as the state gave it, set
     /// since by each `enabled` that names it.
     pub(crate) priority_failed: bool,
@@ -348,8 +359,9 @@ pub(crate) struct Flight {
     /// The number of its try: the one in flight, or between tries the
     /// last made; 1 for its first.
     pub(crate) try_number: u32,
-    /// When its next try is due, between tries; `None` otherwise, or for
-    /// a time the wire wrote that does not read.
+    /// When its next try is due, between tries; `None` otherwise, for one
+    /// whose cancel was asked, or for a time the wire wrote that does not
+    /// read.
     pub(crate) next_try_at: Option<LaunchTime>,
     /// When it was reserved, for a firing reserved first; `None` for one
     /// launched as it was chosen, or a time the wire wrote that does not
@@ -362,16 +374,24 @@ pub(crate) struct Flight {
     /// for; `None` for an untimed one.
     pub(crate) due_at: Option<LaunchTime>,
     /// Its net-time deadline, worked out at its launch; `None` for a
-    /// reservation, or a firing whose transition declares none.
+    /// reservation, a firing whose transition declares none, or one whose
+    /// cancel was asked, which never reaches it.
     pub(crate) deadline_at: Option<LaunchTime>,
+    /// Whether its cancel was asked, as the state or the net listed it; no
+    /// notification tells the asking. It ends as cancelled.
+    pub(crate) cancel_asked: bool,
     /// On a batch firing, how many times it does its transition, as its
     /// first moment told it; `None` for any other.
     pub(crate) times: Option<u32>,
     /// What its launch took, as the mirror knew each token, so that its
     /// failure can put them back with their labels, and its landing that
-    /// passes one on can keep its nets; what its body wrote into those
-    /// nets is counted on them meanwhile.
+    /// passes one on can keep its nets; what its transition function wrote
+    /// into those nets is counted on them meanwhile.
     took: Vec<(TokenId, RemoteToken)>,
+    /// The tokens of `took`, each by its place and the input arc that took
+    /// it, as its state entry, its `reserved` or its `launched` told them:
+    /// what a view built while it waits or flies sends along those arcs.
+    took_by: Vec<PlacedToken>,
     /// What it holds against places' limits, as its state entry, its
     /// `reserved` or its `launched` told it.
     pub(crate) limits: FiringLimits,
@@ -382,13 +402,14 @@ pub(crate) struct Flight {
 
 impl Flight {
     /// A firing a state or a net lists at `stage`, reserved or launched
-    /// `at`, with what it took, what it holds against places' limits and
-    /// the places it took from; no due instant, deadline or times.
+    /// `at`, with what it took and by which arcs, what it holds against
+    /// places' limits and the places it took from; no due instant,
+    /// deadline or times, and no cancel asked.
     fn listed(
         transition: TransitionId,
         stage: Stage,
         at: Option<LaunchTime>,
-        took: Vec<(TokenId, RemoteToken)>,
+        (took, took_by): (Vec<(TokenId, RemoteToken)>, Vec<PlacedToken>),
         limits: FiringLimits,
         out_of: Vec<PlaceId>,
     ) -> Self {
@@ -408,15 +429,17 @@ impl Flight {
             launched_at: at.filter(|_| !reserved),
             due_at: None,
             deadline_at: None,
+            cancel_asked: false,
             times: None,
             took,
+            took_by,
             limits,
             out_of,
         }
     }
 
-    /// Whether it waits, its body not running: reserved, or between tries.
-    /// Its tokens taken are drawn where they stood, held.
+    /// Whether it waits, its transition function not running: reserved, or
+    /// between tries. Its tokens taken are drawn where they stood, held.
     pub(crate) fn waits(&self) -> bool {
         self.reserved || self.between_tries
     }
@@ -450,8 +473,8 @@ pub struct Heartbeat {
     pub abandoned: u64,
     /// The firing in flight launched earliest; `None` when none is.
     pub longest: Option<LongestFiring>,
-    /// The loaded net's version it was written at.
-    pub marking_version: u64,
+    /// The loaded net's stamp it was written at.
+    pub marking_stamp: u64,
 }
 
 /// The firing in flight a heartbeat names: the one launched earliest in the
@@ -478,7 +501,7 @@ impl Heartbeat {
         (reserved, in_flight, between_tries): (u64, u64, u64),
         abandoned: u64,
         longest: Option<wire::Longest>,
-        marking_version: u64,
+        marking_stamp: u64,
     ) -> Self {
         Heartbeat {
             reserved,
@@ -492,7 +515,7 @@ impl Heartbeat {
                 nested_id: longest.nested_id,
                 path: longest.path,
             }),
-            marking_version,
+            marking_stamp,
         }
     }
 }
@@ -508,18 +531,43 @@ pub(crate) struct RemoteToken {
     /// The nets it holds, as its last full listing (a state, a page, a
     /// `get_token`) gave them, their counts kept since by the `nested`
     /// notifications. `None` for a token that holds none, and for one that
-    /// arrived by a notification, which carries no `nets` (protocol §12.2),
-    /// until a read brings them.
+    /// arrived by a notification or was replaced in place, which carry no
+    /// `nets` (protocol §12.2), until a read brings them.
     pub(crate) nets: Option<Vec<NetRef>>,
     /// Its keys, as the last entry that listed it gave them, or `None` when
     /// none did (its place declares none).
     pub(crate) keys: Option<Keys>,
 }
 
+/// What a line of a net inside means for what lists that net, the token or
+/// the subnet place that holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InsideLine {
+    /// It brought the net to `stamp`, and put `delta` more tokens into its
+    /// own places than it took out ([`inside_delta`]).
+    Moved { stamp: u64, delta: isize },
+    /// The net was replaced wholesale: its count can only be read again.
+    Replaced,
+}
+
+impl InsideLine {
+    /// What `event`, a notification of a net inside, means, or `None` for
+    /// one that moves no marking stamp of that net, which changes nothing a
+    /// token holds.
+    pub(crate) fn of(event: &Notification) -> Option<Self> {
+        let Some(delta) = inside_delta(event) else {
+            return Some(InsideLine::Replaced);
+        };
+        let stamp = event.state_stamp()?;
+        Some(InsideLine::Moved { stamp, delta })
+    }
+}
+
 /// What a `nested` notification came to for the net shown (DESIGN §3.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Touch {
-    /// No token the mirror knows holds that net.
+    /// No token the mirror knows holds that net, or the token's entry is as
+    /// of the line's stamp or a later one, and has it already.
     Nobody,
     /// The token holding it: its inner net changed, and its count is kept.
     Held(TokenId),
@@ -679,6 +727,39 @@ pub(crate) fn changes(notification: &Notification) -> Vec<(PlaceName, Option<Str
     }
 }
 
+/// The tokens of a net's own that a state notification says changed, or
+/// came back into a place or into view, each under the id it had: what
+/// their full values, read with `get_token`, may no longer be. A `mutated`
+/// says a caller replaced one in place. A `landed` passes one on, the nets
+/// it holds perhaps written into by the firing's transition function while
+/// it was in flight (protocol §12.4), when no token the mirror lists holds
+/// them; the new tokens it puts are named too, no value being held of
+/// them. A `failed` puts back the tokens its firing took, under the ids
+/// they had: a read of one made while it was in flight was answered
+/// `unknown_token` (§6.5), which says nothing of it now it is back. An
+/// `added` under an id held before is a
+/// token back in view under a projection, changed while it was hidden,
+/// where a `hidden` names no token (§13.4). A token at a port of one of the
+/// net's subnet places is the subnet's and read through it (§12.7), and is
+/// never named.
+pub(crate) fn changed_tokens(notification: &Notification) -> Vec<TokenId> {
+    let own = |port: Option<&str>, id: &str| port.is_none().then(|| token_id(id).ok()).flatten();
+    match notification {
+        Notification::Mutated { port, id, .. } | Notification::Added { port, id, .. } => {
+            own(port.as_deref(), id).into_iter().collect()
+        }
+        Notification::Landed { produced, .. } => produced
+            .iter()
+            .filter_map(|entry| own(entry.place.port.as_deref(), &entry.id))
+            .collect(),
+        Notification::Failed { put_back, .. } => put_back
+            .iter()
+            .filter_map(|entry| own(entry.place.port.as_deref(), &entry.id))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// How many tokens an event of a net put into the net's own places, less
 /// those it took out (DESIGN §3.5): `added` one more, `removed` one fewer,
 /// `launched` those it took fewer (not those it read), `landed` its
@@ -716,10 +797,10 @@ fn inside_delta(event: &Notification) -> Option<isize> {
 /// Why a notification could not be applied in full.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Gap {
-    /// It was beyond the next version. Nothing was applied.
-    Version { expected: u64, got: u64 },
+    /// It was beyond the next stamp. Nothing was applied.
+    Stamp { expected: u64, got: u64 },
     /// It named tokens the mirror does not know, in the places given. The
-    /// rest of it was applied and the version moved; the places need paging.
+    /// rest of it was applied and the stamp moved; the places need paging.
     UnknownTokens(Vec<(PlaceId, String)>),
     /// It named a place or transition this generation does not have.
     /// Nothing was applied.
@@ -732,8 +813,8 @@ pub(crate) enum Gap {
 impl fmt::Display for Gap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Gap::Version { expected, got } => {
-                write!(f, "expected marking version {expected}, got {got}")
+            Gap::Stamp { expected, got } => {
+                write!(f, "expected marking stamp {expected}, got {got}")
             }
             Gap::UnknownTokens(tokens) => {
                 let ids: Vec<&str> = tokens.iter().map(|(_, id)| id.as_str()).collect();
@@ -783,8 +864,8 @@ pub(crate) struct Mirror {
     /// inner `reloaded`): read again once they land or are put back.
     recount: HashSet<TokenId>,
     enabled: HashSet<TransitionId>,
-    /// Moves whenever the enabled set does, which the version alone does
-    /// not say: an `enabled` notification leaves the version where it is.
+    /// Moves whenever the enabled set does, which the stamp alone does
+    /// not say: an `enabled` notification leaves the stamp where it is.
     pub(crate) enabled_stamp: u64,
     pub(crate) arcs: Vec<ArcSummary>,
     /// The controls the net declares, in declaration order, read as the
@@ -811,17 +892,16 @@ pub(crate) struct Mirror {
     /// process.
     pub(crate) selector: Option<String>,
     pub(crate) generation: u64,
-    pub(crate) marking_version: u64,
-    pub(crate) running: bool,
+    pub(crate) marking_stamp: u64,
     pub(crate) progress: wire::Progress,
     /// The net's own firings whose functions the engine abandoned and which
-    /// still run: as the last state gave them, less those told returned
+    /// have not returned: as the last state gave them, less those told returned
     /// since (protocol §5, §6.3).
     pub(crate) abandoned: Vec<AbandonedFiring>,
-    /// The capacity in threads and what of it is in use: as the last state
-    /// gave it, set since by each `enabled` that carries it; `None` before
-    /// a state.
-    pub(crate) capacity: Option<Capacity>,
+    /// The thread limit and the threads in use: as the last state gave
+    /// them, set since by each `enabled` that carries them; `None` before a
+    /// state.
+    pub(crate) threads: Option<ThreadLimit>,
     /// The clock the net goes by, its tree's: as the last state gave it,
     /// set since by each `clock` that names it, or read from a net in
     /// process; `None` before a state, or for one whose reading does not
@@ -846,9 +926,9 @@ pub(crate) struct Mirror {
     /// view to read again; drained by the view.
     pub(crate) touched: Vec<TokenId>,
     /// Tokens whose nets must be read: put into a nested place by a
-    /// notification, which carries no `nets`, or put back by a failure
-    /// after a body held them; drained by `RemoteNet`, which asks
-    /// `get_token`.
+    /// notification, which carries no `nets`, replaced there in place, or
+    /// put back by a failure after a firing held them; drained by
+    /// `RemoteNet`, which asks `get_token`.
     pub(crate) landed_nested: Vec<TokenId>,
     /// The nested ids of the nets held by tokens that left the mirror, with
     /// whether the token was removed from outside (and so took its nets
@@ -885,7 +965,7 @@ fn place_style(place: &str, style: &wire::PlaceStyle) -> Option<PlaceStyle> {
     match style.fill.as_deref() {
         Some("token") => Some(PlaceStyle::fill_token()),
         other => {
-            warn!(
+            warned!(
                 "ignored the style of place {place:?}: its fill {other:?} is not one this viewer knows"
             );
             None
@@ -903,7 +983,7 @@ fn stepping(place: &str, rule: &str) -> Option<Stepping> {
         "outer_first" => Some(Stepping::OuterFirst),
         "passive" => Some(Stepping::Passive),
         other => {
-            warn!(
+            warned!(
                 "ignored the stepping rule of place {place:?}: {other:?} is not one this viewer knows"
             );
             None
@@ -996,10 +1076,10 @@ fn reach_summary(entry: &wire::ReachEntry) -> ReachSummary {
     )
 }
 
-/// What a reach entry's body removes, as the core's (protocol §5.1):
-/// `removes`, or `removes_at_least` and `removes_at_most`, `"any"` for no
-/// most; `None` for an entry that states no removal. The topology refuses
-/// a removal in no form of its own before this reads it.
+/// What a reach entry says the transition function removes, as the core's
+/// (protocol §5.1): `removes`, or `removes_at_least` and `removes_at_most`,
+/// `"any"` for no most; `None` for an entry that states no removal. The
+/// topology refuses a removal in no form of its own before this reads it.
 fn removal(entry: &wire::ReachEntry) -> Option<Removal> {
     match (
         entry.removes,
@@ -1048,8 +1128,7 @@ impl Mirror {
     pub(crate) fn from_state(state: State) -> Result<Mirror, String> {
         let mut mirror = Mirror {
             generation: state.generation,
-            marking_version: state.marking_version,
-            running: state.running,
+            marking_stamp: state.marking_stamp,
             progress: state.progress,
             runtime: Some(state.runtime),
             net_name: Some(state.net),
@@ -1131,7 +1210,9 @@ impl Mirror {
                 detail: detail_rows(transition.detail.as_ref()),
                 group: transition.group,
                 guard: transition.guard.as_ref().map(guard_summary),
-                inline: Some(transition.inline),
+                binding_function: transition.binding_function.map(|binding| binding.0),
+                placement_function: transition.placement_function,
+                runs: runs(&transition.name, &transition.runs),
                 waits_for_launch: transition.waits_for_launch,
                 real_time_limit: real_time_limit(&transition.name, transition.real_time_limit),
                 auto_concurrency: at_least_one(
@@ -1151,6 +1232,7 @@ impl Mirror {
                 counts: live.map(|t| t.counts).unwrap_or_default(),
                 priority: live.and_then(|t| t.priority),
                 outranked_by: live.and_then(|t| t.outranked_by.as_ref()).map(outranker),
+                enabling_failed: live.is_some_and(|t| t.enabling_failed),
                 priority_failed: live.is_some_and(|t| t.priority_failed),
                 reads_external_state: transition.reads_external_state.map(external_state),
                 timing: transition.timing.map(|timing| timing.0),
@@ -1166,7 +1248,7 @@ impl Mirror {
             });
         }
         mirror.abandoned = mirror.abandoned_of(&state.abandoned);
-        mirror.capacity = Some(capacity_of(&state.capacity));
+        mirror.threads = Some(thread_limit_of(&state.threads));
         mirror.controls = state
             .topology
             .controls
@@ -1176,15 +1258,16 @@ impl Mirror {
         for arc in &state.topology.arcs {
             match mirror.arc(arc) {
                 Some(arc) => mirror.arcs.push(arc),
-                None => warn!(
+                None => warned!(
                     "skipped an arc between {:?} and {:?} that the net does not have",
-                    arc.place, arc.transition
+                    arc.place,
+                    arc.transition
                 ),
             }
         }
         for (name, marking) in state.marking.places {
             let Some(&place) = mirror.place_ids.get(&name) else {
-                warn!("skipped the marking of {name:?}, which is not a place of the net");
+                warned!("skipped the marking of {name:?}, which is not a place of the net");
                 continue;
             };
             let is_subnet = mirror
@@ -1198,7 +1281,9 @@ impl Mirror {
             for (port, tokens) in marking.ports {
                 match mirror.port_id(place, &port) {
                     Some(window) => mirror.install_marking(window, &port, tokens),
-                    None => warn!("skipped the marking of {port:?}, which is no port of {name:?}"),
+                    None => {
+                        warned!("skipped the marking of {port:?}, which is no port of {name:?}")
+                    }
                 }
             }
             if let Some(record) = mirror.place_mut(place) {
@@ -1229,14 +1314,15 @@ impl Mirror {
     ) -> Result<(), String> {
         /// A firing the state lists: its id, its transition, where it
         /// stands, the time it was reserved or launched, its due instant,
-        /// its deadline and its times, its tokens, and the room it reserved
+        /// its deadline, its times and whether its cancel was asked, its
+        /// tokens, and the room it reserved
         /// and what it left behind.
         type Listed<'b> = (
             FiringId,
             TransitionId,
             Stage,
             &'b str,
-            (Option<&'b str>, Option<&'b str>, Option<u32>),
+            (Option<&'b str>, Option<&'b str>, Option<u32>, bool),
             &'b [wire::InFlightToken],
             (&'b [wire::RoomReserved], &'b [wire::LeftBehind]),
         );
@@ -1248,8 +1334,13 @@ impl Mirror {
                 firing.launched_at.as_str(),
                 (
                     firing.due_at.as_deref(),
-                    firing.deadline_at.as_deref(),
+                    // One whose cancel was asked never reaches its deadline.
+                    firing
+                        .deadline_at
+                        .as_deref()
+                        .filter(|_| !firing.cancel_asked),
                     firing.times,
+                    firing.cancel_asked,
                 ),
                 &firing.tokens[..],
                 (&firing.room_reserved[..], &firing.left_behind[..]),
@@ -1267,7 +1358,12 @@ impl Mirror {
                     t,
                     Stage::Reserved,
                     at,
-                    (firing.due_at.as_deref(), None, firing.times),
+                    (
+                        firing.due_at.as_deref(),
+                        None,
+                        firing.times,
+                        firing.cancel_asked,
+                    ),
                     &firing.tokens[..],
                     (&firing.room_reserved[..], &firing.left_behind[..]),
                 )
@@ -1276,14 +1372,17 @@ impl Mirror {
                 launched(t, Stage::InFlight(firing.try_number.unwrap_or(1)), firing)
             }));
             told.extend(live.between_tries.iter().map(|between| {
-                let next_try_at = instant(Some(&between.next_try_at));
+                // One whose cancel was asked launches no next try.
+                let next_try_at =
+                    instant(Some(&between.next_try_at)).filter(|_| !between.firing.cancel_asked);
                 let stage = Stage::BetweenTries(between.try_number, next_try_at);
                 launched(t, stage, &between.firing)
             }));
         }
         told.sort_by_key(|(firing, ..)| firing.get());
         let mut slots: BTreeMap<PlaceId, Vec<TokenId>> = BTreeMap::new();
-        for (firing, t, stage, at, (due_at, deadline_at, times), entries, (room, left)) in told {
+        for (firing, t, stage, at, instants, entries, (room, left)) in told {
+            let (due_at, deadline_at, times, cancel_asked) = instants;
             let listed: Vec<wire::FiringToken> = entries
                 .iter()
                 .map(wire::InFlightToken::firing_token)
@@ -1297,7 +1396,7 @@ impl Mirror {
             };
             let tokens = self.resolve_tokens(t, &listed).map_err(unread)?;
             let limits = self.firing_limits(room, left).map_err(unread)?;
-            let mut took = Vec::new();
+            let (mut took, mut took_by) = (Vec::new(), Vec::new());
             let mut out_of = Vec::new();
             for ((token, _), entry) in tokens.into_iter().zip(entries) {
                 let entry = &entry.token;
@@ -1312,6 +1411,7 @@ impl Mirror {
                         };
                         slots.entry(token.place).or_default().push(token.id);
                         took.push((token.id, known));
+                        took_by.push(by_arc(&token));
                         out_of.push(token.place);
                     }
                     _ => {
@@ -1322,12 +1422,14 @@ impl Mirror {
                 }
             }
             // The state's holdings count it already.
+            let took = (took, took_by);
             let flight = Flight::listed(t, stage, crate::clock::parse(at), took, limits, out_of);
             self.flights.insert(
                 firing,
                 Flight {
                     due_at: instant(due_at),
                     deadline_at: instant(deadline_at),
+                    cancel_asked,
                     times,
                     ..flight
                 },
@@ -1349,7 +1451,7 @@ impl Mirror {
     fn install_marking(&mut self, place: PlaceId, name: &str, marking: wire::PlaceMarking) {
         for token in marking.tokens {
             let Ok(id) = token_id(&token.id) else {
-                warn!(
+                warned!(
                     "skipped token {:?} in {name:?}: its id is not a decimal integer",
                     token.id
                 );
@@ -1370,14 +1472,14 @@ impl Mirror {
 
     /// A mirror of a net in process, read whole: what an inner view of a
     /// net in process draws from, kept so that it can still be drawn while
-    /// a body holds the token whose net it is (DESIGN §3.5). Its tokens
-    /// carry the fills their places' styles give them, its version is
+    /// a firing holds the token whose net it is (DESIGN §3.5). Its tokens
+    /// carry the fills their places' styles give them, its stamp is
     /// the net's state counter and its counts the net's and each
     /// transition's; `name` is the net's name within its token.
     pub(crate) fn from_local(net: &Net, name: &str) -> Mirror {
         let mut mirror = Mirror {
             generation: 1,
-            marking_version: net.state_counter(),
+            marking_stamp: net.state_counter(),
             net_name: Some(name.to_string()),
             template: crate::reader::local_template(net),
             exposed: net.is_exposed(),
@@ -1418,6 +1520,7 @@ impl Mirror {
                     nested_id: subnet.id().to_string(),
                     path: Vec::new(),
                     template: crate::reader::local_template(subnet),
+                    marking_stamp: subnet.state_counter(),
                     count: crate::reader::tokens_in(subnet),
                 }),
                 port_in: crate::reader::port_in(net, id),
@@ -1436,6 +1539,7 @@ impl Mirror {
                             nested_id: inner.id().to_string(),
                             path: Vec::new(),
                             template: crate::reader::local_template(inner),
+                            marking_stamp: inner.state_counter(),
                             count: crate::reader::tokens_in(inner),
                         })
                         .collect::<Vec<_>>()
@@ -1466,7 +1570,7 @@ impl Mirror {
                 firing.transition,
                 Stage::Reserved,
                 firing.reserved_at,
-                (firing.due_at, None, firing.times),
+                (firing.due_at, None, firing.times, firing.cancel_asked),
                 firing.tokens,
                 FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
             )
@@ -1477,7 +1581,12 @@ impl Mirror {
                 firing.transition,
                 Stage::InFlight(firing.try_number),
                 firing.launched_at,
-                (firing.due_at, firing.deadline_at, firing.times),
+                (
+                    firing.due_at,
+                    firing.deadline_at.filter(|_| !firing.cancel_asked),
+                    firing.times,
+                    firing.cancel_asked,
+                ),
                 firing.tokens,
                 FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
             )
@@ -1486,22 +1595,31 @@ impl Mirror {
             (
                 firing.firing,
                 firing.transition,
-                Stage::BetweenTries(firing.try_number, Some(firing.next_try_at)),
+                Stage::BetweenTries(
+                    firing.try_number,
+                    (!firing.cancel_asked).then_some(firing.next_try_at),
+                ),
                 firing.launched_at,
-                (firing.due_at, firing.deadline_at, firing.times),
+                (
+                    firing.due_at,
+                    firing.deadline_at.filter(|_| !firing.cancel_asked),
+                    firing.times,
+                    firing.cancel_asked,
+                ),
                 firing.tokens,
                 FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
             )
         });
-        for (id, transition, stage, at, (due_at, deadline_at, times), tokens, limits) in
+        for (id, transition, stage, at, instants, tokens, limits) in
             reserved.chain(launched).chain(between)
         {
+            let (due_at, deadline_at, times, cancel_asked) = instants;
             let out_of = tokens
                 .iter()
                 .filter(|token| token.does == Does::Take)
                 .map(|token| token.place)
                 .collect();
-            let mut took = Vec::new();
+            let (mut took, mut took_by) = (Vec::new(), Vec::new());
             for token in &tokens {
                 if token.does == Does::Take {
                     let Some(taken) = net.taken_token(token.place, token.id) else {
@@ -1518,6 +1636,7 @@ impl Mirror {
                         keys: taken.keys(),
                     };
                     took.push((token.id, known));
+                    took_by.push(by_arc(token));
                 }
             }
             // A token a firing reserved or between tries took is drawn where
@@ -1533,41 +1652,49 @@ impl Mirror {
                     }
                 }
             }
+            let took = (took, took_by);
             let flight = Flight::listed(transition, stage, Some(at), took, limits, out_of);
             mirror.flights.insert(
                 id,
                 Flight {
                     due_at,
                     deadline_at,
+                    cancel_asked,
                     times,
                     ..flight
                 },
             );
         }
-        let firable = crate::reader::local_firable(net);
-        for (id, info) in net.transitions() {
+        let statuses = net.transition_statuses();
+        for ((id, info), status) in net.transitions().zip(statuses) {
+            if status.enabled {
+                mirror.enabled.insert(id);
+            }
             mirror.transition_ids.insert(info.name.to_string(), id);
             mirror.transitions.push(RemoteTransition {
                 name: info.name.to_string(),
                 switched_on: info.switched_on,
                 in_flight: info.in_flight,
                 counts: info.counts,
-                priority: crate::reader::local_priority(net, id),
+                priority: crate::reader::local_priority(net, id, &status),
                 declared_priority: Some(PrioritySummary::of(info.priority)),
                 detail: Vec::new(),
                 group: info.group.map(str::to_string),
                 guard: info.guard.map(GuardSummary::of),
-                inline: Some(info.inline),
+                binding_function: info.binding_function.map(BindingSummary::of),
+                placement_function: info.placement_function.map(str::to_string),
+                runs: Some(info.runs),
                 waits_for_launch: info.waits_for_launch,
                 real_time_limit: Some(info.real_time_limit),
                 auto_concurrency: Some(info.auto_concurrency),
                 per_thread: Some(info.per_thread),
-                enabling_degree: net.enabling_degree(id),
-                waiting_for_free_token: net.is_waiting_for_free_token(id),
-                firable: firable.contains(&id),
+                enabling_degree: status.enabling_degree,
+                waiting_for_free_token: status.waiting_for_free_token,
+                firable: status.firable,
                 waiting_for_thread: net.is_waiting_for_thread(id),
-                outranked_by: crate::reader::local_outranker(net, id),
-                priority_failed: net.priority_failed(id),
+                outranked_by: crate::reader::local_outranker(net, &status),
+                enabling_failed: status.enabling_failed,
+                priority_failed: status.priority_failed,
                 reads_external_state: info.reads_external_state.cloned(),
                 timing: info.timing.cloned(),
                 net_time_deadline: info.net_time_deadline.cloned(),
@@ -1575,10 +1702,10 @@ impl Mirror {
                 wait_between_tries: info.wait_between_tries.cloned(),
                 switched_off_when_failed: info.switched_off_when_failed,
                 batch: info.batch,
-                enabled_since: net.enabled_since(id),
-                due: net.due(id),
-                timing_failed: net.timing_failed(id),
-                held_back: crate::reader::local_held_back(net, id),
+                enabled_since: status.enabled_since,
+                due: status.due,
+                timing_failed: status.timing_failed,
+                held_back: crate::reader::local_held_back(&status),
             });
         }
         mirror.abandoned = net
@@ -1586,9 +1713,8 @@ impl Mirror {
             .iter()
             .map(AbandonedFiring::of_local)
             .collect();
-        mirror.capacity = Some(Capacity::of_net(net));
-        mirror.enabled = net.enabled().into_iter().collect();
-        mirror.arcs = net.arcs().filter_map(ArcSummary::of).collect();
+        mirror.threads = Some(ThreadLimit::of_net(net));
+        mirror.arcs = ArcSummary::of_net(net);
         mirror.controls = ControlInfo::of_net(net);
         mirror.groups = net.groups().map(str::to_string).collect();
         mirror
@@ -1638,7 +1764,7 @@ impl Mirror {
                 placeholder: config.placeholder.clone(),
             },
             other => {
-                warn!(
+                warned!(
                     "skipped control {:?}: its kind {other:?} is not one this viewer knows",
                     control.name
                 );
@@ -1653,7 +1779,7 @@ impl Mirror {
             Some("cancel") => Some(Action::Cancel),
             Some("switch") => Some(Action::Switch),
             Some(other) => {
-                warn!(
+                warned!(
                     "skipped control {:?}: its action {other:?} is not one this viewer knows",
                     control.name
                 );
@@ -1670,7 +1796,7 @@ impl Mirror {
                 _ => place.or(transition),
             };
             if found.is_none() {
-                warn!(
+                warned!(
                     "control {:?} names {name:?}, which is not a place or a transition of the net",
                     control.name
                 );
@@ -1704,8 +1830,8 @@ impl Mirror {
     /// [`InputDoes::Unknown`], with a warning, so that it is drawn as
     /// unknown and never as an arc that takes; its count, its least, its
     /// filter, places by id (§13.5), the places it says it reaches, as the
-    /// wire names them, none when it names none, and whether it cancels
-    /// what is reserved.
+    /// wire names them, none when it names none, whether it cancels
+    /// what is reserved, and whether a binding function chooses its tokens.
     fn arc(&self, arc: &wire::TopologyArc) -> Option<ArcSummary> {
         let place = self
             .resolve_name(&PlaceName::of(&arc.place, arc.port.as_deref()))
@@ -1716,10 +1842,11 @@ impl Mirror {
                 let word = arc.does.as_deref().unwrap_or("");
                 let does = InputDoes::named(word);
                 if does == InputDoes::Unknown {
-                    warn!(
+                    warned!(
                         "the arc {:?} of {:?} does {word:?}, which this version does not \
                          know: it is drawn as unknown",
-                        arc.name, arc.transition
+                        arc.name,
+                        arc.transition
                     );
                 }
                 Some(ArcSummary::Input {
@@ -1731,6 +1858,7 @@ impl Mirror {
                     filter: arc.filter.as_ref().map(Self::filter_summary),
                     reaches: arc.reaches.iter().map(reach_summary).collect(),
                     cancels_reserved: arc.cancels_reserved == Some(true),
+                    chosen: arc.chosen_by.is_some() && does == InputDoes::Take,
                 })
             }
             "out" => Some(ArcSummary::Output {
@@ -1947,7 +2075,6 @@ impl Mirror {
         kept.enabled.clear();
         kept.abandoned.clear();
         kept.doubt = false;
-        kept.running = false;
         kept.last_heartbeat = None;
         for place in &mut kept.places {
             place.tokens.clear();
@@ -1961,6 +2088,7 @@ impl Mirror {
             transition.firable = false;
             transition.waiting_for_thread = false;
             transition.outranked_by = None;
+            transition.enabling_failed = false;
             transition.priority_failed = false;
             transition.held_back = None;
         }
@@ -2188,6 +2316,7 @@ impl Mirror {
             nested_id: self.nested_id.clone(),
             reserved: false,
             between_tries: false,
+            cancel_asked: false,
         }
     }
 
@@ -2457,13 +2586,22 @@ impl Mirror {
     }
 
     /// Sets the nets a token known to be in `place` holds, from a full
-    /// listing of it: an empty list is none. The view reads its count again.
+    /// listing of it: an empty list is none. A net listed as of a lower
+    /// stamp than the mirror has it at keeps the count the mirror has. The
+    /// view reads its count again.
     pub(crate) fn set_nets(&mut self, place: PlaceId, token: TokenId, nets: Option<Vec<NetRef>>) {
         let Some(mut known) = self.remove_known(place, token) else {
             return;
         };
         self.unindex(&known);
-        known.nets = nets.filter(|nets| !nets.is_empty());
+        // A listing read before lines heard since is behind them.
+        let mut nets = nets.filter(|nets| !nets.is_empty());
+        for net in nets.iter_mut().flatten() {
+            for had in known.nets.iter().flatten() {
+                net.no_older_than(had);
+            }
+        }
+        known.nets = nets;
         self.index(token, &known);
         self.insert_known(token, known);
         // A port's token has no count to read again out here.
@@ -2500,55 +2638,77 @@ impl Mirror {
         self.carriers.get(nested_id).map(|&(_, token)| token)
     }
 
-    /// Keeps the count of the inner net `nested_id` from one of its events,
+    /// The token of this net's own that the mirror knows to hold the inner
+    /// net `nested_id`: none for a token at a port of one of its subnet
+    /// places, whose id is its subnet's (protocol §12.7).
+    pub(crate) fn own_carrier(&self, nested_id: &str) -> Option<TokenId> {
+        let &(place, token) = self.carriers.get(nested_id)?;
+        self.owner(place).is_none().then_some(token)
+    }
+
+    /// What this mirror lists of the inner net `nested_id`, as of its
+    /// marking stamp there: on a token of one of its places, on its subnet
+    /// place, or on a token a firing took.
+    pub(crate) fn listed(&self, nested_id: &str) -> Option<&NetRef> {
+        if let Some(&(place, token)) = self.carriers.get(nested_id) {
+            return self
+                .inner_nets(place, token)?
+                .iter()
+                .find(|net| net.nested_id == nested_id);
+        }
+        if let Some(subnet) = self.subnet_place_of(nested_id) {
+            return self.place(subnet)?.subnet.as_ref();
+        }
+        self.flights
+            .values()
+            .flat_map(|flight| &flight.took)
+            .flat_map(|(_, known)| known.nets.iter().flatten())
+            .find(|net| net.nested_id == nested_id)
+    }
+
+    /// Keeps the count of the inner net `nested_id` from one of its lines,
     /// if a token the mirror knows holds it (DESIGN §3.5), or if it is the
-    /// subnet of one of this net's subnet places (§3.12), by the rule of
-    /// [`inside_delta`]: the tokens it put into the net's own places less
-    /// those it took out, a port of one of that net's subnet places left to
-    /// its subnet. An inner `reloaded` says the net was replaced wholesale,
-    /// and a token's count can only be read again.
-    pub(crate) fn apply_nested(&mut self, nested_id: &str, event: &Notification) -> Touch {
-        let delta = inside_delta(event);
+    /// subnet of one of this net's subnet places (§3.12): the tokens it put
+    /// into the net's own places less those it took out, a port of one of
+    /// that net's subnet places left to its subnet. A line at or below the
+    /// stamp the net is listed at is in the count already, and a net
+    /// replaced wholesale has a count that can only be read again.
+    pub(crate) fn apply_nested(&mut self, nested_id: &str, line: &InsideLine) -> Touch {
         // A hint, as a token's count is (protocol §12.7).
-        if let (Some(delta), Some(subnet)) = (delta, self.subnet_place_of(nested_id))
-            && delta != 0
+        if let InsideLine::Moved { stamp, delta } = *line
+            && let Some(subnet) = self.subnet_place_of(nested_id)
             && let Some(net) = self
                 .place_mut(subnet)
                 .and_then(|record| record.subnet.as_mut())
         {
-            net.count = net.count.saturating_add_signed(delta);
+            net.count_line(stamp, delta);
         }
         let Some(&(place, token)) = self.carriers.get(nested_id) else {
-            self.count_in_flight(nested_id, delta);
+            self.count_in_flight(nested_id, line);
             return Touch::Nobody;
         };
         // A port's token has no count out here, and its id is its subnet's:
         // it is read through the subnet, never through this net.
         let window = self.owner(place).is_some();
-        let Some(delta) = delta else {
+        let InsideLine::Moved { stamp, delta } = *line else {
             return if window {
                 Touch::Nobody
             } else {
                 Touch::Lost(token)
             };
         };
+        let counted = self
+            .record_of_mut(place, token)
+            .and_then(|known| known.nets.as_mut())
+            .and_then(|nets| nets.iter_mut().find(|net| net.nested_id == nested_id))
+            .is_some_and(|net| net.count_line(stamp, delta));
+        if window || !counted {
+            return Touch::Nobody;
+        }
         if delta != 0 {
-            let net = self
-                .record_of_mut(place, token)
-                .and_then(|known| known.nets.as_mut())
-                .and_then(|nets| nets.iter_mut().find(|net| net.nested_id == nested_id));
-            if let Some(net) = net {
-                net.count = net.count.saturating_add_signed(delta);
-                if !window {
-                    self.touched.push(token);
-                }
-            }
+            self.touched.push(token);
         }
-        if window {
-            Touch::Nobody
-        } else {
-            Touch::Held(token)
-        }
+        Touch::Held(token)
     }
 
     /// A state's `abandoned` in this net's ids, a firing of a transition
@@ -2563,7 +2723,7 @@ impl Mirror {
                     ..AbandonedFiring::new(FiringId::new(each.firing), transition)
                 }),
                 None => {
-                    warn!(
+                    warned!(
                         "skipped an abandoned firing of {:?}, which is not a transition of the net",
                         each.transition
                     );
@@ -2573,19 +2733,34 @@ impl Mirror {
             .collect()
     }
 
+    /// Whether what an `enabled` tells gives a transition another due
+    /// instant than it has here, none among them.
+    pub(crate) fn moves_a_due(&self, changes: &BTreeMap<String, Enabling>) -> bool {
+        changes.iter().any(|(name, told)| {
+            let held = self
+                .transition_ids
+                .get(name)
+                .and_then(|&id| self.transition(id))
+                .and_then(|record| record.due);
+            held != told.due.as_deref().and_then(crate::clock::parse)
+        })
+    }
+
     /// Applies what an `enabled` notification told: each transition it
     /// names takes the degree, the waiting, the firable, what outranks it
-    /// and whether its priority failed as it says, and is enabled while
+    /// and whether its enabling or its priority failed as it says, and is
+    /// enabled while
     /// either of the first two is said; one it does not name keeps what it
-    /// had. A name the net does not have is passed over. The
-    /// capacity, when it came with them, replaces the one kept.
+    /// had. A name the net does not have is passed over. The thread
+    /// limit and the threads in use, when they came with them, replace
+    /// those kept.
     pub(crate) fn apply_enabled(
         &mut self,
         changes: &BTreeMap<String, Enabling>,
-        capacity: Option<&wire::Capacity>,
+        threads: Option<&wire::ThreadLimit>,
     ) {
-        if let Some(capacity) = capacity {
-            self.capacity = Some(capacity_of(capacity));
+        if let Some(threads) = threads {
+            self.threads = Some(thread_limit_of(threads));
         }
         for (name, told) in changes {
             let Some(&id) = self.transition_ids.get(name) else {
@@ -2603,6 +2778,7 @@ impl Mirror {
                 record.firable = told.firable;
                 record.waiting_for_thread = told.waiting_for_thread;
                 record.outranked_by = told.outranked_by.as_ref().map(outranker);
+                record.enabling_failed = told.enabling_failed;
                 record.priority_failed = told.priority_failed;
                 record.enabled_since = instant(told.enabled_since.as_deref());
                 record.due = instant(told.due.as_deref());
@@ -2616,18 +2792,13 @@ impl Mirror {
         self.enabled_stamp += 1;
     }
 
-    /// Records whether the net process is running.
-    pub(crate) fn set_running(&mut self, running: bool) {
-        self.running = running;
-    }
-
     /// Records the last heartbeat.
     pub(crate) fn set_heartbeat(&mut self, heartbeat: Heartbeat) {
         self.last_heartbeat = Some(heartbeat);
     }
 
     /// Whether the last heartbeat's counts disagree with this mirror's, so
-    /// that the state is read again: written at this mirror's version, of
+    /// that the state is read again: written at this mirror's stamp, of
     /// a loaded net that has no net inside it to count, whose firings in
     /// flight or abandoned functions number otherwise than the heartbeat
     /// says. A net with nets inside is not checked: its state lists its
@@ -2641,7 +2812,7 @@ impl Mirror {
             .iter()
             .all(|place| !place.nested && place.kind != PlaceKind::Subnet);
         alone
-            && beat.marking_version == self.marking_version
+            && beat.marking_stamp == self.marking_stamp
             && (beat.reserved != self.reserved_count() as u64
                 || beat.in_flight != self.in_flight_count() as u64
                 || beat.between_tries != self.between_tries_count() as u64
@@ -2676,6 +2847,22 @@ impl Mirror {
         }
     }
 
+    /// Takes the new marking stamp of each subnet whose ports a line of this
+    /// net changed, by subnet place, as the line gives them (protocol
+    /// §12.7): what its entry is as of, the count moved by the line itself.
+    fn move_subnets(&mut self, stamps: BTreeMap<String, u64>) {
+        for (name, stamp) in stamps {
+            let subnet = self
+                .place_id(&name)
+                .ok()
+                .and_then(|place| self.place_mut(place))
+                .and_then(|record| record.subnet.as_mut());
+            if let Some(net) = subnet {
+                net.marking_stamp = net.marking_stamp.max(stamp);
+            }
+        }
+    }
+
     /// A token the connection's filter hides came into `place` or left it
     /// (protocol §13.4): only the count can be kept, and only an arrival or
     /// a departure moves it.
@@ -2689,12 +2876,30 @@ impl Mirror {
         }
     }
 
+    /// The tokens of this net's own that told changes of its port places
+    /// name as changed, or put or put back into a port by the net on the
+    /// other side, as [`changed_tokens`] reads a notification: a subnet's
+    /// own, never those of the ports of this net's subnet places.
+    pub(crate) fn told_changed(&self, changes: &[Told]) -> Vec<TokenId> {
+        changes
+            .iter()
+            .filter(|told| {
+                matches!(
+                    told.change,
+                    Change::Changed { .. } | Change::Put { .. } | Change::PutBack { .. }
+                )
+            })
+            .filter(|told| self.owner(told.place).is_none())
+            .filter_map(|told| token_id(told.id.as_deref()?).ok())
+            .collect()
+    }
+
     /// Applies changes of this net's port places that the net on the other
     /// side of the ports told (protocol §12.7, "One place, two views"), at
-    /// `version`, the value its notification gives for this net: an outer
+    /// `stamp`, the value its notification gives for this net: an outer
     /// firing that took from or put into a port of this net, a subnet, or a
     /// subnet's own firing at a port of one of this net's subnet places.
-    /// Whatever the changes, this net's version moves by one, under the
+    /// Whatever the changes, this net's stamp moves by one, under the
     /// rule of [`apply`](Mirror::apply): at or below the mirror's it is
     /// stale and applies nothing, beyond the next it is a gap.
     ///
@@ -2707,19 +2912,18 @@ impl Mirror {
     /// subnet's own events move it ([`apply_nested`](Mirror::apply_nested)).
     pub(crate) fn apply_told(
         &mut self,
-        version: u64,
-        running: Option<bool>,
+        stamp: u64,
         changes: &[Told],
         tell: bool,
     ) -> Result<Applied, Gap> {
-        if version <= self.marking_version {
+        if stamp <= self.marking_stamp {
             return Ok(Applied { queued: 0 });
         }
-        let expected = self.marking_version + 1;
-        if version != expected {
-            return Err(Gap::Version {
+        let expected = self.marking_stamp + 1;
+        if stamp != expected {
+            return Err(Gap::Stamp {
                 expected,
-                got: version,
+                got: stamp,
             });
         }
         // Every id first, so that an error leaves the mirror as it was.
@@ -2807,6 +3011,7 @@ impl Mirror {
                             if keys.is_some() {
                                 known.keys = keys;
                             }
+                            self.note_replaced(place, token);
                         }
                         None => unknown.push((place, id)),
                     }
@@ -2825,10 +3030,7 @@ impl Mirror {
                 self.events.push(event);
             }
         }
-        self.marking_version = version;
-        if let Some(running) = running {
-            self.running = running;
-        }
+        self.marking_stamp = stamp;
         if unknown.is_empty() {
             Ok(Applied {
                 queued: self.events.len() - before,
@@ -2871,40 +3073,38 @@ impl Mirror {
         })
     }
 
-    /// Applies one state notification at the next version, queueing the
+    /// Applies one state notification at the next stamp, queueing the
     /// events it means for the view. A non-state notification is ignored
     /// here.
     ///
-    /// A version at or below the mirror's is stale and applies nothing,
+    /// A stamp at or below the mirror's is stale and applies nothing,
     /// without being a gap: the mirror already reflects it. On a pipe that
     /// cannot happen; over a relay a `get_state` answer can overtake the
-    /// notifications it already reflects (DESIGN §3.4). A version above the
+    /// notifications it already reflects (DESIGN §3.4). A stamp above the
     /// next, or a name or id that cannot be read, applies nothing and is a
     /// gap. Tokens the mirror does not know are applied as far as they can
-    /// be (the count still moves, the known tokens still move, the version
+    /// be (the count still moves, the known tokens still move, the stamp
     /// still advances) and then reported, so the caller can page their
     /// places.
     pub(crate) fn apply(&mut self, notification: Notification) -> Result<Applied, Gap> {
-        let Some(version) = notification.state_version() else {
+        let Some(stamp) = notification.state_stamp() else {
             return Ok(Applied { queued: 0 });
         };
-        if version <= self.marking_version {
+        if stamp <= self.marking_stamp {
             return Ok(Applied { queued: 0 });
         }
-        let expected = self.marking_version + 1;
-        if version != expected {
-            return Err(Gap::Version {
+        let expected = self.marking_stamp + 1;
+        if stamp != expected {
+            return Err(Gap::Stamp {
                 expected,
-                got: version,
+                got: stamp,
             });
         }
         let before = self.events.len();
-        let running = notification.running();
+        let across = notification.subnet_stamps().cloned();
         let unknown = self.translate(notification)?;
-        self.marking_version = version;
-        if let Some(running) = running {
-            self.running = running;
-        }
+        self.marking_stamp = stamp;
+        self.move_subnets(across.unwrap_or_default());
         if unknown.is_empty() {
             Ok(Applied {
                 queued: self.events.len() - before,
@@ -3089,13 +3289,21 @@ impl Mirror {
                 let kind = failure_kind(&kind);
                 let holder = self.own_holder(firing, t);
                 if abandoned {
-                    // Its function runs on: it keeps what it read, and holds
-                    // what it put back, until its return is told.
+                    // Its function has not returned: it keeps what it read, and
+                    // holds what it put back, until its return is told.
                     for &(place, token) in &taken {
                         self.hold(place, token, holder.clone());
                     }
+                    // A function the net is given fails a firing whose
+                    // function runs on only where a try ran out of time and
+                    // the wait between tries then failed: its function was
+                    // let go of as timed out, as a state lists it.
+                    let why = match kind {
+                        FailureKind::NetFunction => FailureKind::TimedOut,
+                        kind => kind,
+                    };
                     self.abandoned.push(AbandonedFiring {
-                        kind: Some(kind),
+                        kind: Some(why),
                         launched_at,
                         ..AbandonedFiring::new(firing, t)
                     });
@@ -3114,8 +3322,8 @@ impl Mirror {
             // A try failed and another follows: the firing keeps its tokens
             // and its room, out of flight, and waits between tries, its
             // tokens drawn where they stood, held, as a reservation's are.
-            // Its function, timed out and running on, is abandoned until it
-            // returns.
+            // Its function, out of time and not returned, is abandoned until
+            // it returns.
             Notification::TryFailed {
                 firing,
                 transition,
@@ -3276,6 +3484,7 @@ impl Mirror {
                     if keys.is_some() {
                         known.keys = keys;
                     }
+                    self.note_replaced(p, token);
                 }
                 self.events.push(Event::Mutated {
                     place: p,
@@ -3330,7 +3539,7 @@ impl Mirror {
             }
             // A wire parameter name cannot become the `&'static str` type
             // name `Event::ParamChanged` holds, and the view ignores it.
-            // Every other notification moves no version and never gets here.
+            // Every other notification moves no stamp and never gets here.
             _ => {}
         }
         Ok(unknown)
@@ -3375,6 +3584,17 @@ impl Mirror {
         let (taken, ids) = taken_by(tokens);
         self.doubt |= self.projected && self.short_of_arcs(t, Some(taken.len()), None);
         let took = self.take_all(&taken, &ids, true, unknown);
+        // By the arcs that took them, the tokens the mirror knew.
+        let took_by = tokens
+            .iter()
+            .map(|(token, _)| token)
+            .filter(|token| token.does == Does::Take)
+            .filter(|token| {
+                took.iter()
+                    .any(|(id, known)| *id == token.id && known.place == token.place)
+            })
+            .map(by_arc)
+            .collect();
         self.move_inside(taken.iter().map(|(place, _)| *place), -1);
         let holder = wire::Holder {
             reserved: reserved_at.is_some(),
@@ -3390,6 +3610,7 @@ impl Mirror {
             None => Stage::InFlight(1),
         };
         let out_of = taken.iter().map(|(place, _)| *place).collect();
+        let took = (took, took_by);
         let flight = Flight::listed(t, stage, None, took, FiringLimits::default(), out_of);
         self.flights.insert(
             firing,
@@ -3521,9 +3742,9 @@ impl Mirror {
     /// the newest. A token passed on under the id it had when the firing
     /// took it (`took`, what was known of each) is that very token, its
     /// nets with it, since the libraries refuse a pass-on whose nets
-    /// differ: it keeps them, with what the firing's body wrote into them
-    /// counted, and is not read again. Then what the firing took and did
-    /// not put back gives its slot up.
+    /// differ: it keeps them, with what the firing's transition function
+    /// wrote into them counted, and is not read again. Then what the firing
+    /// took and did not put back gives its slot up.
     fn put_all(
         &mut self,
         made: Vec<Arrival>,
@@ -3589,9 +3810,9 @@ impl Mirror {
 
     /// Counts a `nested` of a net held by a token a launch took, on the
     /// token in flight, which a landing that passes it on keeps. One whose
-    /// count can no longer be told (`None`, an inner `reloaded`) is read
-    /// again once it lands or is put back.
-    fn count_in_flight(&mut self, nested_id: &str, delta: Option<isize>) {
+    /// net was replaced wholesale is read again once it lands or is put
+    /// back.
+    fn count_in_flight(&mut self, nested_id: &str, line: &InsideLine) {
         for (token, known) in self
             .flights
             .values_mut()
@@ -3605,9 +3826,11 @@ impl Mirror {
             else {
                 continue;
             };
-            match delta {
-                Some(delta) => net.count = net.count.saturating_add_signed(delta),
-                None => {
+            match *line {
+                InsideLine::Moved { stamp, delta } => {
+                    net.count_line(stamp, delta);
+                }
+                InsideLine::Replaced => {
                     self.recount.insert(*token);
                 }
             }
@@ -3644,6 +3867,34 @@ impl Mirror {
         }
     }
 
+    /// Notes a token a caller replaced in place in a nested place: the
+    /// replacement brings nets of its own, under nested ids of their own,
+    /// and a `mutated` carries no `nets` (protocol §12.2), so the nets known
+    /// of the token are not its nets now. They are forgotten, the token's
+    /// nets not known until it is read, as of one that arrived by a
+    /// notification, and it is read whether or not anything shows it. A
+    /// port's token is read through its subnet (§12.7), never asked of this
+    /// net.
+    fn note_replaced(&mut self, place: PlaceId, token: TokenId) {
+        let nested = self
+            .place(place)
+            .is_some_and(|record| record.nested && !matches!(record.kind, PlaceKind::Port(_)));
+        if !nested {
+            return;
+        }
+        let Some(mut known) = self.remove_known(place, token) else {
+            return;
+        };
+        self.unindex(&known);
+        known.nets = None;
+        self.insert_known(token, known);
+        // Its badge goes until the read says its count.
+        self.touched.push(token);
+        if !self.landed_nested.contains(&token) {
+            self.landed_nested.push(token);
+        }
+    }
+
     /// A failure's tokens: each one is back where it stood in its place,
     /// in the slot it kept since its launch took it. A token the mirror
     /// still holds there is left alone; one a launch took comes back as it
@@ -3661,9 +3912,9 @@ impl Mirror {
             if self.holds(place, token) {
                 continue;
             }
-            // Nothing is read again: what a body writes into a token's
-            // nets lands with its firing, and a failure leaves them as
-            // they were.
+            // Nothing is read again: what a transition function writes into
+            // a token's nets lands with its firing, and a failure leaves
+            // them as they were.
             let back = match flying.iter().position(|(t, _)| *t == token) {
                 Some(at) => {
                     let (_, record) = flying.swap_remove(at);
@@ -3708,9 +3959,10 @@ impl Mirror {
                     let keys = self.keys_of(place, token.keys);
                     fresh.push((id, token.label, token.fill, token.nets, keys, token.held_by));
                 }
-                Err(_) => warn!(
+                Err(_) => warned!(
                     "skipped token {:?} in a page of {:?}: its id is not a decimal integer",
-                    token.id, page.place
+                    token.id,
+                    page.place
                 ),
             }
         }
@@ -3792,6 +4044,7 @@ impl Mirror {
 
     /// The firable transitions, in declaration order, as the state and the
     /// `enabled` notifications since told them.
+    #[cfg(test)]
     pub(crate) fn firable(&self) -> Vec<TransitionId> {
         self.transitions
             .iter()
@@ -3824,6 +4077,18 @@ impl Mirror {
             .values()
             .filter(|flight| flight.between_tries)
             .count()
+    }
+
+    /// How each firing of `transition` that waits stands.
+    pub(crate) fn firings_waiting(&self, transition: TransitionId) -> Vec<FiringWaits> {
+        self.flights
+            .values()
+            .filter(|flight| flight.transition == transition && flight.waits())
+            .map(|flight| FiringWaits {
+                cancel_asked: flight.cancel_asked,
+                between_tries: flight.between_tries,
+            })
+            .collect()
     }
 
     /// Every firing between tries by its id, in the order of the ids, with
@@ -3902,39 +4167,29 @@ impl Mirror {
         drawn
     }
 
-    /// What each firing reserved or between tries took, by its id, oldest
-    /// first: the tokens drawn in their places until its launch.
-    pub(crate) fn waiting_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
-        let mut takes: Vec<(FiringId, Vec<(PlaceId, TokenId)>)> = self
+    /// What each firing reserved or between tries took, each token with
+    /// the input arc that took it, by its id, oldest first: the tokens
+    /// drawn in their places until its launch.
+    pub(crate) fn waiting_takes(&self) -> Vec<(FiringId, Vec<PlacedToken>)> {
+        let mut takes: Vec<(FiringId, Vec<PlacedToken>)> = self
             .flights
             .iter()
             .filter(|(_, flight)| flight.waits())
-            .map(|(firing, flight)| {
-                let took = flight
-                    .took
-                    .iter()
-                    .map(|(token, known)| (known.place, *token));
-                (*firing, took.collect())
-            })
+            .map(|(firing, flight)| (*firing, flight.took_by.clone()))
             .collect();
         takes.sort_by_key(|(firing, _)| firing.get());
         takes
     }
 
-    /// What each firing in flight took, by its id, oldest first: the
-    /// tokens a try that fails sends back to be drawn where they stood.
-    pub(crate) fn in_flight_takes(&self) -> Vec<(FiringId, Vec<(PlaceId, TokenId)>)> {
-        let mut takes: Vec<(FiringId, Vec<(PlaceId, TokenId)>)> = self
+    /// What each firing in flight took, as
+    /// [`waiting_takes`](Mirror::waiting_takes) gives it: the tokens
+    /// a try that fails sends back to be drawn where they stood.
+    pub(crate) fn in_flight_takes(&self) -> Vec<(FiringId, Vec<PlacedToken>)> {
+        let mut takes: Vec<(FiringId, Vec<PlacedToken>)> = self
             .flights
             .iter()
             .filter(|(_, flight)| !flight.waits())
-            .map(|(firing, flight)| {
-                let took = flight
-                    .took
-                    .iter()
-                    .map(|(token, known)| (known.place, *token));
-                (*firing, took.collect())
-            })
+            .map(|(firing, flight)| (*firing, flight.took_by.clone()))
             .collect();
         takes.sort_by_key(|(firing, _)| firing.get());
         takes
@@ -4012,15 +4267,15 @@ impl Mirror {
 
     /// Takes every place's count, and under a projection how many match,
     /// and the net's abandoned functions, from a state read at this
-    /// mirror's version with no tokens listed (`get_state {token_limit:
+    /// mirror's stamp with no tokens listed (`get_state {token_limit:
     /// 0}`): what keeps the counts true under a projection when a
     /// notification could not (DESIGN §3.6). Returns whether anything
     /// moved.
     pub(crate) fn reconcile(&mut self, state: &State) -> bool {
         let abandoned = self.abandoned_of(&state.abandoned);
-        let capacity = Some(capacity_of(&state.capacity));
-        let mut moved = abandoned != self.abandoned || capacity != self.capacity;
-        self.capacity = capacity;
+        let threads = Some(thread_limit_of(&state.threads));
+        let mut moved = abandoned != self.abandoned || threads != self.threads;
+        self.threads = threads;
         self.abandoned = abandoned;
         let names: Vec<String> = self
             .places
@@ -4039,8 +4294,12 @@ impl Mirror {
             if let Some(subnet) = record.subnet.as_mut()
                 && let Some(inside) = marking.and_then(|entry| entry.subnet.as_ref())
             {
-                moved |= subnet.count != inside.count;
-                subnet.count = inside.count;
+                let had = subnet.count;
+                if inside.marking_stamp >= subnet.marking_stamp {
+                    subnet.marking_stamp = inside.marking_stamp;
+                    subnet.count = inside.count;
+                }
+                moved |= subnet.count != had;
             }
             let count = marking.map_or(0, |marking| marking.count);
             let matching = marking.and_then(|marking| marking.matching);
@@ -4213,7 +4472,9 @@ impl Mirror {
             detail: record.detail.clone(),
             group: record.group.clone(),
             guard: record.guard.clone(),
-            inline: record.inline,
+            binding_function: record.binding_function.clone(),
+            placement_function: record.placement_function.clone(),
+            runs: record.runs,
             waits_for_launch: record.waits_for_launch,
             real_time_limit: record.real_time_limit,
             auto_concurrency: record.auto_concurrency,
@@ -4239,7 +4500,7 @@ fn instant(told: Option<&str>) -> Option<LaunchTime> {
     let told = told?;
     let read = crate::clock::parse(told);
     if read.is_none() {
-        warn!("ignored an instant that does not read: {told:?}");
+        warned!("ignored an instant that does not read: {told:?}");
     }
     read
 }
@@ -4254,7 +4515,7 @@ pub(crate) fn net_clock(told: &wire::Clock, now: std::time::SystemTime) -> Optio
             match told.rate.filter(|rate| rate.is_finite() && *rate >= 0.0) {
                 Some(rate) => Some(rate),
                 None => {
-                    warn!(
+                    warned!(
                         "ignored a simulated clock with no rate it can have: {:?}",
                         told.rate
                     );
@@ -4271,16 +4532,17 @@ pub(crate) fn net_clock(told: &wire::Clock, now: std::time::SystemTime) -> Optio
     })
 }
 
-/// The capacity a state or an `enabled` told, in the viewer's terms: a
+/// The thread limit a state or an `enabled` told, in the viewer's terms: a
 /// `per_thread` too large for the viewer is kept at the largest it holds.
-fn capacity_of(told: &wire::Capacity) -> Capacity {
-    Capacity::new(
-        told.threads,
+fn thread_limit_of(told: &wire::ThreadLimit) -> ThreadLimit {
+    ThreadLimit::new(
+        told.limit,
         told.in_use
             .iter()
-            .map(|&(per_thread, bodies)| (u32::try_from(per_thread).unwrap_or(u32::MAX), bodies))
+            .map(|&(per_thread, calls)| (u32::try_from(per_thread).unwrap_or(u32::MAX), calls))
             .collect(),
     )
+    .with_refused(told.refused)
 }
 
 /// A transition's `auto_concurrency` or `per_thread`, `field`, as a whole
@@ -4289,10 +4551,28 @@ fn capacity_of(told: &wire::Capacity) -> Capacity {
 fn at_least_one(transition: &str, field: &str, number: u64) -> Option<u32> {
     let read = u32::try_from(number).ok().filter(|&number| number >= 1);
     if read.is_none() {
-        warn!(
+        warned!(
             "transition {transition:?} has a {field} of {number}, read as not said: \
              it is from 1 to {}",
             u32::MAX
+        );
+    }
+    read
+}
+
+/// How a transition's function runs, from its `runs` (§5.1), or `None`,
+/// with a warning, for a word the protocol does not name.
+fn runs(transition: &str, runs: &str) -> Option<Runs> {
+    let read = match runs {
+        "thread" => Some(Runs::Thread),
+        "inline" => Some(Runs::Inline),
+        "async" => Some(Runs::Async),
+        _ => None,
+    };
+    if read.is_none() {
+        warned!(
+            "transition {transition:?} runs {runs:?}, read as not said: it is \"thread\", \
+             \"inline\" or \"async\""
         );
     }
     read
@@ -4305,7 +4585,7 @@ fn real_time_limit(transition: &str, seconds: f64) -> Option<Duration> {
         .then(|| Duration::try_from_secs_f64(seconds).ok())
         .flatten();
     if limit.is_none() {
-        warn!("transition {transition:?} has a real_time_limit of {seconds}, which is no limit");
+        warned!("transition {transition:?} has a real_time_limit of {seconds}, which is no limit");
     }
     limit
 }
@@ -4319,6 +4599,15 @@ fn guard_summary(guard: &wire::Guard) -> GuardSummary {
             guards: guards.iter().map(guard_summary).collect(),
         },
         wire::Guard::Function { name } => GuardSummary::Function { name: name.clone() },
+    }
+}
+
+/// A token a firing took, by its place and the input arc that took it.
+fn by_arc(token: &InputToken) -> PlacedToken {
+    PlacedToken {
+        arc: token.arc,
+        place: token.place,
+        id: token.id,
     }
 }
 
@@ -4365,19 +4654,30 @@ fn outranker(told: &wire::OutrankedBy) -> Outranker {
     }
 }
 
-/// A failure's `kind` as the core's: `"result"` is a result that could not
-/// be placed, `"timed_out"` a firing past its real-time limit,
-/// `"deadline_passed"` one that had not landed when the net's clock read
-/// its net-time deadline, `"cancelled"` a firing cancelled or dropped, and
-/// any other word, `"body"` and those this version does not know, the
-/// body's failing.
+/// A failure's `kind` as the core's: `"transition_function"` is the
+/// transition function's failing, `"placement_function"` the placement
+/// function's, `"net_function"` that of a function the net is given (a
+/// deadline at the launch, a wait between tries), `"token_copy"` a copy of
+/// a token that failed as a Python net's later try launched,
+/// `"parameter_copy"` a copy of a Rust net's parameter that failed as a
+/// later try launched, `"result"` a result that could not be placed,
+/// `"timed_out"` a firing past its real-time limit, `"deadline_passed"` one
+/// that had not landed when the net's clock read its net-time deadline,
+/// `"cancelled"` a firing cancelled or dropped. Any other word, an older
+/// runner's `"body"` and those this version does not know, reads as the
+/// transition function's failing.
 pub(crate) fn failure_kind(kind: &str) -> FailureKind {
     match kind {
+        "transition_function" => FailureKind::TransitionFunction,
+        "placement_function" => FailureKind::PlacementFunction,
+        "net_function" => FailureKind::NetFunction,
+        "token_copy" => FailureKind::TokenCopy,
+        "parameter_copy" => FailureKind::ParameterCopy,
         "result" => FailureKind::Unplaced,
         "timed_out" => FailureKind::TimedOut,
         "deadline_passed" => FailureKind::DeadlinePassed,
         "cancelled" => FailureKind::Cancelled,
-        _ => FailureKind::Body,
+        _ => FailureKind::TransitionFunction,
     }
 }
 
@@ -4473,13 +4773,13 @@ mod tests {
     }
 
     /// Two places and a transition between them, `1` and `2` in `A`, at
-    /// `version`.
-    fn mirror_at(version: u64) -> Mirror {
+    /// `stamp`.
+    fn mirror_at(stamp: u64) -> Mirror {
         let state: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 3, "runtime": "python", "net": "n", "generation": 1,
-                "marking_version": version, "running": false,
+                "protocol_version": 4, "runtime": "python", "net": "n", "generation": 1,
+                "marking_stamp": stamp, "running": false, "running_stamp": 0,
                 "topology": {
                     "places": [place("A"), place("B")],
                     "tie_break": "first_declared",
@@ -4491,26 +4791,26 @@ mod tests {
                 "transitions": {},
                 "marking": {"places": {"A": {"count": 2, "tokens": [
                     {"id": "1", "label": "one"}, {"id": "2", "label": "two"}]}}},
-                "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+                "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
             }),
         )
         .expect("the state reads");
         Mirror::from_state(state).expect("the mirror builds")
     }
 
-    /// The state of `net` with `topology` and `marking`, at `version`.
-    fn state_of(net: &str, version: u64, topology: Value, marking: Value) -> Value {
+    /// The state of `net` with `topology` and `marking`, at `stamp`.
+    fn state_of(net: &str, stamp: u64, topology: Value, marking: Value) -> Value {
         json!({
-            "protocol_version": 3, "runtime": "rust", "net": net, "generation": 1,
-            "marking_version": version, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": net, "generation": 1,
+            "marking_stamp": stamp, "running": false, "running_stamp": 0,
             "topology": topology, "transitions": {}, "marking": {"places": marking},
-            "progress": no_progress(), "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "progress": no_progress(), "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         })
     }
 
-    /// A mirror of `net` with `topology` and `marking`, at `version`.
-    fn mirror_of(net: &str, version: u64, topology: Value, marking: Value) -> Mirror {
-        let state: State = wire::decode("get_state", state_of(net, version, topology, marking))
+    /// A mirror of `net` with `topology` and `marking`, at `stamp`.
+    fn mirror_of(net: &str, stamp: u64, topology: Value, marking: Value) -> Mirror {
+        let state: State = wire::decode("get_state", state_of(net, stamp, topology, marking))
             .expect("the state reads");
         Mirror::from_state(state).expect("the mirror builds")
     }
@@ -4534,6 +4834,7 @@ mod tests {
             filter: filter.as_ref().map(FilterSummary::of),
             reaches: Vec::new(),
             cancels_reserved: false,
+            chosen: false,
         }
     }
 
@@ -4791,6 +5092,7 @@ mod tests {
             filter,
             reaches: Vec::new(),
             cancels_reserved: false,
+            chosen: false,
         };
         let one = Count::One;
         assert_eq!(
@@ -5003,11 +5305,11 @@ mod tests {
         );
     }
 
-    /// The places an input arc says its body changes in its tokens' nets
-    /// (protocol §5.1, the conformance net `trays`) are carried on the arc
-    /// beside what it does and its filter, each with what the body puts
-    /// there, the arc it passes on and what it removes there, as the core
-    /// resolves them. An arc
+    /// The places an input arc says its transition function changes in its
+    /// tokens' nets (protocol §5.1, the conformance net `trays`) are
+    /// carried on the arc beside what it does and its filter, each with
+    /// what the function puts there, the arc it passes on and what it
+    /// removes there, as the core resolves them. An arc
     /// that names none carries none. `"mutate"` is a word this version does
     /// not know: the arc is kept as unknown, its entries with it, and its
     /// place gets no cells for them, which only an arc that takes gives.
@@ -5078,6 +5380,7 @@ mod tests {
                     filter: None,
                     reaches: Vec::new(),
                     cancels_reserved: false,
+                    chosen: false,
                 },
                 ArcSummary::Input {
                     name: "unit".into(),
@@ -5093,6 +5396,7 @@ mod tests {
                         None,
                     )],
                     cancels_reserved: false,
+                    chosen: false,
                 },
                 ArcSummary::Output {
                     name: "unit".into(),
@@ -5127,6 +5431,7 @@ mod tests {
                         ),
                     ],
                     cancels_reserved: true,
+                    chosen: false,
                 },
                 // An output arc has no reaches: what one sends is dropped.
                 ArcSummary::Output {
@@ -5145,6 +5450,7 @@ mod tests {
                     filter: None,
                     reaches: Vec::new(),
                     cancels_reserved: false,
+                    chosen: false,
                 },
                 ArcSummary::Input {
                     name: "unit".into(),
@@ -5163,6 +5469,7 @@ mod tests {
                         }),
                     )],
                     cancels_reserved: false,
+                    chosen: false,
                 },
                 ArcSummary::Output {
                     name: "report".into(),
@@ -5252,6 +5559,41 @@ mod tests {
         );
     }
 
+    /// A transition's placement function is read by its name, as the wire
+    /// writes it (protocol §5.1, the kitchen's `Line Up`); a transition
+    /// with none, or with a `placement_function` of `null`, has none.
+    #[test]
+    fn a_transitions_placement_function_is_read_by_its_name() {
+        let mirror = mirror_of(
+            "kitchen",
+            0,
+            json!({
+                "places": [],
+                "tie_break": "first_declared",
+                "transitions": [
+                    transition("Cook"),
+                    transition_with("Line Up", json!({"placement_function": {"function": "soup_salad_soup"}})),
+                    transition_with("Rest", json!({"placement_function": null})),
+                ],
+                "arcs": [],
+            }),
+            json!({}),
+        );
+        let placements: Vec<(String, Option<String>)> = mirror
+            .transition_summaries()
+            .into_iter()
+            .map(|transition| (transition.name, transition.placement_function))
+            .collect();
+        assert_eq!(
+            placements,
+            [
+                ("Cook".to_string(), None),
+                ("Line Up".to_string(), Some("soup_salad_soup".to_string())),
+                ("Rest".to_string(), None),
+            ]
+        );
+    }
+
     /// A query in the protocol's shape (§13.3): every standard filter with
     /// `"function"`, a fixed value or a parameter by name, a designer's
     /// filter by its name, and the places and the prefix beside the filter,
@@ -5296,14 +5638,14 @@ mod tests {
         );
     }
 
-    /// The traffic light (protocol §11) at `version`, every place, arc and
+    /// The traffic light (protocol §11) at `stamp`, every place, arc and
     /// guard, with `marking`: the light one place, `Light`, whose token is
     /// its colour, `Go` draining `Waiting` and reading `Light` while its
     /// guard says yes, `Change` taking the light and writing it back.
-    fn traffic_light_at(version: u64, marking: Value) -> Mirror {
+    fn traffic_light_at(stamp: u64, marking: Value) -> Mirror {
         mirror_of(
             "traffic-light",
-            version,
+            stamp,
             json!({
                 "places": [place("Light"), place("Waiting"), place("Passed")],
                 "tie_break": "first_declared",
@@ -5348,7 +5690,7 @@ mod tests {
                 "params": {"firing": 1, "transition": "Go",
                            "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "cars", "place": "Waiting", "id": "2", "does": "take"},
                                       {"arc": "light", "place": "Light", "id": "1", "does": "read"}],
-                           "marking_version": 5, "running": false},
+                           "marking_stamp": 5, "running": false, "running_stamp": 0},
             }))
             .expect("the notification reads")
         };
@@ -5373,20 +5715,20 @@ mod tests {
             "method": "launched",
             "params": {"firing": 1, "transition": "Change",
                        "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "light", "place": "Light", "id": "1", "does": "take"}],
-                       "marking_version": 5, "running": false},
+                       "marking_stamp": 5, "running": false, "running_stamp": 0},
         }))
         .expect("the notification reads");
         assert_eq!(changing.apply(change), Ok(Applied { queued: 1 }));
         assert!(!changing.doubt, "the light, its one take, listed");
     }
 
-    fn launched(version: u64, token: &str) -> Notification {
+    fn launched(stamp: u64, token: &str) -> Notification {
         serde_json::from_value(json!({
             "method": "launched",
-            "params": {"firing": version, "transition": "T",
+            "params": {"firing": stamp, "transition": "T",
                        "launched_at": "2026-12-08T10:00:00.000Z",
                        "tokens": [{"arc": "a", "place": "A", "id": token, "does": "take"}],
-                       "marking_version": version, "running": true},
+                       "marking_stamp": stamp, "running": true, "running_stamp": 1},
         }))
         .expect("the notification reads")
     }
@@ -5413,10 +5755,11 @@ mod tests {
         )
     }
 
-    /// A state notification of `method` at `version` with `params`.
-    fn told(method: &str, version: u64, mut params: Value) -> Notification {
-        params["marking_version"] = json!(version);
+    /// A state notification of `method` at `stamp` with `params`.
+    fn told(method: &str, stamp: u64, mut params: Value) -> Notification {
+        params["marking_stamp"] = json!(stamp);
         params["running"] = json!(false);
+        params["running_stamp"] = json!(0);
         serde_json::from_value(json!({"method": method, "params": params}))
             .expect("the notification reads")
     }
@@ -5437,7 +5780,7 @@ mod tests {
 
     /// `T`'s failure as firing `firing`, putting `taken` back into `A`.
     fn put_back(firing: u64, taken: &str) -> Value {
-        json!({"firing": firing, "transition": "T", "kind": "body", "error": "boom",
+        json!({"firing": firing, "transition": "T", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "a", "place": "A", "id": taken}]})
     }
 
@@ -5491,7 +5834,7 @@ mod tests {
                 "Crane": {"count": 1, "out": 0, "coming": 0,
                           "tokens": [{"id": "4", "label": "p4"}]},
                 "Inbox": {"count": 1, "tokens": [{"id": "5", "label": "car"}]},
-                "Garage": {"subnet": {"nested_id": "9", "path": [], "count": 3},
+                "Garage": {"subnet": {"nested_id": "9", "path": [], "marking_stamp": 0, "count": 3},
                            "ports": {"Bay": {"count": 3, "out": 0, "coming": 0,
                                              "tokens": [{"id": "1", "label": "a"},
                                                         {"id": "2", "label": "b"},
@@ -5735,7 +6078,7 @@ mod tests {
             .apply(told(
                 "failed",
                 8,
-                json!({"firing": 2, "transition": "Lift", "kind": "body", "error": "boom",
+                json!({"firing": 2, "transition": "Lift", "kind": "transition_function", "error": "boom",
                        "put_back": [{"arc": "parcels", "place": "Pile", "id": "2"}]}),
             ))
             .expect("it applies");
@@ -5879,8 +6222,8 @@ mod tests {
         let state: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
-                "marking_version": 0, "running": false,
+                "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
+                "marking_stamp": 0, "running": false, "running_stamp": 0,
                 "topology": {
                     "places": [place("A"), place("B")],
                     "tie_break": "first_declared",
@@ -5905,7 +6248,7 @@ mod tests {
                     {"id": "1", "label": "one"}, {"id": "2", "label": "two"}]}}},
                 "progress": {"counts": {"reserved": 5, "launched": 5, "landed": 4, "failed": 1},
                              "last_landed": "U", "last_progress_at": "2026-12-06T10:00:00Z"},
-                "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+                "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
             }),
         )
         .expect("the state reads");
@@ -5958,26 +6301,29 @@ mod tests {
         assert_eq!(mirror.progress.last_landed.as_deref(), Some("T"));
     }
 
-    /// A transition's inline and real-time limit are kept, a limit that is
-    /// no limit as not said, and a transition that leaves either out is
-    /// refused, naming it; the state's abandoned functions are kept by
+    /// How a transition's function runs and its real-time limit are kept,
+    /// a word the protocol does not name and a limit that is no limit as
+    /// not said, and a transition that leaves either out is refused,
+    /// naming it; the state's abandoned functions are kept by
     /// their transitions, with why and when, one of a transition the net
     /// does not have skipped. A failure out of time is told as the core's;
     /// one that says its function was abandoned adds it, with why and its
     /// launch, and no state is read again; `function_returned` drops it
-    /// and moves the version.
+    /// and moves the stamp.
     #[test]
-    fn the_limit_inline_and_the_abandoned_functions_are_kept() {
+    fn how_a_function_runs_its_limit_and_the_abandoned_functions_are_kept() {
         let whole = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("A"), place("B")],
                 "tie_break": "first_declared",
                 "transitions": [
-                    transition_with("T", json!({"inline": false, "waits_for_launch": false, "real_time_limit": 0.05, "tries": 1, "switched_off_when_failed": false})),
-                    transition_with("U", json!({"inline": true, "waits_for_launch": false, "real_time_limit": -1.0, "tries": 1, "switched_off_when_failed": false})),
+                    transition_with("T", json!({"runs": "thread", "waits_for_launch": false, "real_time_limit": 0.05, "tries": 1, "switched_off_when_failed": false})),
+                    transition_with("U", json!({"runs": "inline", "waits_for_launch": false, "real_time_limit": -1.0, "tries": 1, "switched_off_when_failed": false})),
                     transition("V"),
+                    transition_with("W", json!({"runs": "async"})),
+                    transition_with("X", json!({"runs": "fibre"})),
                 ],
                 "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
                           "does": "take"},
@@ -5991,18 +6337,35 @@ mod tests {
                            "launched_at": "2026-12-08T10:00:00.000Z"},
                           {"firing": 9, "transition": "Gone", "kind": "timed_out",
                            "launched_at": "2026-12-08T10:00:00.000Z"}],
-            "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let state: State = wire::decode("get_state", whole.clone()).expect("the state reads");
         let mut mirror = Mirror::from_state(state).expect("the mirror builds");
         let (t, u) = (TransitionId::new(0), TransitionId::new(1));
         let read = |id| {
             let summary = mirror.transition_summary(id).expect("a transition");
-            (summary.inline, summary.real_time_limit)
+            (summary.runs, summary.real_time_limit)
         };
-        assert_eq!(read(t), (Some(false), Some(Duration::from_millis(50))));
-        assert_eq!(read(u), (Some(true), None), "a limit below zero is none");
-        for field in ["inline", "real_time_limit"] {
+        let five_minutes = Some(Duration::from_secs(300));
+        assert_eq!(
+            read(t),
+            (Some(Runs::Thread), Some(Duration::from_millis(50)))
+        );
+        assert_eq!(
+            read(u),
+            (Some(Runs::Inline), None),
+            "a limit below zero is none"
+        );
+        assert_eq!(
+            read(TransitionId::new(3)),
+            (Some(Runs::Async), five_minutes)
+        );
+        assert_eq!(
+            read(TransitionId::new(4)),
+            (None, five_minutes),
+            "a word the protocol does not name is not said"
+        );
+        for field in ["runs", "real_time_limit"] {
             let mut bare = whole.clone();
             bare["topology"]["transitions"][2]
                 .as_object_mut()
@@ -6019,7 +6382,8 @@ mod tests {
         };
         assert_eq!(mirror.abandoned, [abandoned(2, u, FailureKind::Cancelled)]);
 
-        // Out of time, its body returned late: told, and nothing abandoned.
+        // Out of time, its function returned late: told, and nothing
+        // abandoned.
         mirror
             .apply(told("launched", 1, take(3, "1")))
             .expect("applies");
@@ -6037,7 +6401,7 @@ mod tests {
         assert_eq!(ids(&mirror, 0), [1], "its token back");
         assert_eq!(mirror.abandoned.len(), 1, "nothing abandoned");
 
-        // Out of time, its function still running: listed at once, with
+        // Out of time, its function not returned: listed at once, with
         // why and its launch, and its token held.
         let mut launch = take(4, "1");
         launch["launched_at"] = json!("2026-12-08T10:00:00.000Z");
@@ -6068,6 +6432,7 @@ mod tests {
             nested_id: None,
             reserved: false,
             between_tries: false,
+            cancel_asked: false,
         };
         assert_eq!(
             mirror.holders_of(PlaceId::new(0), TokenId::new(1)),
@@ -6075,12 +6440,12 @@ mod tests {
             "the token put back is held until its function returns"
         );
 
-        // A state at the same version lists the same: nothing moves.
+        // A state at the same stamp lists the same: nothing moves.
         let again: State = wire::decode(
             "get_state",
             json!({
-                "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
-                "marking_version": 4, "running": false,
+                "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
+                "marking_stamp": 4, "running": false, "running_stamp": 0,
                 "topology": {"places": [], "transitions": [], "arcs": [],
                              "tie_break": "first_declared"},
                 "transitions": {},
@@ -6090,7 +6455,7 @@ mod tests {
                                "launched_at": "2026-12-08T10:00:00.000Z"},
                               {"firing": 4, "transition": "T", "kind": "timed_out",
                                "launched_at": "2026-12-08T10:00:00.000Z"}],
-                "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+                "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
             }),
         )
         .expect("the state reads");
@@ -6104,7 +6469,7 @@ mod tests {
             ))
             .expect("applies");
         assert_eq!(applied.queued, 0, "nothing to draw");
-        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(mirror.abandoned, [abandoned(2, u, FailureKind::Cancelled)]);
         assert!(
             mirror
@@ -6118,7 +6483,7 @@ mod tests {
                 7,
                 json!({"firing": 2, "transition": "U"})
             )),
-            Err(Gap::Version {
+            Err(Gap::Stamp {
                 expected: 6,
                 got: 7
             })
@@ -6138,18 +6503,92 @@ mod tests {
         assert_eq!(mirror.abandoned, [abandoned(2, u, FailureKind::Cancelled)]);
     }
 
+    /// A try out of time with a try left, whose wait between tries then
+    /// answers no instant, fails its firing as a function the net is given;
+    /// its function, running on, is listed as timed out, which is why it
+    /// was let go. The entry a live `failed` adds is the one a state then
+    /// lists, so a read of the state moves nothing.
+    #[test]
+    fn a_function_abandoned_before_its_wait_failed_is_kept_as_a_state_lists_it() {
+        let state = |stamp: u64, abandoned: Value| -> State {
+            wire::decode(
+                "get_state",
+                json!({
+                    "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
+                    "marking_stamp": stamp, "running": false, "running_stamp": 0,
+                    "topology": {
+                        "places": [place("A"), place("B")],
+                        "tie_break": "first_declared",
+                        "transitions": [transition_with("T", json!({"real_time_limit": 0.05,
+                            "tries": 2, "wait_between_tries": {"function": "never"}}))],
+                        "arcs": [{"name": "a", "place": "A", "transition": "T", "direction": "in",
+                                  "does": "take"},
+                                 {"name": "b", "place": "B", "transition": "T", "direction": "out",
+                                  "count": 1}],
+                    },
+                    "transitions": {},
+                    "marking": {"places": {"A": {"count": 1, "tokens": [
+                        {"id": "1", "label": "one"}]}}},
+                    "progress": no_progress(),
+                    "abandoned": abandoned,
+                    "threads": {"limit": 4, "in_use": []},
+                    "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+                }),
+            )
+            .expect("the state reads")
+        };
+        let mut mirror = Mirror::from_state(state(0, json!([]))).expect("the mirror builds");
+        mirror
+            .apply(told("launched", 1, take(3, "1")))
+            .expect("applies");
+        let mut failed = put_back(3, "1");
+        failed["kind"] = json!("net_function");
+        failed["error"] = json!("the wait between tries gave no instant");
+        failed["abandoned"] = json!(true);
+        mirror.apply(told("failed", 2, failed)).expect("applies");
+        assert!(
+            matches!(
+                mirror.events.last(),
+                Some(Event::Failed {
+                    kind: FailureKind::NetFunction,
+                    abandoned: true,
+                    ..
+                })
+            ),
+            "the firing fails as the function the net is given"
+        );
+        assert_eq!(
+            mirror
+                .abandoned
+                .iter()
+                .map(|each| (each.firing.get(), each.kind))
+                .collect::<Vec<_>>(),
+            [(3, Some(FailureKind::TimedOut))],
+            "its function let go of as timed out"
+        );
+
+        let listed = state(
+            2,
+            json!([{"firing": 3, "transition": "T", "kind": "timed_out",
+                    "launched_at": "2026-12-08T10:00:00.000Z"}]),
+        );
+        let read = Mirror::from_state(listed.clone()).expect("the mirror builds");
+        assert_eq!(mirror.abandoned, read.abandoned, "the state's entry");
+        assert!(!mirror.reconcile(&listed), "nothing moved");
+    }
+
     /// A try that fails while tries remain keeps its firing, between tries:
     /// out of flight, its token taken drawn where it stood and the token it
     /// reads held by it as between tries. A try out of time whose function
-    /// runs on is listed abandoned until its return, which frees nothing the
+    /// has not returned is listed abandoned until its return, which frees nothing the
     /// firing still holds; its next try's launch holds them as in flight
     /// again, and its landing lets them go. Each is told as the core's
-    /// event, and moves the version.
+    /// event, and moves the stamp.
     #[test]
     fn a_firing_between_tries_keeps_what_it_holds_through_its_abandoned_try() {
         let whole = json!({
-            "protocol_version": 3, "runtime": "rust", "net": "n", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "rust", "net": "n", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {
                 "places": [place("A"), place("B"), place("C")],
                 "tie_break": "first_declared",
@@ -6167,7 +6606,7 @@ mod tests {
                                    "B": {"count": 1, "tokens": [{"id": "2", "label": "two"}]}}},
             "progress": no_progress(),
             "abandoned": [],
-            "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         let state: State = wire::decode("get_state", whole).expect("the state reads");
         let mut mirror = Mirror::from_state(state).expect("the mirror builds");
@@ -6178,6 +6617,7 @@ mod tests {
             nested_id: None,
             reserved: false,
             between_tries,
+            cancel_asked: false,
         };
         mirror
             .apply(told(
@@ -6276,7 +6716,7 @@ mod tests {
             ))
             .expect("applies");
         assert!(mirror.holders_of(b, TokenId::new(2)).is_empty());
-        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(
             mirror.transition(t).map(|record| record.counts.launched),
             Some(1)
@@ -6294,8 +6734,8 @@ mod tests {
     #[test]
     fn an_enabled_is_applied_as_changes_onto_the_state() {
         let whole = json!({
-            "protocol_version": 3, "runtime": "python", "net": "n", "generation": 1,
-            "marking_version": 0, "running": false,
+            "protocol_version": 4, "runtime": "python", "net": "n", "generation": 1,
+            "marking_stamp": 0, "running": false, "running_stamp": 0,
             "topology": {"places": [], "arcs": [], "transitions": [
                 transition_with("T", json!({"auto_concurrency": 2, "priority": 1.0})),
                 transition_with("U", json!({"auto_concurrency": 1, "priority": "urgency"})),
@@ -6319,7 +6759,7 @@ mod tests {
             "marking": {"places": {}},
             "progress": {"counts": {"reserved": 1, "launched": 1, "landed": 0, "failed": 0},
                          "last_landed": null, "last_progress_at": null},
-            "abandoned": [], "capacity": {"threads": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
+            "abandoned": [], "threads": {"limit": 4, "in_use": []}, "clock": {"kind": "real", "now": "2026-12-08T10:00:00.000Z"},
         });
         for field in ["auto_concurrency", "priority"] {
             let mut bare = whole.clone();
@@ -6414,11 +6854,15 @@ mod tests {
         );
     }
 
-    /// A mirror of a net in process keeps each transition's inline and
-    /// limit, and the functions the net abandoned.
+    /// A mirror of a net in process keeps how each transition's function
+    /// runs and its limit, and the functions the net abandoned: `Dry`'s,
+    /// out of time by the clock, waits at a gate the test opens once it has
+    /// read the mirror.
     #[test]
     fn a_net_in_process_is_read_with_its_limits_and_abandoned_functions() {
         use petritype::{Lent, NetBuilder, TakeArc};
+        let gate = crate::gate::Gate::default();
+        let held = gate.clone();
         let mut b = NetBuilder::new();
         let rack = b.place::<u32>("Rack");
         let shelf = b.place::<u32>("Shelf");
@@ -6428,8 +6872,8 @@ mod tests {
                 "Dry",
                 (TakeArc::new(rack).named("pot"),),
                 (shelf.named("pot").passing_on("pot"),),
-                |pot: Lent<u32>| {
-                    std::thread::sleep(Duration::from_millis(60));
+                move |pot: Lent<u32>| {
+                    held.wait();
                     (pot.pass_on(),)
                 },
             )
@@ -6443,6 +6887,14 @@ mod tests {
                 |_: Lent<u32>| {},
             )
             .inline()
+            .id();
+        let ship = b
+            .transition_async(
+                "Ship",
+                (TakeArc::new(shelf).named("pot"),),
+                (),
+                |_: petritype::Loan<u32>| async {},
+            )
             .id();
         let mut net = b.build().expect("the net builds");
         let fired = net
@@ -6459,12 +6911,19 @@ mod tests {
         let mirror = Mirror::from_local(&net, "workshop");
         let read = |id| {
             let summary = mirror.transition_summary(id).expect("a transition");
-            (summary.inline, summary.real_time_limit)
+            (summary.runs, summary.real_time_limit)
         };
-        assert_eq!(read(dry), (Some(false), Some(Duration::from_millis(10))));
+        assert_eq!(
+            read(dry),
+            (Some(Runs::Thread), Some(Duration::from_millis(10)))
+        );
         assert_eq!(
             read(glaze),
-            (Some(true), Some(petritype::DEFAULT_REAL_TIME_LIMIT))
+            (Some(Runs::Inline), Some(petritype::DEFAULT_REAL_TIME_LIMIT))
+        );
+        assert_eq!(
+            read(ship),
+            (Some(Runs::Async), Some(petritype::DEFAULT_REAL_TIME_LIMIT))
         );
         assert_eq!(
             mirror.abandoned,
@@ -6475,6 +6934,7 @@ mod tests {
             }],
             "why, and when its firing was launched"
         );
+        gate.open();
     }
 
     /// `T` taking from `A` and reading from `B` into `C`, and `U` taking
@@ -6613,11 +7073,12 @@ mod tests {
             nested_id: None,
             reserved: false,
             between_tries: false,
+            cancel_asked: false,
         };
         assert_eq!(mirror.holders_of(b, TokenId::new(3)), [holder]);
 
         let mut failed = put_back(7, "1");
-        failed["kind"] = json!("body");
+        failed["kind"] = json!("transition_function");
         assert_eq!(
             mirror.apply(told("failed", 5, failed)),
             Ok(Applied { queued: 1 }),
@@ -6684,6 +7145,7 @@ mod tests {
                 nested_id: None,
                 reserved: false,
                 between_tries: false,
+                cancel_asked: false,
             }]
         };
         let launch = |firing: u64, taken: &str| {
@@ -6728,8 +7190,8 @@ mod tests {
     }
 
     /// A heartbeat disagrees with a mirror whose firings in flight or
-    /// abandoned functions number otherwise, at the mirror's version, for a
-    /// net with no net inside it; one at another version, and one of a net
+    /// abandoned functions number otherwise, at the mirror's stamp, for a
+    /// net with no net inside it; one at another stamp, and one of a net
     /// with a nested place, whose heartbeat counts the nets inside too, do
     /// not.
     #[test]
@@ -6740,8 +7202,8 @@ mod tests {
             json!({}),
         ))
         .expect("the mirror builds");
-        let beat = |in_flight, abandoned, marking_version| {
-            Heartbeat::of((0, in_flight, 0), abandoned, None, marking_version)
+        let beat = |in_flight, abandoned, marking_stamp| {
+            Heartbeat::of((0, in_flight, 0), abandoned, None, marking_stamp)
         };
         mirror.set_heartbeat(beat(1, 0, 4));
         assert!(!mirror.heartbeat_disagrees(), "the same counts");
@@ -6750,22 +7212,36 @@ mod tests {
             assert!(mirror.heartbeat_disagrees(), "{in_flight} and {abandoned}");
         }
         mirror.set_heartbeat(beat(0, 0, 5));
-        assert!(!mirror.heartbeat_disagrees(), "at another version");
+        assert!(!mirror.heartbeat_disagrees(), "at another stamp");
         mirror.set_heartbeat(beat(0, 0, 4));
         mirror.places[0].nested = true;
         assert!(!mirror.heartbeat_disagrees(), "a net that may hold nets");
     }
 
     /// A failure's kind is the core's: each word the protocol has to its
-    /// kind, and a word this version does not know to the body's failing.
+    /// kind, a Python net's copy of a token and a Rust net's copy of a net
+    /// parameter among them, and an older runner's `"body"` and a word this
+    /// version does not know to the transition function's failing.
     #[test]
     fn a_failures_kind_reads_as_the_cores() {
-        assert_eq!(failure_kind("body"), FailureKind::Body);
+        assert_eq!(
+            failure_kind("transition_function"),
+            FailureKind::TransitionFunction
+        );
+        assert_eq!(
+            failure_kind("placement_function"),
+            FailureKind::PlacementFunction
+        );
+        assert_eq!(failure_kind("net_function"), FailureKind::NetFunction);
+        assert_eq!(failure_kind("token_copy"), FailureKind::TokenCopy);
+        assert_eq!(failure_kind("parameter_copy"), FailureKind::ParameterCopy);
         assert_eq!(failure_kind("result"), FailureKind::Unplaced);
         assert_eq!(failure_kind("timed_out"), FailureKind::TimedOut);
+        assert_eq!(failure_kind("deadline_passed"), FailureKind::DeadlinePassed);
         assert_eq!(failure_kind("cancelled"), FailureKind::Cancelled);
-        assert_eq!(failure_kind("melted"), FailureKind::Body);
-        assert_eq!(failure_kind(""), FailureKind::Body);
+        assert_eq!(failure_kind("body"), FailureKind::TransitionFunction);
+        assert_eq!(failure_kind("melted"), FailureKind::TransitionFunction);
+        assert_eq!(failure_kind(""), FailureKind::TransitionFunction);
     }
 
     /// A page lists a place in its order and leaves out a token a launch
@@ -6780,10 +7256,10 @@ mod tests {
             .apply(told("launched", 1, take(1, "2")))
             .expect("applies");
         let page: PlaceTokens = serde_json::from_value(json!({
-            "place": "A", "marking_version": 1, "count": 3, "offset": 0, "limit": 200,
+            "place": "A", "marking_stamp": 1, "count": 3, "offset": 0, "limit": 200,
             "tokens": [{"id": "5", "label": "token 5"}, {"id": "9", "label": "token 9"},
                        {"id": "7", "label": "token 7"}],
-            "has_more": false,
+            "running": false, "running_stamp": 0, "has_more": false,
         }))
         .expect("the page reads");
         mirror.install_page(PlaceId::new(0), page);
@@ -6795,40 +7271,39 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_version_applies_nothing_and_is_not_a_gap() {
+    fn a_stale_stamp_applies_nothing_and_is_not_a_gap() {
         let mut mirror = mirror_at(5);
         for stale in [5, 3, 0] {
             assert_eq!(
                 mirror.apply(launched(stale, "1")),
                 Ok(Applied { queued: 0 }),
-                "version {stale}"
+                "stamp {stale}"
             );
         }
-        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(mirror.tokens_of(PlaceId::new(0)).len(), 2);
         assert!(mirror.events.is_empty());
-        assert!(!mirror.running, "a stale notification says nothing");
 
         assert_eq!(
             mirror.apply(launched(7, "1")),
-            Err(Gap::Version {
+            Err(Gap::Stamp {
                 expected: 6,
                 got: 7
             }),
-            "only a version beyond the next is a gap"
+            "only a stamp beyond the next is a gap"
         );
         assert_eq!(mirror.apply(launched(6, "1")), Ok(Applied { queued: 1 }));
-        assert_eq!(mirror.marking_version, 6);
+        assert_eq!(mirror.marking_stamp, 6);
         assert_eq!(mirror.tokens_of(PlaceId::new(0)), [TokenId::new(2)]);
     }
 
     /// `dungeon`, a world written here and served by no runner, as a remote
-    /// state gives it at `version`: shaped as the conformance net `levels`
+    /// state gives it at `stamp`: shaped as the conformance net `levels`
     /// (protocol §11), but with no `Leave`, three tokens inside each level
     /// besides its ports', and labels that are bare names. Ada is at the
     /// door and Bram in level 2's lobby: two tokens of one id, minted by
     /// two nets.
-    fn remote_dungeon(version: u64) -> Mirror {
+    fn remote_dungeon(stamp: u64) -> Mirror {
         let hero = |name: &str| json!({"name": name, "type_name": "Hero", "serializable": true});
         let level = |name: &str| {
             json!({"name": name, "type_name": "Level", "subnet": true, "stepping": "inner_first",
@@ -6836,12 +7311,12 @@ mod tests {
         };
         let entry = |id: &str, name: &str, lobby: Value| {
             json!({"subnet": {"nested_id": id, "path": [{"place": name}], "template": "Level",
-                              "count": 3},
+                              "marking_stamp": 0, "count": 3},
                    "ports": {"Lobby": lobby, "Exit Hall": {"count": 0, "tokens": []}}})
         };
         mirror_of(
             "dungeon",
-            version,
+            stamp,
             json!({
                 "places": [hero("Door"), level("Level 1"), level("Level 2"), hero("Outside")],
                 "tie_break": "first_declared",
@@ -6953,7 +7428,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_told_across_a_port_moves_the_version_once_by_the_rule() {
+    fn a_change_told_across_a_port_moves_the_stamp_once_by_the_rule() {
         let mut mirror = remote_dungeon(4);
         let lobby_1 = PlaceId::new(2);
         let put = |id: &str| Told {
@@ -6966,31 +7441,30 @@ mod tests {
             },
         };
         assert_eq!(
-            mirror.apply_told(4, None, &[put("7")], true),
+            mirror.apply_told(4, &[put("7")], true),
             Ok(Applied { queued: 0 }),
             "stale"
         );
         assert_eq!(
-            mirror.apply_told(6, None, &[put("7")], true),
-            Err(Gap::Version {
+            mirror.apply_told(6, &[put("7")], true),
+            Err(Gap::Stamp {
                 expected: 5,
                 got: 6
             })
         );
         assert_eq!(mirror.tokens_of(lobby_1), []);
-        // Two changes, one version.
+        // Two changes, one stamp.
         let took = Told {
             place: lobby_1,
             id: Some("7".into()),
             change: Change::Took,
         };
         assert_eq!(
-            mirror.apply_told(5, Some(true), &[put("7"), took, put("8")], true),
+            mirror.apply_told(5, &[put("7"), took, put("8")], true),
             Ok(Applied { queued: 3 })
         );
-        assert_eq!(mirror.marking_version, 5);
+        assert_eq!(mirror.marking_stamp, 5);
         assert_eq!(mirror.tokens_of(lobby_1), [TokenId::new(8)]);
-        assert!(mirror.running);
         assert_eq!(
             mirror
                 .place(PlaceId::new(1))
@@ -7001,9 +7475,7 @@ mod tests {
         );
         // Without `tell`, nothing for the view.
         let before = mirror.events.len();
-        mirror
-            .apply_told(6, None, &[put("9")], false)
-            .expect("applied");
+        mirror.apply_told(6, &[put("9")], false).expect("applied");
         assert_eq!(mirror.events.len(), before);
         // A token nothing says the label of is paged.
         let back = Told {
@@ -7012,10 +7484,50 @@ mod tests {
             change: Change::PutBack { known: None },
         };
         assert_eq!(
-            mirror.apply_told(7, None, &[back], true),
+            mirror.apply_told(7, &[back], true),
             Err(Gap::UnknownTokens(vec![(PlaceId::new(3), "4".into())]))
         );
-        assert_eq!(mirror.marking_version, 7);
+        assert_eq!(mirror.marking_stamp, 7);
+    }
+
+    /// A subnet's own view of a port whose tokens hold nets: a caller's
+    /// replace of a bus there, told by the net around the subnet, leaves the
+    /// replacement's nets not known until the bus is read, as a `mutated`
+    /// of the subnet's own does (protocol §12.2, §12.7), and the cabin the
+    /// mirror knew is no longer found as the bus's.
+    #[test]
+    fn a_token_replaced_at_a_nested_port_told_from_the_other_side_is_read_for_its_nets() {
+        let mut mirror = mirror_of(
+            "garage",
+            4,
+            json!({
+                "places": [{"name": "Bays", "type_name": "Bus", "serializable": true,
+                            "nested": true, "stepping": "inner_first", "port": true}],
+                "tie_break": "first_declared", "transitions": [], "arcs": [],
+            }),
+            json!({"Bays": {"count": 1, "tokens": [{"id": "1", "label": "Bus 1", "nets": [
+                {"name": "cabin", "nested_id": "7",
+                 "path": [{"place": "Garage"}, {"place": "Bays", "token": "1", "net": "cabin"}],
+                 "template": "Cabin", "marking_stamp": 5, "count": 3}]}]}}),
+        );
+        let (bays, bus) = (PlaceId::new(0), TokenId::new(1));
+        assert_eq!(mirror.inner_count(bays, bus), Some(3));
+        assert_eq!(mirror.holder("7"), Some(bus));
+        let replaced = Told {
+            place: bays,
+            id: Some("1".into()),
+            change: Change::Changed {
+                label: Some("Bus 2".into()),
+                fill: None,
+                keys: None,
+            },
+        };
+        mirror.apply_told(5, &[replaced], true).expect("applied");
+        assert_eq!(mirror.label(bays, bus).as_deref(), Some("Bus 2"));
+        assert_eq!(mirror.inner_nets(bays, bus), None, "the cabin from before");
+        assert_eq!(mirror.holder("7"), None);
+        assert_eq!(mirror.landed_nested, [bus], "read for its nets");
+        assert!(mirror.touched.contains(&bus), "its badge read again");
     }
 
     #[test]
@@ -7033,15 +7545,15 @@ mod tests {
             "method": "launched",
             "params": {"firing": 1, "transition": "Enter",
                        "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Door", "id": "1", "does": "take"}],
-                       "marking_version": 5, "running": false},
+                       "marking_stamp": 5, "running": false, "running_stamp": 0},
         }));
         let landing = read(json!({
             "method": "landed",
             "params": {"firing": 1, "transition": "Enter",
                        "produced": [{"arc": "hero", "place": "Level 1", "port": "Lobby",
                                      "id": "5", "label": "Ada"}],
-                       "subnet_marking_versions": {"Level 1": 1},
-                       "duration_ms": 1.0, "marking_version": 6, "running": false},
+                       "subnet_marking_stamps": {"Level 1": 1},
+                       "duration_ms": 1.0, "marking_stamp": 6, "running": false, "running_stamp": 0},
         }));
         mirror.apply(launch).expect("applied");
         mirror.apply(landing).expect("applied");
@@ -7053,18 +7565,31 @@ mod tests {
             "method": "launched",
             "params": {"firing": 1, "transition": "Down",
                        "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "hero", "place": "Lobby", "id": "1", "does": "take"}],
-                       "marking_version": 9, "running": false},
+                       "marking_stamp": 9, "running": false, "running_stamp": 0},
         }));
         let landing = read(json!({
             "method": "landed",
             "params": {"firing": 1, "transition": "Down",
                        "produced": [{"arc": "hero", "place": "Cellar", "port": "Steps",
                                      "id": "2", "label": "Bram"}],
-                       "duration_ms": 1.0, "marking_version": 10, "running": false},
+                       "duration_ms": 1.0, "marking_stamp": 10, "running": false, "running_stamp": 0},
         }));
-        assert_eq!(mirror.apply_nested("2", &launch), Touch::Nobody);
-        assert_eq!(mirror.apply_nested("2", &landing), Touch::Nobody);
+        let line = |event: &Notification| InsideLine::of(event).expect("it moves its net");
+        assert_eq!(mirror.apply_nested("2", &line(&launch)), Touch::Nobody);
+        assert_eq!(mirror.apply_nested("2", &line(&landing)), Touch::Nobody);
         assert_eq!(inside(&mirror, 4), Some(2));
+        // Lines the entry has already, as an answer may be ahead of the
+        // stream, count nothing.
+        mirror.apply_nested("2", &line(&launch));
+        assert_eq!(inside(&mirror, 4), Some(2));
+        // The world's landing brought level 1 to its stamp 1: a line of the
+        // level at that stamp is before it, and the next is not.
+        let arrives = |stamp: u64| InsideLine::Moved { stamp, delta: 1 };
+        mirror.apply_nested("1", &arrives(1));
+        assert_eq!(inside(&mirror, 1), Some(4));
+        mirror.apply_nested("1", &arrives(2));
+        assert_eq!(inside(&mirror, 1), Some(5));
+        assert_eq!(mirror.listed("1").map(|net| net.marking_stamp), Some(2));
     }
 
     /// A world of two levels built from one definition, each with a
@@ -7268,7 +7793,7 @@ mod tests {
 
     /// A `held` line, a state notification of the net it is told of,
     /// sets who holds the net and the `coming` of each place it names,
-    /// moving the version by one and queuing no event; a place the net
+    /// moving the stamp by one and queuing no event; a place the net
     /// does not have applies nothing; one that names no place leaves the
     /// room as it is (protocol §7.1, §12.3).
     #[test]
@@ -7282,6 +7807,7 @@ mod tests {
             nested_id: None,
             reserved: true,
             between_tries: false,
+            cancel_asked: false,
         };
         let applied = mirror
             .apply(told(
@@ -7293,7 +7819,7 @@ mod tests {
             .expect("applies");
         assert_eq!(applied.queued, 0, "no event");
         assert_eq!(
-            (mirror.marking_version, &mirror.held_by, coming(&mirror)),
+            (mirror.marking_stamp, &mirror.held_by, coming(&mirror)),
             (5, &vec![holder.clone()], 1)
         );
         assert_eq!(
@@ -7305,7 +7831,7 @@ mod tests {
             Err(Gap::UnknownName("Nowhere".into()))
         );
         assert_eq!(
-            (mirror.marking_version, &mirror.held_by, coming(&mirror)),
+            (mirror.marking_stamp, &mirror.held_by, coming(&mirror)),
             (5, &vec![holder], 1),
             "nothing applied"
         );
@@ -7314,7 +7840,7 @@ mod tests {
             .expect("applies");
         assert_eq!(
             (
-                mirror.marking_version,
+                mirror.marking_stamp,
                 mirror.held_by.is_empty(),
                 coming(&mirror)
             ),
@@ -7515,8 +8041,7 @@ mod tests {
 
         #[derive(Debug, PartialEq)]
         struct MirrorSnapshot {
-            marking_version: u64,
-            running: bool,
+            marking_stamp: u64,
             enabled_stamp: u64,
             events_len: usize,
             places: Vec<PlaceSnapshot>,
@@ -7531,8 +8056,7 @@ mod tests {
 
         fn snapshot(mirror: &Mirror) -> MirrorSnapshot {
             MirrorSnapshot {
-                marking_version: mirror.marking_version,
-                running: mirror.running,
+                marking_stamp: mirror.marking_stamp,
                 enabled_stamp: mirror.enabled_stamp,
                 events_len: mirror.events.len(),
                 places: mirror
@@ -7873,7 +8397,7 @@ mod tests {
                             "id": "3",
                             "label": "t3",
                             "keys": {"k1": "init"},
-                            "nets": [{"name": "inner", "nested_id": "n1", "path": [], "count": 2}]
+                            "nets": [{"name": "inner", "nested_id": "n1", "path": [], "marking_stamp": 0, "count": 2}]
                         }]
                     },
                     "S": {
@@ -7881,6 +8405,7 @@ mod tests {
                             "nested_id": "sub1",
                             "path": [{"place": "S"}],
                             "template": "Sub",
+                            "marking_stamp": 0,
                             "count": 1
                         },
                         "ports": {
@@ -7966,10 +8491,10 @@ mod tests {
                 add_fresh: bool,
                 with_net: bool,
             },
-            StaleVersion {
+            StaleStamp {
                 back: u64,
             },
-            VersionGap {
+            StampGap {
                 skip: u64,
             },
             UnknownPlace,
@@ -8043,8 +8568,8 @@ mod tests {
                         with_net,
                     }
                 ),
-                (0u64..4).prop_map(|back| MirrorOp::StaleVersion { back }),
-                (0u64..8).prop_map(|skip| MirrorOp::VersionGap { skip }),
+                (0u64..4).prop_map(|back| MirrorOp::StaleStamp { back }),
+                (0u64..8).prop_map(|skip| MirrorOp::StampGap { skip }),
                 Just(MirrorOp::UnknownPlace),
                 Just(MirrorOp::UnknownTransition),
                 Just(MirrorOp::UnknownRoomPlace),
@@ -8162,10 +8687,10 @@ mod tests {
                             } else if pid == PLACE_B {
                                 params["keys"] = json!({"k1": "val"});
                             }
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told("added", v, params));
                             prop_assert_eq!(res, Ok(Applied { queued: 1 }));
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::Removed {
                             place_idx,
@@ -8184,14 +8709,14 @@ mod tests {
                             if let Some(port) = port {
                                 params["port"] = json!(port);
                             }
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told("removed", v, params));
                             if expect_unknown {
                                 prop_assert!(matches!(res, Err(Gap::UnknownTokens(_))));
                             } else {
                                 prop_assert_eq!(res, Ok(Applied { queued: 1 }));
                             }
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::Mutated {
                             place_idx,
@@ -8219,21 +8744,21 @@ mod tests {
                             } else if pid == PLACE_B {
                                 params["keys"] = json!({"k1": "updated"});
                             }
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told("mutated", v, params));
                             if expect_unknown {
                                 prop_assert!(matches!(res, Err(Gap::UnknownTokens(_))));
                             } else {
                                 prop_assert_eq!(res, Ok(Applied { queued: 1 }));
                             }
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::Reserved { use_u, room } => {
                             let (t_name, tokens, room_reserved) =
                                 build_firing_inputs(&mirror, use_u, room);
                             let firing = next_firing;
                             next_firing += 1;
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told(
                                 "reserved",
                                 v,
@@ -8246,14 +8771,14 @@ mod tests {
                                 }),
                             ));
                             prop_assert_eq!(res, Ok(Applied { queued: 1 }));
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::LaunchedNew { use_u, room } => {
                             let (t_name, tokens, room_reserved) =
                                 build_firing_inputs(&mirror, use_u, room);
                             let firing = next_firing;
                             next_firing += 1;
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told(
                                 "launched",
                                 v,
@@ -8266,7 +8791,7 @@ mod tests {
                                 }),
                             ));
                             prop_assert_eq!(res, Ok(Applied { queued: 1 }));
-                            prop_assert_eq!(mirror.marking_version, v);
+                            prop_assert_eq!(mirror.marking_stamp, v);
                         }
                         MirrorOp::LaunchedReserved { pick } => {
                             let mut reserved: Vec<(u64, String)> = mirror
@@ -8285,7 +8810,7 @@ mod tests {
                             reserved.sort_by_key(|(id, _)| *id);
                             if !reserved.is_empty() {
                                 let (firing, t_name) = &reserved[pick % reserved.len()];
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "launched",
                                     v,
@@ -8316,7 +8841,7 @@ mod tests {
                             flying.sort_by_key(|(id, ..)| *id);
                             if !flying.is_empty() {
                                 let (firing, t_name, try_number) = &flying[pick % flying.len()];
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "try_failed",
                                     v,
@@ -8324,7 +8849,7 @@ mod tests {
                                         "firing": firing,
                                         "transition": t_name,
                                         "try_number": try_number,
-                                        "kind": if abandoned { "timed_out" } else { "body" },
+                                        "kind": if abandoned { "timed_out" } else { "transition_function" },
                                         "error": "retry",
                                         "next_try_at": "2026-12-08T10:00:02.000Z",
                                         "abandoned": abandoned,
@@ -8351,7 +8876,7 @@ mod tests {
                             between.sort_by_key(|(id, ..)| *id);
                             if !between.is_empty() {
                                 let (firing, t_name, try_number) = &between[pick % between.len()];
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "try_launched",
                                     v,
@@ -8430,7 +8955,7 @@ mod tests {
                                         "label": format!("a-{a_id}")
                                     }])
                                 };
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "landed",
                                     v,
@@ -8475,14 +9000,14 @@ mod tests {
                                         }
                                     })
                                     .collect();
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "failed",
                                     v,
                                     json!({
                                         "firing": fid.get(),
                                         "transition": t_name,
-                                        "kind": if abandoned { "timed_out" } else { "body" },
+                                        "kind": if abandoned { "timed_out" } else { "transition_function" },
                                         "error": "boom",
                                         "put_back": put_back,
                                         "abandoned": abandoned,
@@ -8498,7 +9023,7 @@ mod tests {
                                 let t_name = mirror.transitions[ab.transition.index() as usize]
                                     .name
                                     .clone();
-                                let v = mirror.marking_version + 1;
+                                let v = mirror.marking_stamp + 1;
                                 let res = mirror.apply(told(
                                     "function_returned",
                                     v,
@@ -8553,7 +9078,7 @@ mod tests {
                             let tid = TransitionId::new(u32::from(use_u));
                             let idx = tid.index() as usize;
                             let t_name = mirror.transitions[idx].name.clone();
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let res = mirror.apply(told(
                                 "switched",
                                 v,
@@ -8575,7 +9100,7 @@ mod tests {
                                 (reserved, in_flight, between_tries),
                                 abandoned,
                                 None,
-                                mirror.marking_version,
+                                mirror.marking_stamp,
                             );
                             mirror.set_heartbeat(beat);
                             prop_assert!(mirror.last_heartbeat.is_some());
@@ -8656,7 +9181,7 @@ mod tests {
                             let page = PlaceTokens {
                                 place: place_name.to_string(),
                                 port: port.map(str::to_string),
-                                marking_version: mirror.marking_version,
+                                marking_stamp: mirror.marking_stamp,
                                 count: page_tokens.len() + 1,
                                 offset: 0,
                                 limit: 200,
@@ -8668,8 +9193,8 @@ mod tests {
                             };
                             mirror.install_page(pid, page);
                         }
-                        MirrorOp::StaleVersion { back } => {
-                            let stale = mirror.marking_version.saturating_sub(back);
+                        MirrorOp::StaleStamp { back } => {
+                            let stale = mirror.marking_stamp.saturating_sub(back);
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "added",
@@ -8679,8 +9204,8 @@ mod tests {
                             prop_assert_eq!(res, Ok(Applied { queued: 0 }));
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
-                        MirrorOp::VersionGap { skip } => {
-                            let expected = mirror.marking_version + 1;
+                        MirrorOp::StampGap { skip } => {
+                            let expected = mirror.marking_stamp + 1;
                             let got = expected + 1 + skip;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
@@ -8688,11 +9213,11 @@ mod tests {
                                 got,
                                 json!({"place": "A", "id": "888889", "label": "gap"}),
                             ));
-                            prop_assert_eq!(res, Err(Gap::Version { expected, got }));
+                            prop_assert_eq!(res, Err(Gap::Stamp { expected, got }));
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::UnknownPlace => {
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "added",
@@ -8703,7 +9228,7 @@ mod tests {
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::UnknownTransition => {
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "switched",
@@ -8714,7 +9239,7 @@ mod tests {
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::UnknownRoomPlace => {
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "launched",
@@ -8731,7 +9256,7 @@ mod tests {
                             prop_assert_eq!(snapshot(&mirror), before);
                         }
                         MirrorOp::BadTokenId => {
-                            let v = mirror.marking_version + 1;
+                            let v = mirror.marking_stamp + 1;
                             let before = snapshot(&mirror);
                             let res = mirror.apply(told(
                                 "added",

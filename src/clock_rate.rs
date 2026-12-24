@@ -28,6 +28,7 @@ use crate::mirror::MirrorSystems;
 use crate::reader::{NetReader, NetView};
 use crate::run::{ClockRequest, ViewMode};
 use crate::theme::{Paint, Palette, Theme};
+use crate::viewer_log::ViewerLog;
 
 /// The most characters the box takes: more than any rate needs, few
 /// enough that the box does not grow without end.
@@ -161,6 +162,8 @@ pub(crate) fn spawn_panel(button: &mut ChildSpawnerCommands, palette: &Palette) 
             Interaction::None,
             FocusPolicy::Block,
             GlobalZIndex(9),
+            // Over the refusal's line, which stands under the bar too.
+            ZIndex(2),
             OverrideClip,
             Name::new("petritype clock rate panel"),
         ))
@@ -258,6 +261,7 @@ pub(crate) fn edit_rate(
     boxes: Query<&Interaction, With<RateBox>>,
     mut draft: ResMut<RateDraft>,
     mut requests: MessageWriter<ClockRequest>,
+    mut log: ResMut<ViewerLog>,
 ) {
     // Read every frame, so that nothing typed before an edit lands in it.
     let typed: Vec<&Key> = typed
@@ -275,8 +279,9 @@ pub(crate) fn edit_rate(
     let Some(chars) = draft.0.as_mut() else {
         return;
     };
-    let set = |chars: &str, requests: &mut MessageWriter<ClockRequest>| {
+    let mut set = |chars: &str, requests: &mut MessageWriter<ClockRequest>| {
         if let Some(rate) = typed_rate(chars) {
+            ViewerLog::clear_refusal(&mut log);
             requests.write(ClockRequest::Rate(rate));
         }
     };
@@ -506,6 +511,7 @@ mod tests {
             world.init_resource::<ButtonInput<MouseButton>>();
             world.init_resource::<Messages<KeyboardInput>>();
             world.init_resource::<Messages<ClockRequest>>();
+            world.init_resource::<ViewerLog>();
             let box_entity = world.spawn((RateBox, Interaction::None)).id();
 
             let mut schedule = Schedule::new(Update);

@@ -38,6 +38,7 @@ use crate::theme::Theme;
 use crate::thumbnail::{Activities, History, HistoryMode, LastSave, RecordSettings};
 use crate::thumbnail_panel::ThumbnailPanel;
 use crate::view::{Flash, GroupFlash, PlaceFlash, SubnetFlash, Tween};
+use crate::viewer_log::ViewerLog;
 
 /// How often a frame is drawn while only a slow glow moves: the activity's
 /// ember, the dim of a stale picture, the history's newest bin, a note
@@ -351,10 +352,12 @@ struct Moving<'w, 's> {
     sleep: Option<Res<'w, ClockSleep>>,
     stepper: Option<Res<'w, Stepper>>,
     net: Option<Res<'w, NetRes>>,
+    views: Option<Res<'w, crate::local_views::LocalViews>>,
     remote: Option<Res<'w, RemoteNet>>,
     history: Option<Res<'w, History>>,
     record: Option<Res<'w, RecordSettings>>,
     notes: Option<Res<'w, OuterNotes>>,
+    log: Option<Res<'w, ViewerLog>>,
     abandoned: Option<Res<'w, Abandoned>>,
     key_tip: Option<Res<'w, KeyTipRest>>,
     last_save: Option<Res<'w, LastSave>>,
@@ -398,9 +401,9 @@ impl Moving<'_, '_> {
             EveryFrame,
             "run",
         );
-        // A body running on a thread of the app's is polled for every
-        // frame; a remote one's landing comes as a line, which wakes the
-        // loop by itself.
+        // A transition function running on a thread of the app's is polled
+        // for every frame; a remote one's landing comes as a line, which
+        // wakes the loop by itself.
         note(
             self.net
                 .as_ref()
@@ -412,7 +415,7 @@ impl Moving<'_, '_> {
             note(remote.is_waiting(), EveryFrame, "request");
             let now = Some((
                 remote.generation(),
-                remote.marking_version(),
+                remote.marking_stamp(),
                 remote.revision(),
                 remote.status(),
             ));
@@ -436,6 +439,7 @@ impl Moving<'_, '_> {
         );
         note(
             self.notes.as_ref().is_some_and(|notes| notes.is_running())
+                || self.log.as_ref().is_some_and(|log| log.is_changed())
                 || self
                     .abandoned
                     .as_ref()
@@ -443,8 +447,8 @@ impl Moving<'_, '_> {
             EveryFrame,
             "note",
         );
-        // While a function the engine abandoned runs, the status line
-        // counts its time, and a net in process notices its return only at
+        // While a function the engine abandoned has not returned, the status
+        // line counts its time, and a net in process notices its return only at
         // a frame.
         note(
             self.abandoned
@@ -461,7 +465,11 @@ impl Moving<'_, '_> {
         note(
             self.last_save
                 .as_ref()
-                .is_some_and(|last| save_note_showing(last, self.time.elapsed())),
+                .is_some_and(|last| save_note_showing(last, self.time.elapsed()))
+                || self
+                    .log
+                    .as_ref()
+                    .is_some_and(|log| log.save_note(self.time.elapsed()).is_some()),
             Slowly,
             "save note",
         );
@@ -489,17 +497,26 @@ impl Moving<'_, '_> {
     /// ahead.
     fn until_due(&self, now: std::time::SystemTime) -> Option<Duration> {
         let view = match (&self.net, &self.remote) {
-            (Some(net), _) => NetView::of_local(&net.0),
+            (Some(net), _) => match &self.views {
+                Some(views) => views.outer_view(&net.0),
+                None => NetView::of_local(&net.0),
+            },
             (None, Some(remote)) => NetView::of_remote(remote),
             (None, None) => return None,
         };
         let clock = view.clock()?;
         let reading = clock.reading(now);
+        // Over the wire, the instant last told though a line since may have
+        // changed it: something of a net inside may come due then.
+        let told = match view.remote() {
+            Some(remote) => remote.next_due_told(),
+            None => clock.next_due,
+        };
         let next = view
             .waiting_for_clock(now)
             .into_iter()
             .map(|(_, due)| due)
-            .chain(clock.next_due.filter(|due| *due > reading))
+            .chain(told.filter(|due| *due > reading))
             .min()?;
         clock.until(next, now)
     }
@@ -692,6 +709,33 @@ mod tests {
         assert_eq!(app.world().resource::<Time>().elapsed(), before + FRAME);
     }
 
+    /// The frame loop still wakes at the instant a remote net last told is
+    /// next due once a line may have changed it, though the status line says
+    /// none then: something of a net inside may come due at it.
+    #[test]
+    fn the_loop_wakes_at_a_due_instant_a_line_has_put_in_doubt() {
+        let mut state = crate::remote::testing::city(2);
+        state["clock"] = json!({"kind": "simulated", "now": "2026-12-08T10:00:00.000Z",
+                                "rate": 1.0, "next_due": "2126-12-08T10:00:00.000Z"});
+        let (mut remote, handle) = crate::remote::testing::live_on(state);
+        handle.push(
+            json!({"method": "switched",
+                   "params": {"transition": "Board Depot", "switched_on": false,
+                              "marking_stamp": 3, "running": false, "running_stamp": 0}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(remote.clock().and_then(|clock| clock.next_due), None);
+        let mut app = app_on(|app| {
+            app.insert_resource(remote);
+        });
+        let until = app
+            .world_mut()
+            .run_system_once(|moving: Moving| moving.until_due(crate::clock::now()))
+            .expect("it runs");
+        assert!(until.is_some(), "a century on");
+    }
+
     #[test]
     fn an_idle_net_asks_for_no_frame_and_the_frame_after_a_wait_is_eased() {
         let mut app = local();
@@ -817,8 +861,10 @@ mod tests {
         }
     }
 
+    /// A refusal is drawn as it comes and as it goes, and while it stands
+    /// the loop waits: no timer takes it away.
     #[test]
-    fn a_note_on_the_status_line_asks_for_frames_until_it_goes() {
+    fn a_refusal_asks_for_the_frame_that_draws_it_and_none_while_it_stands() {
         let mut app = local();
         app.world_mut().resource_mut::<ThumbnailPanel>().open = false;
         until_idle(&mut app, 30);
@@ -826,17 +872,22 @@ mod tests {
             100,
         )));
         app.world_mut()
-            .resource_mut::<OuterNotes>()
-            .note_press("Change: Change is not enabled".into());
-        let frames = until_idle(&mut app, 100);
-        // Three seconds of notes at a tenth of a second a frame, and the
-        // frame after.
-        assert!((30..=33).contains(&frames), "{frames} frames");
-        assert_eq!(app.world().resource::<OuterNotes>().press_note(), None);
+            .resource_mut::<ViewerLog>()
+            .refuse("Change: Change is not enabled".to_string());
+        let seen = watch(&mut app, 100);
+        assert!(asked_for(&seen[..1], "note"), "{:?}", seen[0]);
+        assert!(!asked_for(&seen[2..], "note"), "ten seconds of it");
+        assert_eq!(
+            app.world().resource::<ViewerLog>().refusal(),
+            Some("Change: Change is not enabled")
+        );
+        let mut log = app.world_mut().resource_mut::<ViewerLog>();
+        *log = ViewerLog::default();
+        assert!(asked_for(&watch(&mut app, 1), "note"), "drawn away");
     }
 
-    /// While a function the engine abandoned runs, the status line counts
-    /// its time and the net must notice its return: slow frames, and
+    /// While a function the engine abandoned has not returned, the status line
+    /// counts its time and the net must notice its return: slow frames, and
     /// none once it has returned and the note of its return has gone.
     #[test]
     fn an_abandoned_function_asks_for_slow_frames_until_it_returns() {

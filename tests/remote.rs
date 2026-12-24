@@ -12,7 +12,7 @@
 mod common;
 
 use common::*;
-use petritype::{Counts, Does, FailureKind, FiringId, InputToken, PlacedToken};
+use petritype::{Counts, Does, FailureKind, FiringId, InputToken, PlacedToken, Runs};
 use petritype_bevy::{
     ClosedGroups, FiringStats, GroupView, GroupsAtStart, LayoutNode, LayoutRes, NetRes, TokenFill,
 };
@@ -83,8 +83,8 @@ fn a_wrong_protocol_version_or_a_failed_load_closes_the_connection() {
     // A runtime of version 2, or of none it says, is refused at `describe`,
     // and the status line says which it speaks and which the viewer needs.
     for (version, says) in [
-        (json!(2), "speaks protocol version 2"),
-        (json!(4), "speaks protocol version 4"),
+        (json!(3), "speaks protocol version 3"),
+        (json!(5), "speaks protocol version 5"),
         (Value::Null, "does not say which protocol version it speaks"),
     ] {
         let (mut app, handle) = scripted(None);
@@ -98,7 +98,7 @@ fn a_wrong_protocol_version_or_a_failed_load_closes_the_connection() {
             panic!("not closed: {:?}", phase(&app));
         };
         assert!(reason.contains(says), "{reason}");
-        assert!(reason.contains("this viewer needs version 3"), "{reason}");
+        assert!(reason.contains("this viewer needs version 4"), "{reason}");
         assert!(take_requests(&handle).is_empty(), "nothing is loaded");
     }
 
@@ -121,7 +121,7 @@ fn a_wrong_protocol_version_or_a_failed_load_closes_the_connection() {
     };
     assert_eq!(
         reason,
-        "the runtime speaks protocol version 2, and this viewer needs version 3"
+        "the runtime speaks protocol version 2, and this viewer needs version 4"
     );
     assert!(
         app.world().resource::<ViewIndex>().places.is_empty(),
@@ -146,8 +146,8 @@ fn a_wrong_protocol_version_or_a_failed_load_closes_the_connection() {
 
 // ----- notifications ---------------------------------------------------------------
 
-/// A firing whose launch and landing come in one frame, as a quick body's
-/// do, moves its token through its transition.
+/// A firing whose launch and landing come in one frame, as a quick
+/// transition function's do, moves its token through its transition.
 #[test]
 fn a_firing_launched_and_landed_in_one_frame_moves_a_token() {
     let (mut app, handle) = live_python();
@@ -214,7 +214,7 @@ fn a_firing_runs_between_launched_and_landed() {
         "launched",
         json!({"firing": 1, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "1", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Running);
@@ -227,7 +227,7 @@ fn a_firing_runs_between_launched_and_landed() {
         json!({"firing": 1, "transition": "Sort",
                "produced": [{"arc": "parcel", "place": "Sorting", "id": "8",
                              "label": "Parcel { id: 1 }"}],
-               "duration_ms": 0.5, "marking_version": 2, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_ne!(transition_state(&mut app, SORT), TransitionState::Running);
@@ -286,7 +286,7 @@ fn a_token_taken_by_an_arc_this_viewer_does_not_know_travels_nothing() {
         "launched",
         json!({"firing": 1, "transition": "Mystery",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "1", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(
@@ -300,7 +300,7 @@ fn a_token_taken_by_an_arc_this_viewer_does_not_know_travels_nothing() {
         "launched",
         json!({"firing": 2, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "2", "does": "take"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(token_view(&mut app, token(2)).is_none());
@@ -321,7 +321,7 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
         "launched",
         json!({"firing": 1, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "4", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -332,9 +332,9 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
     notify(
         &handle,
         "failed",
-        json!({"firing": 1, "transition": "Sort", "kind": "body", "error": "boom",
+        json!({"firing": 1, "transition": "Sort", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "4"}],
-               "marking_version": 2, "running": false}),
+               "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -364,15 +364,15 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
         "launched",
         json!({"firing": 2, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "4", "does": "take"}],
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "failed",
-        json!({"firing": 2, "transition": "Sort", "kind": "body", "error": "boom again",
+        json!({"firing": 2, "transition": "Sort", "kind": "transition_function", "error": "boom again",
                "restored": false,
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "4"}],
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -389,9 +389,9 @@ fn a_failure_puts_the_tokens_back_where_they_stood() {
 }
 
 /// The count the status line and the inspector show is the net's landed
-/// firings. A firing that fails, its body or a cancellation, counts as
-/// launched and failed, on the net and on its transition, and leaves the
-/// landed count alone; a cancelled one reaches the view as cancelled, its
+/// firings. A firing that fails, of any kind, a cancellation included,
+/// counts as launched and failed, on the net and on its transition, and
+/// leaves the landed count alone; it reaches the view as of its kind, its
 /// token back. A firing that lands raises the landed count by one.
 #[test]
 fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
@@ -402,24 +402,36 @@ fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
         landed,
         failed,
     };
-    let failed = |version: u64, firing: u64, kind: &str| {
+    let failed = |stamp: u64, firing: u64, kind: &str| {
         json!({"firing": firing, "transition": "Sort", "kind": kind, "error": "stopped",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "4"}],
-               "marking_version": version, "running": false})
+               "marking_stamp": stamp, "running": false, "running_stamp": 0})
     };
     notify(&handle, "launched", sort_launched(1, 1, 4));
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.counts()), counts(1, 0, 0));
-    notify(&handle, "failed", failed(2, 1, "body"));
+    notify(&handle, "failed", failed(2, 1, "transition_function"));
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.counts()), counts(1, 0, 1));
     notify(&handle, "launched", sort_launched(3, 2, 4));
     notify(&handle, "failed", failed(4, 2, "cancelled"));
     update(&mut app);
     assert_eq!(read(&mut app, |view| view.counts()), counts(2, 0, 2));
+    notify(&handle, "launched", sort_launched(5, 3, 4));
+    notify(&handle, "failed", failed(6, 3, "placement_function"));
+    notify(&handle, "launched", sort_launched(7, 4, 4));
+    notify(&handle, "failed", failed(8, 4, "net_function"));
+    // A copy that failed as a later try launched: of a net parameter, a
+    // Rust net's, and of a token, a Python net's.
+    notify(&handle, "launched", sort_launched(9, 5, 4));
+    notify(&handle, "failed", failed(10, 5, "parameter_copy"));
+    notify(&handle, "launched", sort_launched(11, 6, 4));
+    notify(&handle, "failed", failed(12, 6, "token_copy"));
+    update(&mut app);
+    assert_eq!(read(&mut app, |view| view.counts()), counts(6, 0, 6));
     assert_eq!(
         read(&mut app, |view| view.transition_counts(SORT)),
-        counts(2, 0, 2)
+        counts(6, 0, 6)
     );
     assert_eq!(read(&mut app, |view| view.count(RECEIVING)), 7, "back");
     let kinds: Vec<FailureKind> = app
@@ -432,14 +444,24 @@ fn a_failed_or_cancelled_firing_counts_as_failed_and_not_as_landed() {
             _ => None,
         })
         .collect();
-    assert_eq!(kinds, [FailureKind::Body, FailureKind::Cancelled]);
+    assert_eq!(
+        kinds,
+        [
+            FailureKind::TransitionFunction,
+            FailureKind::Cancelled,
+            FailureKind::PlacementFunction,
+            FailureKind::NetFunction,
+            FailureKind::ParameterCopy,
+            FailureKind::TokenCopy,
+        ]
+    );
 
-    sort_fires(&handle, 5, 3, 4, 8);
+    sort_fires(&handle, 13, 7, 4, 8);
     update(&mut app);
-    assert_eq!(read(&mut app, |view| view.counts()), counts(3, 1, 2));
+    assert_eq!(read(&mut app, |view| view.counts()), counts(7, 1, 6));
     assert_eq!(
         read(&mut app, |view| view.transition_counts(SORT)),
-        counts(3, 1, 2)
+        counts(7, 1, 6)
     );
     assert_eq!(
         read(&mut app, |view| view.transition_counts(STAGE)),
@@ -467,7 +489,7 @@ fn a_token_passed_on_over_the_wire_keeps_its_id_and_its_disc() {
         "launched",
         json!({"firing": 1, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "1", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(discs_of(&mut app, token(1)), [disc], "on its way in");
@@ -476,7 +498,7 @@ fn a_token_passed_on_over_the_wire_keeps_its_id_and_its_disc() {
         "landed",
         json!({"firing": 1, "transition": "Sort",
                "produced": [{"arc": "parcel", "place": "Sorting", "id": "1", "label": parcel(1)}],
-               "duration_ms": 0.5, "marking_version": 2, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(tokens_of(&mut app, SORTING), [token(1)]);
@@ -529,14 +551,14 @@ fn a_places_tokens_are_listed_in_the_wires_order_not_by_id() {
         "launched",
         json!({"firing": 1, "transition": "Sort",
                "launched_at": "2026-12-08T10:00:00.000Z", "tokens": [{"arc": "parcel", "place": "Receiving", "id": "2", "does": "take"}],
-               "marking_version": 1, "running": false}),
+               "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "landed",
         json!({"firing": 1, "transition": "Sort",
                "produced": [{"arc": "parcel", "place": "Sorting", "id": "2", "label": parcel(2)}],
-               "duration_ms": 0.5, "marking_version": 2, "running": false}),
+               "duration_ms": 0.5, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -550,16 +572,16 @@ fn a_places_tokens_are_listed_in_the_wires_order_not_by_id() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Sorting", "id": "30", "marking_version": 3, "running": false}),
+        json!({"place": "Sorting", "id": "30", "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_place_tokens");
     respond(
         &handle,
         &id,
-        json!({"place": "Sorting", "marking_version": 3, "count": 3, "offset": 0,
+        json!({"place": "Sorting", "marking_stamp": 3, "count": 3, "offset": 0,
                "limit": 200, "tokens": [wire_token(9), wire_token(4), wire_token(2)],
-               "has_more": false}),
+               "running": false, "running_stamp": 0, "has_more": false}),
     );
     update(&mut app);
     assert_eq!(tokens_of(&mut app, SORTING), [token(9), token(4), token(2)]);
@@ -603,11 +625,12 @@ fn a_failed_firing_puts_a_token_back_in_its_slot_whatever_its_id() {
                                "does": "take"}]}),
         ),
     ];
-    let mut version = 0;
+    let mut stamp = 0;
     let mut say = |handle: &ScriptedHandle, method: &str, mut params: Value| {
-        version += 1;
-        params["marking_version"] = json!(version);
+        stamp += 1;
+        params["marking_stamp"] = json!(stamp);
         params["running"] = json!(false);
+        params["running_stamp"] = json!(0);
         notify(handle, method, params);
     };
     for (method, params) in steps {
@@ -623,7 +646,7 @@ fn a_failed_firing_puts_a_token_back_in_its_slot_whatever_its_id() {
         json!({"place": "Sorting", "id": "11", "label": parcel(11)}),
     );
     let failed = |firing: u64| {
-        json!({"firing": firing, "transition": "Stage", "kind": "body", "error": "boom",
+        json!({"firing": firing, "transition": "Stage", "kind": "transition_function", "error": "boom",
                "put_back": [{"arc": "parcel", "place": "Sorting", "id": "4"}]})
     };
     say(&handle, "failed", failed(2));
@@ -664,7 +687,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
         &handle,
         "added",
         json!({"place": "Sorting", "id": "8", "label": "Parcel(id=8, deferrals=0)",
-               "fill": "#00ff00", "marking_version": 1, "running": false}),
+               "fill": "#00ff00", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -675,7 +698,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
     notify(
         &handle,
         "removed",
-        json!({"place": "Receiving", "id": "7", "marking_version": 2, "running": false}),
+        json!({"place": "Receiving", "id": "7", "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(token_view(&mut app, token(7)).is_none());
@@ -685,7 +708,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
         &handle,
         "mutated",
         json!({"place": "Receiving", "id": "1", "label": "Parcel(id=1, deferrals=1)",
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -696,7 +719,8 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
     notify(
         &handle,
         "switched",
-        json!({"transition": "Stage", "switched_on": false, "marking_version": 4, "running": false}),
+        json!({"transition": "Stage", "switched_on": false, "marking_stamp": 4,
+               "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -712,7 +736,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
                             "firable": false, "waiting_for_thread": false},
                    "Dispatch Truck": {"enabling_degree": 1, "waiting_for_free_token": false,
                                       "firable": true, "waiting_for_thread": false}},
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -735,7 +759,7 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
         json!({"transitions": {
                    "Dispatch Truck": {"enabling_degree": 1, "waiting_for_free_token": false,
                                       "firable": false, "waiting_for_thread": false}},
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -775,12 +799,12 @@ fn added_removed_mutated_switched_and_enabled_reach_the_view() {
 
 // ----- the real-time limit -------------------------------------------------------------
 
-/// A topology's transition says whether it runs inline and its real-time
+/// A topology's transition says how its function runs and its real-time
 /// limit. A firing out of time is told failed, drawn as any failure, and
 /// says whether its function was abandoned: the reader lists it at once,
 /// with why and its launch, and nothing is read again. A `fire` refused
 /// while the function runs ends the Fire, and Repeat Fire, as any refused
-/// one does; `function_returned` moves the version and drops it.
+/// one does; `function_returned` moves the stamp and drops it.
 #[test]
 fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
     use petritype::FailureKind;
@@ -789,8 +813,8 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
     assert_eq!(
         read(&mut app, |view| view
             .transition(SORT)
-            .map(|t| (t.inline, t.real_time_limit))),
-        Some((Some(false), Some(Duration::from_secs(300))))
+            .map(|t| (t.runs, t.real_time_limit))),
+        Some((Some(Runs::Thread), Some(Duration::from_secs(300))))
     );
     assert!(read(&mut app, |view| view.abandoned()).is_empty());
 
@@ -799,9 +823,9 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
         &handle,
         "failed",
         json!({"firing": 1, "transition": "Sort", "kind": "timed_out",
-               "error": "firing 1 of transition 'Sort' ran past its real_time_limit of 300 s",
+               "error": "firing 1 of transition 'Sort' ran out of its real_time_limit of 300 s: its function, abandoned, has not returned, and no net launches beside it until it returns",
                "put_back": [{"arc": "parcel", "place": "Receiving", "id": "1"}],
-               "abandoned": true, "marking_version": 2, "running": false}),
+               "abandoned": true, "marking_stamp": 2, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(transition_state(&mut app, SORT), TransitionState::Failed);
@@ -828,7 +852,9 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
         &handle,
         &id,
         "function_still_running",
-        "the net launches nothing while the function of firing 1 of transition \"Sort\" still runs",
+        "the function of firing 1 of transition \"Sort\" has not returned, and neither its net, \
+         the nets around it nor the nets inside them launch anything until it returns: it was \
+         abandoned when its firing ran out of time",
     );
     update(&mut app);
     assert_eq!(
@@ -840,7 +866,7 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
     notify(
         &handle,
         "function_returned",
-        json!({"firing": 1, "transition": "Sort", "marking_version": 3, "running": false}),
+        json!({"firing": 1, "transition": "Sort", "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert!(read(&mut app, |view| view.abandoned()).is_empty());
@@ -854,7 +880,7 @@ fn a_firing_out_of_time_is_read_with_its_abandoned_function_until_it_returns() {
 // ----- gaps --------------------------------------------------------------------------
 
 #[test]
-fn a_version_gap_fetches_the_state_and_rebuilds_the_view() {
+fn a_stamp_gap_fetches_the_state_and_rebuilds_the_view() {
     let (mut app, handle) = live_python();
     sort_fires(&handle, 2, 1, 1, 8);
     update(&mut app);
@@ -931,7 +957,7 @@ fn a_reload_rebuilds_the_view_and_forgets_the_old_net() {
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": 1, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_state");
@@ -982,11 +1008,7 @@ fn a_capped_place_is_paged_when_an_unknown_token_is_named() {
         params,
         json!({"place": "Receiving", "offset": 0, "limit": 200})
     );
-    assert_eq!(
-        read(&mut app, |view| view.version()),
-        2,
-        "the version moved"
-    );
+    assert_eq!(read(&mut app, |view| view.version()), 2, "the stamp moved");
     assert_eq!(read(&mut app, |view| view.count(RECEIVING)), 299);
     assert!(token_view(&mut app, token(301)).is_some());
 
@@ -999,8 +1021,8 @@ fn a_capped_place_is_paged_when_an_unknown_token_is_named() {
     respond(
         &handle,
         &id,
-        json!({"place": "Receiving", "marking_version": 4, "count": 298, "offset": 0,
-               "limit": 200, "tokens": page, "has_more": true}),
+        json!({"place": "Receiving", "marking_stamp": 4, "count": 298, "offset": 0,
+               "limit": 200, "tokens": page, "running": false, "running_stamp": 0, "has_more": true}),
     );
     app.world_mut().resource_mut::<Seen>().0.clear();
     update(&mut app);
@@ -1044,7 +1066,7 @@ fn lines_the_viewer_cannot_read_are_skipped_until_the_process_goes() {
     notify(
         &handle,
         "teleported",
-        json!({"marking_version": 1, "running": false}),
+        json!({"marking_stamp": 1, "running": false, "running_stamp": 0}),
     );
     handle.push("this is not JSON");
     handle.push("[1, 2, 3]");
@@ -1182,7 +1204,7 @@ fn the_rust_runner_in_process_steps_resets_and_takes_an_injection() {
     assert!(label.contains("id: 8"), "{label}");
 }
 
-/// The error of a body that always fails.
+/// The error of a transition function that always fails.
 #[derive(Debug)]
 struct Boom;
 
@@ -1447,7 +1469,7 @@ fn a_remote_nets_groups_start_closed_a_refetch_keeps_what_was_opened_and_a_reloa
     notify(
         &handle,
         "reloaded",
-        json!({"generation": 2, "reason": "reset", "marking_version": 0, "running": false}),
+        json!({"generation": 2, "reason": "reset", "marking_stamp": 0, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     let (id, _) = one_request(&handle, "get_state");
@@ -1495,13 +1517,13 @@ fn a_token_keeps_the_fill_its_runtime_gave_it() {
         &handle,
         "added",
         json!({"place": "Receiving", "id": "30", "label": parcel(30), "fill": "#00ff00",
-               "marking_version": 3, "running": false}),
+               "marking_stamp": 3, "running": false, "running_stamp": 0}),
     );
     notify(
         &handle,
         "added",
         json!({"place": "Receiving", "id": "31", "label": parcel(31), "fill": "teal",
-               "marking_version": 4, "running": false}),
+               "marking_stamp": 4, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -1515,7 +1537,7 @@ fn a_token_keeps_the_fill_its_runtime_gave_it() {
         &handle,
         "mutated",
         json!({"place": "Receiving", "id": "30", "label": parcel(30), "fill": "#0000ff",
-               "marking_version": 5, "running": false}),
+               "marking_stamp": 5, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(
@@ -1526,7 +1548,7 @@ fn a_token_keeps_the_fill_its_runtime_gave_it() {
         &handle,
         "mutated",
         json!({"place": "Receiving", "id": "30", "label": parcel(30),
-               "marking_version": 6, "running": false}),
+               "marking_stamp": 6, "running": false, "running_stamp": 0}),
     );
     update(&mut app);
     assert_eq!(

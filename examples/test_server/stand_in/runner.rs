@@ -2,21 +2,22 @@
 //! buffer the streams read.
 //!
 //! `petritype_runner::Owner` is the runner's state machine: it takes a
-//! request, word that a body returned, or a tick, and gives back lines; the
-//! net starts its own bodies. One thread drives it the way the runner's own
-//! binary does (`petritype_runner::main`): a body's return, told by
-//! `Owner::wake_on_return`, comes as an input, a net that ran a body
-//! inline is ticked again once nothing else waits, and the owner is ticked
-//! when the earliest real-time limit of a firing in flight is due. Every
-//! line it writes is either a response, which goes back to the route that
-//! asked, or a notification, which the buffer numbers and wraps in the
-//! worker's envelope for the streams.
+//! request, word that a transition function returned, or a tick, and gives
+//! back lines; the net calls its own functions. One thread drives it the
+//! way the runner's own binary does (`petritype_runner::main`): a
+//! function's return, told by `Owner::wake_on_return`, comes as an input, a
+//! net that ran a function inline is ticked again once nothing else waits,
+//! and the owner is ticked when the earliest real-time limit of a firing in
+//! flight is due. Every line it writes is either a response, which goes
+//! back to the route that asked, or a notification, which the buffer
+//! numbers and wraps in the worker's envelope for the streams.
 //!
 //! A `heartbeat` goes every [`HEARTBEAT`], as the runner's own loop sends
 //! it: the counts the owner keeps in its status cell, and the marking
-//! version and `running` of the last line it wrote. What a real worker does
-//! that this does not: it keeps no log of its own besides the buffer, sends
-//! no `memory_stats` or `log` events, and serves one net.
+//! stamp, `running` and `running_stamp` as the last lines it wrote said
+//! them. What a real worker does that this does not: it keeps no log of
+//! its own besides the buffer, sends no `memory_stats` or `log` events, and
+//! serves one net.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,7 +45,8 @@ const KEPT: usize = 10_000;
 enum Message {
     /// A request, and where its response goes.
     Request(Request, Sender<Value>),
-    /// A body of a firing the owner launched returned, `pace` ago.
+    /// The transition function of a firing the owner launched returned,
+    /// `pace` ago.
     Returned,
 }
 
@@ -70,14 +72,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Runner {
     /// The runner's state machine carrying `entries`, with `net` loaded, on
-    /// a thread of its own. The return of each body on a thread of its own
-    /// is told to the owner `pace` after it ends, and a net running bodies
-    /// inline fires again `pace` after each, so that a running net fires at
-    /// a pace a viewer can follow; zero is as fast as the bodies go. A
-    /// request that comes meanwhile lands what has returned at once, as the
-    /// runner lands it whatever input comes next. `clock` is the clock the
-    /// net is loaded on, the real one when `None` (protocol §6.2). `net_id`
-    /// is the net's id on the stand-in, which the envelope carries.
+    /// a thread of its own. The return of each transition function on a
+    /// thread of its own is told to the owner `pace` after it ends, and a
+    /// net running its functions inline fires again `pace` after each, so
+    /// that a running net fires at a pace a viewer can follow; zero is as
+    /// fast as the functions go. A request that comes meanwhile lands what
+    /// has returned at once, as the runner lands it whatever input comes
+    /// next. `clock` is the clock the net is loaded on, the real one when
+    /// `None` (protocol §6.2). `net_id` is the net's id on the stand-in,
+    /// which the envelope carries.
     pub fn start(
         entries: Vec<NetEntry>,
         net: &str,
@@ -137,7 +140,7 @@ impl Runner {
             pace,
             replies: HashMap::new(),
             status,
-            said: (0, false),
+            said: Said::default(),
         };
         thread::Builder::new()
             .name("stand-in runner".into())
@@ -194,8 +197,40 @@ struct Driver {
     replies: HashMap<String, (Sender<Value>, Option<Value>)>,
     /// The owner's status cell: what a heartbeat counts.
     status: StatusCell,
-    /// The marking version and `running` of the last line the owner wrote.
-    said: (u64, bool),
+    /// What the lines the owner wrote last said of the net.
+    said: Said,
+}
+
+/// What the owner's lines say of the loaded net (protocol §4), which a
+/// heartbeat, written here, says again.
+#[derive(Default)]
+struct Said {
+    marking_stamp: u64,
+    running: bool,
+    running_stamp: u64,
+}
+
+impl Said {
+    /// Takes what `line` says of the net. An answer's `marking_stamp` may
+    /// be a net's inside, which it need not name, and every change is told
+    /// by a notification besides, so only a notification's counts; a
+    /// `start` and a `stop` are told by their answers alone, and `running`
+    /// is the process's wherever it is said.
+    fn hear(&mut self, line: &Value) {
+        if let Some(stamp) = line["params"]["marking_stamp"].as_u64() {
+            self.marking_stamp = stamp;
+        }
+        let said = line.get("params").or_else(|| line.get("result"));
+        let Some(said) = said else {
+            return;
+        };
+        if let Some(running) = said["running"].as_bool() {
+            self.running = running;
+        }
+        if let Some(stamp) = said["running_stamp"].as_u64() {
+            self.running_stamp = stamp;
+        }
+    }
 }
 
 impl Driver {
@@ -246,15 +281,7 @@ impl Driver {
             match outgoing {
                 Outgoing::Line(line) => {
                     let line: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-                    let said = line.get("params").or_else(|| line.get("result"));
-                    if let Some(said) = said {
-                        if let Some(version) = said["marking_version"].as_u64() {
-                            self.said.0 = version;
-                        }
-                        if let Some(running) = said["running"].as_bool() {
-                            self.said.1 = running;
-                        }
-                    }
+                    self.said.hear(&line);
                     match line.get("id").and_then(Value::as_str) {
                         Some(id) => self.answer(id.to_string(), line),
                         None => {
@@ -274,14 +301,15 @@ impl Driver {
 
     /// Puts a `heartbeat` into the buffer (protocol §7.2): the firings
     /// reserved, in flight and between tries and the abandoned functions
-    /// the owner counts, the one in flight longest, and the version and
-    /// `running` of the last line it wrote.
+    /// the owner counts, the one in flight longest, and the stamps and
+    /// `running` as its lines last said them.
     fn beat(&mut self) {
         let now = lock(&self.status).clone();
         let mut params = json!({
             "reserved": now.reserved, "in_flight": now.in_flight,
             "between_tries": now.between_tries, "abandoned": now.abandoned,
-            "marking_version": self.said.0, "running": self.said.1,
+            "marking_stamp": self.said.marking_stamp,
+            "running": self.said.running, "running_stamp": self.said.running_stamp,
         });
         if let Some(longest) = &now.longest {
             params["longest"] = json!({"firing": longest.firing, "transition": longest.transition,
@@ -400,8 +428,9 @@ impl Events {
     }
 
     /// Numbers a notification line, wraps it in the worker's envelope and
-    /// wakes the streams. The envelope's `marking_version` and `running`
-    /// are the notification's own; a `nested` one carries the loaded net's.
+    /// wakes the streams. The envelope's `marking_stamp`, `running`
+    /// and `running_stamp` are the notification's own; a `nested` one
+    /// carries the loaded net's.
     fn push(&self, notification: &Value) {
         let kind = notification["method"].as_str().unwrap_or_default();
         let data = notification
@@ -412,8 +441,9 @@ impl Events {
         buffer.last += 1;
         let seq = buffer.last;
         let mut envelope = net_event(seq, &self.net_id, kind, data.clone(), 0);
-        envelope["marking_version"] = data.get("marking_version").cloned().unwrap_or(Value::Null);
-        envelope["running"] = data.get("running").cloned().unwrap_or(Value::Null);
+        for said in ["marking_stamp", "running", "running_stamp"] {
+            envelope[said] = data.get(said).cloned().unwrap_or(Value::Null);
+        }
         envelope["ts"] = Value::String(iso8601(SystemTime::now()));
         buffer.kept.push_back((seq, envelope.to_string()));
         if buffer.kept.len() > KEPT {
