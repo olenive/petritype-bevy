@@ -45,9 +45,9 @@ use super::wire::{self, Enabling, NetRef, Notification, PlaceName, PlaceTokens, 
 use crate::clock::{LaunchTime, NetClock};
 use crate::reader::{
     AbandonedFiring, ArcSummary, BetweenTries, BindingSummary, ControlInfo, FilterSummary,
-    FiringLimits, GuardSummary, HeldBackSummary, HoldingSummary, KeySummary, LeftBehindSummary,
-    LimitPlace, LimitSummary, PlaceSummary, PrioritySummary, ReachSummary, RoomReservedSummary,
-    SubnetActivity, ThreadLimit, TieBreakSummary, TransitionSummary,
+    FiringLimits, FiringWaits, GuardSummary, HeldBackSummary, HoldingSummary, KeySummary,
+    LeftBehindSummary, LimitPlace, LimitSummary, PlaceSummary, PrioritySummary, ReachSummary,
+    RoomReservedSummary, SubnetActivity, ThreadLimit, TieBreakSummary, TransitionSummary,
 };
 use crate::view::InputDoes;
 use crate::waiting::Outranker;
@@ -375,6 +375,9 @@ pub(crate) struct Flight {
     /// reservation, a firing whose transition declares none, or one whose
     /// cancel was asked, which never reaches it.
     pub(crate) deadline_at: Option<LaunchTime>,
+    /// Whether its cancel was asked, as the state or the net listed it; no
+    /// notification tells the asking. It ends as cancelled.
+    pub(crate) cancel_asked: bool,
     /// On a batch firing, how many times it does its transition, as its
     /// first moment told it; `None` for any other.
     pub(crate) times: Option<u32>,
@@ -399,7 +402,7 @@ impl Flight {
     /// A firing a state or a net lists at `stage`, reserved or launched
     /// `at`, with what it took and by which arcs, what it holds against
     /// places' limits and the places it took from; no due instant,
-    /// deadline or times.
+    /// deadline or times, and no cancel asked.
     fn listed(
         transition: TransitionId,
         stage: Stage,
@@ -424,6 +427,7 @@ impl Flight {
             launched_at: at.filter(|_| !reserved),
             due_at: None,
             deadline_at: None,
+            cancel_asked: false,
             times: None,
             took,
             took_by,
@@ -1305,14 +1309,15 @@ impl Mirror {
     ) -> Result<(), String> {
         /// A firing the state lists: its id, its transition, where it
         /// stands, the time it was reserved or launched, its due instant,
-        /// its deadline and its times, its tokens, and the room it reserved
+        /// its deadline, its times and whether its cancel was asked, its
+        /// tokens, and the room it reserved
         /// and what it left behind.
         type Listed<'b> = (
             FiringId,
             TransitionId,
             Stage,
             &'b str,
-            (Option<&'b str>, Option<&'b str>, Option<u32>),
+            (Option<&'b str>, Option<&'b str>, Option<u32>, bool),
             &'b [wire::InFlightToken],
             (&'b [wire::RoomReserved], &'b [wire::LeftBehind]),
         );
@@ -1330,6 +1335,7 @@ impl Mirror {
                         .as_deref()
                         .filter(|_| !firing.cancel_asked),
                     firing.times,
+                    firing.cancel_asked,
                 ),
                 &firing.tokens[..],
                 (&firing.room_reserved[..], &firing.left_behind[..]),
@@ -1347,7 +1353,12 @@ impl Mirror {
                     t,
                     Stage::Reserved,
                     at,
-                    (firing.due_at.as_deref(), None, firing.times),
+                    (
+                        firing.due_at.as_deref(),
+                        None,
+                        firing.times,
+                        firing.cancel_asked,
+                    ),
                     &firing.tokens[..],
                     (&firing.room_reserved[..], &firing.left_behind[..]),
                 )
@@ -1365,7 +1376,8 @@ impl Mirror {
         }
         told.sort_by_key(|(firing, ..)| firing.get());
         let mut slots: BTreeMap<PlaceId, Vec<TokenId>> = BTreeMap::new();
-        for (firing, t, stage, at, (due_at, deadline_at, times), entries, (room, left)) in told {
+        for (firing, t, stage, at, instants, entries, (room, left)) in told {
+            let (due_at, deadline_at, times, cancel_asked) = instants;
             let listed: Vec<wire::FiringToken> = entries
                 .iter()
                 .map(wire::InFlightToken::firing_token)
@@ -1412,6 +1424,7 @@ impl Mirror {
                 Flight {
                     due_at: instant(due_at),
                     deadline_at: instant(deadline_at),
+                    cancel_asked,
                     times,
                     ..flight
                 },
@@ -1552,7 +1565,7 @@ impl Mirror {
                 firing.transition,
                 Stage::Reserved,
                 firing.reserved_at,
-                (firing.due_at, None, firing.times),
+                (firing.due_at, None, firing.times, firing.cancel_asked),
                 firing.tokens,
                 FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
             )
@@ -1567,6 +1580,7 @@ impl Mirror {
                     firing.due_at,
                     firing.deadline_at.filter(|_| !firing.cancel_asked),
                     firing.times,
+                    firing.cancel_asked,
                 ),
                 firing.tokens,
                 FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
@@ -1585,14 +1599,16 @@ impl Mirror {
                     firing.due_at,
                     firing.deadline_at.filter(|_| !firing.cancel_asked),
                     firing.times,
+                    firing.cancel_asked,
                 ),
                 firing.tokens,
                 FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
             )
         });
-        for (id, transition, stage, at, (due_at, deadline_at, times), tokens, limits) in
+        for (id, transition, stage, at, instants, tokens, limits) in
             reserved.chain(launched).chain(between)
         {
+            let (due_at, deadline_at, times, cancel_asked) = instants;
             let out_of = tokens
                 .iter()
                 .filter(|token| token.does == Does::Take)
@@ -1638,6 +1654,7 @@ impl Mirror {
                 Flight {
                     due_at,
                     deadline_at,
+                    cancel_asked,
                     times,
                     ..flight
                 },
@@ -4040,6 +4057,18 @@ impl Mirror {
             .values()
             .filter(|flight| flight.between_tries)
             .count()
+    }
+
+    /// How each firing of `transition` that waits stands.
+    pub(crate) fn firings_waiting(&self, transition: TransitionId) -> Vec<FiringWaits> {
+        self.flights
+            .values()
+            .filter(|flight| flight.transition == transition && flight.waits())
+            .map(|flight| FiringWaits {
+                cancel_asked: flight.cancel_asked,
+                between_tries: flight.between_tries,
+            })
+            .collect()
     }
 
     /// Every firing between tries by its id, in the order of the ids, with

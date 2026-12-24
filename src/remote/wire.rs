@@ -2442,6 +2442,10 @@ pub(crate) struct ReservedFiring {
     /// so empty, where it held none.
     #[serde(default)]
     pub(crate) left_behind: Vec<LeftBehind>,
+    /// Whether its cancel was asked and it has not ended: `true` on the
+    /// wire once it was, the key absent otherwise. It is never launched.
+    #[serde(default)]
+    pub(crate) cancel_asked: bool,
     /// On a batch firing, how many times it does its transition; absent
     /// on any other.
     #[serde(default)]

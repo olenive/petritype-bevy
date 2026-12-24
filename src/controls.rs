@@ -3004,21 +3004,25 @@ pub(crate) const RESERVED_LINE: &str = "a firing reserved, waiting for its launc
 pub(crate) const BETWEEN_TRIES_LINE: &str = "a firing between tries, waiting for its next try";
 
 /// The state of `transition` of `net`, drawn `state`, as the tooltip and
-/// the inspector say it: [`state_line`], but [`BETWEEN_TRIES_LINE`] for one
-/// drawn reserved for a firing between tries, none reserved.
+/// the inspector say it: [`state_line`], but for one drawn reserved, how the
+/// firing stands that its state is said by ([`NetView::firing_waits`]):
+/// [`RESERVED_LINE`], [`BETWEEN_TRIES_LINE`], or for one whose cancel was
+/// asked, which waits for neither, that it was.
 pub(crate) fn state_line_of(
     net: &NetView,
     transition: petritype::TransitionId,
     state: TransitionState,
     why: Option<&WaitReason>,
 ) -> String {
-    if state == TransitionState::Reserved
-        && !net.is_reserved(transition)
-        && net.is_between_tries(transition)
-    {
-        return BETWEEN_TRIES_LINE.to_string();
+    let waits = net
+        .firing_waits(transition)
+        .filter(|_| state == TransitionState::Reserved);
+    match waits.map(|waits| (waits.between_tries, waits.cancel_asked)) {
+        Some((false, true)) => "a firing reserved, its cancel asked".to_string(),
+        Some((true, true)) => "a firing between tries, its cancel asked".to_string(),
+        Some((true, false)) => BETWEEN_TRIES_LINE.to_string(),
+        Some((false, false)) | None => state_line(state, why),
     }
-    state_line(state, why)
 }
 
 /// A transition's state as the tooltip and the inspector say it: for one

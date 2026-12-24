@@ -779,6 +779,19 @@ pub(crate) struct BetweenTries {
     pub(crate) next_try_at: Option<LaunchTime>,
 }
 
+/// How a firing that waits, its transition function not running, stands. In
+/// this order the state of its transition is said by the first: one that
+/// still waits before one whose cancel was asked, and of those alike one
+/// reserved before one between tries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FiringWaits {
+    /// Whether its cancel was asked: it ends as cancelled, and is not
+    /// launched, or tried, again.
+    pub(crate) cancel_asked: bool,
+    /// Whether it is between tries, rather than reserved.
+    pub(crate) between_tries: bool,
+}
+
 impl BetweenTries {
     /// One of a net in process.
     fn of_local(each: &petritype::FiringBetweenTries) -> Self {
@@ -2247,6 +2260,30 @@ impl<'a> NetView<'a> {
                 .collect(),
             Source::Mirror { net, .. } => net.mirror.firings_between_tries(),
         }
+    }
+
+    /// How the firing of `transition` stands that its state is said by, of
+    /// those reserved or between tries ([`FiringWaits`]); `None` for a
+    /// transition with none.
+    pub(crate) fn firing_waits(&self, transition: TransitionId) -> Option<FiringWaits> {
+        let waiting = match self.source {
+            Source::Local(net) => {
+                let of = |t, cancel_asked, between_tries| {
+                    (t == transition).then_some(FiringWaits {
+                        cancel_asked,
+                        between_tries,
+                    })
+                };
+                let reserved = net.firings_reserved().into_iter();
+                let between = net.firings_between_tries().into_iter();
+                reserved
+                    .filter_map(|each| of(each.transition, each.cancel_asked, false))
+                    .chain(between.filter_map(|each| of(each.transition, each.cancel_asked, true)))
+                    .collect()
+            }
+            Source::Mirror { net, .. } => net.mirror.firings_waiting(transition),
+        };
+        waiting.into_iter().min()
     }
 
     /// How many firings are between tries.

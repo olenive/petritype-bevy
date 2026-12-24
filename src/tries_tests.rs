@@ -9,7 +9,7 @@ use petritype::{Counts, Event, FiringId, PlaceId, TransitionId};
 use serde_json::json;
 
 use crate::clock::{LaunchTime, parse};
-use crate::controls::{BETWEEN_TRIES_LINE, state_line_of};
+use crate::controls::{BETWEEN_TRIES_LINE, RESERVED_LINE, state_line_of};
 use crate::inspector::{between_tries_text, in_flight_text};
 use crate::mirror::transition_state;
 use crate::reader::{HeldInPlace, NetView};
@@ -522,7 +522,10 @@ fn a_failure_that_switches_its_transition_off_stops_no_mode() {
 /// abandoned function keeps, launches no next try and never reaches its
 /// deadline (protocol §6.3): the inspector says neither of it, in process,
 /// in the mirror a view of a net inside is read through, and over the wire,
-/// where `cancel_asked` tells it. Before the cancel it says both.
+/// where `cancel_asked` tells it. Before the cancel it says both. The state
+/// of its transition says that its cancel was asked, where it said that it
+/// waits for its next try, and so does that of a firing reserved, where it
+/// said that it waits for its launch.
 #[test]
 fn a_firing_whose_cancel_was_asked_is_said_with_no_next_try_and_no_deadline() {
     use petritype::{Clock, Lent, Net, NetBuilder, ReadArc, TakeArc, Timing};
@@ -544,6 +547,17 @@ fn a_firing_whose_cancel_was_asked_is_said_with_no_next_try_and_no_deadline() {
         .tries(2)
         .wait_between_tries(Timing::after(Duration::from_secs(10)))
         .net_time_deadline(Timing::after(Duration::from_secs(60)))
+        .id();
+    let forms = till.place::<u32>("Forms");
+    till.seed(forms, [1]);
+    let sign = till
+        .transition(
+            "Sign",
+            (TakeArc::new(forms).named("form"),),
+            (),
+            |_: Lent<u32>| (),
+        )
+        .waits_for_launch()
         .id();
     let mut b = NetBuilder::new();
     b.clock(Clock::simulated(at("08:00:00")));
@@ -567,10 +581,12 @@ fn a_firing_whose_cancel_was_asked_is_said_with_no_next_try_and_no_deadline() {
         .id();
     let mut net = b.build().expect("a shop");
     let token = net.tokens(tills.id()).next().expect("the till").0;
-    net.nested_scope(tills.id(), token, |nets| nets[0].1.fire(charge))
-        .expect("the till's net")
-        .expect("Charge fires")
-        .expect("named");
+    for transition in [charge, sign] {
+        net.nested_scope(tills.id(), token, |nets| nets[0].1.fire(transition))
+            .expect("the till's net")
+            .expect("it fires")
+            .expect("named");
+    }
     net.fire(count).expect("Count launches").expect("named");
     let said = |net: &Net| {
         let till = net.nested(tills.id(), token).expect("the till's net")[0].1;
@@ -582,6 +598,20 @@ fn a_firing_whose_cancel_was_asked_is_said_with_no_next_try_and_no_deadline() {
             between_tries_text(&NetView::of_mirror(&mirror, epoch, None), (charge, 2), now),
         ]
     };
+    // What the hover and the inspector say of Charge and of Sign.
+    let states = |net: &Net| {
+        let till = net.nested(tills.id(), token).expect("the till's net")[0].1;
+        let mut mirror = Followed::default();
+        mirror.mirror = Mirror::from_local(till, "till");
+        let epoch = NetView::of_local(till).epoch();
+        let of = |view: &NetView| {
+            [charge, sign].map(|t| state_line_of(view, t, TransitionState::Reserved, None))
+        };
+        let local = of(&NetView::of_local(till));
+        assert_eq!(local, of(&NetView::of_mirror(&mirror, epoch, None)));
+        local
+    };
+    assert_eq!(states(&net), [BETWEEN_TRIES_LINE, RESERVED_LINE]);
     let both = "between tries: firing 1, try 1 of 2 failed, next due 08:00:10, lands by 08:01";
     assert_eq!(said(&net), [Some(both.to_string()), Some(both.to_string())]);
     // Cancelled before it began, Count's function would not run at all.
@@ -593,6 +623,13 @@ fn a_firing_whose_cancel_was_asked_is_said_with_no_next_try_and_no_deadline() {
     assert_eq!(
         said(&net),
         [Some(neither.to_string()), Some(neither.to_string())]
+    );
+    assert_eq!(
+        states(&net),
+        [
+            "a firing between tries, its cancel asked",
+            "a firing reserved, its cancel asked"
+        ]
     );
     gate.open();
 
@@ -613,4 +650,25 @@ fn a_firing_whose_cancel_was_asked_is_said_with_no_next_try_and_no_deadline() {
     );
     state.pointer_mut(listed).expect("Polish between tries")["cancel_asked"] = json!(true);
     assert_eq!(over_the_wire(&state).as_deref(), Some(neither));
+
+    // Over the wire too, and one that still waits is said before one whose
+    // cancel was asked: a firing of Polish between tries, and one reserved.
+    let state_line = |state: &serde_json::Value| {
+        let (remote, _handle) = live_on(state.clone());
+        let view = NetView::of_remote(&remote);
+        state_line_of(&view, POLISH, TransitionState::Reserved, None)
+    };
+    assert_eq!(
+        state_line(&state),
+        "a firing between tries, its cancel asked"
+    );
+    state["transitions"]["Polish"]["reserved"] = json!([
+        {"firing": 9, "reserved_at": "2026-12-14T08:00:00.000Z", "tokens": []}
+    ]);
+    assert_eq!(state_line(&state), RESERVED_LINE);
+    state["transitions"]["Polish"]["reserved"][0]["cancel_asked"] = json!(true);
+    assert_eq!(state_line(&state), "a firing reserved, its cancel asked");
+    let between = state.pointer_mut(listed).expect("Polish between tries");
+    between["cancel_asked"] = json!(false);
+    assert_eq!(state_line(&state), BETWEEN_TRIES_LINE);
 }
