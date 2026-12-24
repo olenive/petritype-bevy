@@ -4869,6 +4869,11 @@ mod tests {
             "{root_at:?} beside {legend_at:?}"
         );
 
+        assert!(
+            root_at.height() < 80.0,
+            "one line covers little of the net: {root_at:?}"
+        );
+
         // Every line, the newest at the bottom; the wheel, only with the
         // pointer over the window, goes to older ones and back.
         let all = shows(&mut app, None);

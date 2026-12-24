@@ -798,9 +798,9 @@ fn show_window(
         *counted = count_words(shows, &settings, newer);
         for (&LogRow(at), mut node, mut lead, children) in &mut rows {
             let row = page.get(at).map(|(_, row)| row);
-            // Every row in view has its height, so that the window stands
-            // still as lines come.
-            let display = if at < shape.rows {
+            // As high as its lines need, up to its share of the window, so
+            // that a short log covers little of the net.
+            let display = if row.is_some() {
                 Display::Flex
             } else {
                 Display::None
