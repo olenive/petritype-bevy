@@ -183,9 +183,10 @@ start:
 While the last answer from the server said the net is busy, `syncing` and
 `live` are followed by `, the net is busy`: `live, the net is busy`,
 `syncing, the net is busy`. The words go with the next answer or event of
-the net, a `heartbeat` aside, which counts the firings reserved and in
-flight and the abandoned functions, names the firing in flight longest, and
-says nothing of an answer owed. An answer of the net is a success or a
+the net, a `heartbeat` aside, which counts the firings reserved, in
+flight and between tries and the abandoned functions, names the firing in
+flight longest, and says nothing of an answer owed. An answer of the net
+is a success or a
 refusal whose body names a `reason`. A refusal with no `reason`, such as the
 `409` the server gives a `fire` or `step` while another of the net is still
 in progress, is the server's own word, and leaves the words and every wait
