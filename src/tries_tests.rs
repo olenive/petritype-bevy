@@ -517,3 +517,100 @@ fn a_failure_that_switches_its_transition_off_stops_no_mode() {
         "not switched off: Activate stops"
     );
 }
+
+/// A firing between tries whose cancel was asked, left so in a net that an
+/// abandoned function keeps, launches no next try and never reaches its
+/// deadline (protocol §6.3): the inspector says neither of it, in process,
+/// in the mirror a view of a net inside is read through, and over the wire,
+/// where `cancel_asked` tells it. Before the cancel it says both.
+#[test]
+fn a_firing_whose_cancel_was_asked_is_said_with_no_next_try_and_no_deadline() {
+    use petritype::{Clock, Lent, Net, NetBuilder, ReadArc, TakeArc, Timing};
+    use std::time::Duration;
+    let gate = crate::gate::Gate::default();
+    let held = gate.clone();
+    let (began, begun) = std::sync::mpsc::channel();
+    let mut till = NetBuilder::new();
+    let orders = till.place::<u32>("Orders");
+    till.seed(orders, [1]);
+    let charge = till
+        .transition(
+            "Charge",
+            (TakeArc::new(orders).named("order"),),
+            (),
+            |_: Lent<u32>| -> Result<(), std::fmt::Error> { Err(std::fmt::Error) },
+        )
+        .inline()
+        .tries(2)
+        .wait_between_tries(Timing::after(Duration::from_secs(10)))
+        .net_time_deadline(Timing::after(Duration::from_secs(60)))
+        .id();
+    let mut b = NetBuilder::new();
+    b.clock(Clock::simulated(at("08:00:00")));
+    let tills = b.place_nested::<Net>("Tills");
+    b.seed(tills, [till.build().expect("a till")]);
+    let tickets = b.place::<u32>("Tickets");
+    b.seed(tickets, [1]);
+    let count = b
+        .transition(
+            "Count",
+            (
+                TakeArc::new(tickets).named("ticket"),
+                ReadArc::new(tills).named("till"),
+            ),
+            (),
+            move |_: Lent<u32>, _: &Net| {
+                let _ = began.send(());
+                held.wait();
+            },
+        )
+        .id();
+    let mut net = b.build().expect("a shop");
+    let token = net.tokens(tills.id()).next().expect("the till").0;
+    net.nested_scope(tills.id(), token, |nets| nets[0].1.fire(charge))
+        .expect("the till's net")
+        .expect("Charge fires")
+        .expect("named");
+    net.fire(count).expect("Count launches").expect("named");
+    let said = |net: &Net| {
+        let till = net.nested(tills.id(), token).expect("the till's net")[0].1;
+        let mut mirror = Followed::default();
+        mirror.mirror = Mirror::from_local(till, "till");
+        let (now, epoch) = (at("08:00:00"), NetView::of_local(till).epoch());
+        [
+            between_tries_text(&NetView::of_local(till), (charge, 2), now),
+            between_tries_text(&NetView::of_mirror(&mirror, epoch, None), (charge, 2), now),
+        ]
+    };
+    let both = "between tries: firing 1, try 1 of 2 failed, next due 08:00:10, lands by 08:01";
+    assert_eq!(said(&net), [Some(both.to_string()), Some(both.to_string())]);
+    // Cancelled before it began, Count's function would not run at all.
+    begun
+        .recv_timeout(Duration::from_secs(20))
+        .expect("Count's function runs");
+    net.cancel_in_flight();
+    let neither = "between tries: firing 1, try 1 of 2 failed";
+    assert_eq!(
+        said(&net),
+        [Some(neither.to_string()), Some(neither.to_string())]
+    );
+    gate.open();
+
+    let mut state = workshop_state_after(&[
+        ("inject", json!({"place": "Rough", "token": "Bowl"})),
+        ("fire", json!({"transition": "Polish"})),
+    ]);
+    let over_the_wire = |state: &serde_json::Value| {
+        let (remote, _handle) = live_on(state.clone());
+        between_tries_text(&NetView::of_remote(&remote), (POLISH, 2), at("08:00:00"))
+    };
+    let listed = "/transitions/Polish/between_tries/0";
+    let firing = state.pointer_mut(listed).expect("Polish between tries");
+    firing["deadline_at"] = json!("2026-12-14T08:01:00.000Z");
+    assert_eq!(
+        over_the_wire(&state).as_deref(),
+        Some("between tries: firing 1, try 1 of 2 failed, next due 08:00:01, lands by 08:01")
+    );
+    state.pointer_mut(listed).expect("Polish between tries")["cancel_asked"] = json!(true);
+    assert_eq!(over_the_wire(&state).as_deref(), Some(neither));
+}

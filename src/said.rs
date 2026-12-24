@@ -1152,6 +1152,32 @@ mod tests {
         }
     }
 
+    /// The state of a net inside that a firing holds, a firing reserved in
+    /// it, waits for the firing that holds it and names no token (protocol §5
+    /// `waiting`), and is read.
+    #[test]
+    fn the_state_of_a_net_a_firing_holds_is_read() {
+        let mut runner = OnRunner::carrying(|| dock(None));
+        runner.ask("fire", json!({}));
+        runner.ask("inject", json!({"place": "Tickets", "token": 1}));
+        runner.ask("fire", json!({"transition": "Look"}));
+        let boat = carried(&NetView::of_remote(&runner.remote), "Dock");
+        let state = runner
+            .answer("get_state", json!({"nested_id": boat}))
+            .expect("the boat's state");
+        assert_eq!(state["waiting"]["kind"], "held", "{state}");
+        let read: crate::remote::wire::State =
+            crate::remote::wire::decode("get_state", state).expect("read");
+        let waiting = read.waiting.expect("the boat waits");
+        assert!(waiting.token.is_none(), "{waiting:?}");
+        assert_eq!(
+            waiting
+                .holder
+                .map(|holder| (holder.transition, holder.state)),
+            Some(("Look".to_owned(), "reads".to_owned()))
+        );
+    }
+
     /// `Posts`, whose token carries a post, built by `template` where one
     /// is given, encapsulated, its `Inbox` a port and its `Ledger` not;
     /// and `Forge`, inline, which writes into the ledger of the post it

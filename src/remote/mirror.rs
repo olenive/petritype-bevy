@@ -357,8 +357,9 @@ pub(crate) struct Flight {
     /// The number of its try: the one in flight, or between tries the
     /// last made; 1 for its first.
     pub(crate) try_number: u32,
-    /// When its next try is due, between tries; `None` otherwise, or for
-    /// a time the wire wrote that does not read.
+    /// When its next try is due, between tries; `None` otherwise, for one
+    /// whose cancel was asked, or for a time the wire wrote that does not
+    /// read.
     pub(crate) next_try_at: Option<LaunchTime>,
     /// When it was reserved, for a firing reserved first; `None` for one
     /// launched as it was chosen, or a time the wire wrote that does not
@@ -371,7 +372,8 @@ pub(crate) struct Flight {
     /// for; `None` for an untimed one.
     pub(crate) due_at: Option<LaunchTime>,
     /// Its net-time deadline, worked out at its launch; `None` for a
-    /// reservation, or a firing whose transition declares none.
+    /// reservation, a firing whose transition declares none, or one whose
+    /// cancel was asked, which never reaches it.
     pub(crate) deadline_at: Option<LaunchTime>,
     /// On a batch firing, how many times it does its transition, as its
     /// first moment told it; `None` for any other.
@@ -1322,7 +1324,11 @@ impl Mirror {
                 firing.launched_at.as_str(),
                 (
                     firing.due_at.as_deref(),
-                    firing.deadline_at.as_deref(),
+                    // One whose cancel was asked never reaches its deadline.
+                    firing
+                        .deadline_at
+                        .as_deref()
+                        .filter(|_| !firing.cancel_asked),
                     firing.times,
                 ),
                 &firing.tokens[..],
@@ -1350,7 +1356,9 @@ impl Mirror {
                 launched(t, Stage::InFlight(firing.try_number.unwrap_or(1)), firing)
             }));
             told.extend(live.between_tries.iter().map(|between| {
-                let next_try_at = instant(Some(&between.next_try_at));
+                // One whose cancel was asked launches no next try.
+                let next_try_at =
+                    instant(Some(&between.next_try_at)).filter(|_| !between.firing.cancel_asked);
                 let stage = Stage::BetweenTries(between.try_number, next_try_at);
                 launched(t, stage, &between.firing)
             }));
@@ -1555,7 +1563,11 @@ impl Mirror {
                 firing.transition,
                 Stage::InFlight(firing.try_number),
                 firing.launched_at,
-                (firing.due_at, firing.deadline_at, firing.times),
+                (
+                    firing.due_at,
+                    firing.deadline_at.filter(|_| !firing.cancel_asked),
+                    firing.times,
+                ),
                 firing.tokens,
                 FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
             )
@@ -1564,9 +1576,16 @@ impl Mirror {
             (
                 firing.firing,
                 firing.transition,
-                Stage::BetweenTries(firing.try_number, Some(firing.next_try_at)),
+                Stage::BetweenTries(
+                    firing.try_number,
+                    (!firing.cancel_asked).then_some(firing.next_try_at),
+                ),
                 firing.launched_at,
-                (firing.due_at, firing.deadline_at, firing.times),
+                (
+                    firing.due_at,
+                    firing.deadline_at.filter(|_| !firing.cancel_asked),
+                    firing.times,
+                ),
                 firing.tokens,
                 FiringLimits::of_local(&firing.room_reserved, &firing.left_behind),
             )
@@ -2274,6 +2293,7 @@ impl Mirror {
             nested_id: self.nested_id.clone(),
             reserved: false,
             between_tries: false,
+            cancel_asked: false,
         }
     }
 
@@ -6363,6 +6383,7 @@ mod tests {
             nested_id: None,
             reserved: false,
             between_tries: false,
+            cancel_asked: false,
         };
         assert_eq!(
             mirror.holders_of(PlaceId::new(0), TokenId::new(1)),
@@ -6547,6 +6568,7 @@ mod tests {
             nested_id: None,
             reserved: false,
             between_tries,
+            cancel_asked: false,
         };
         mirror
             .apply(told(
@@ -7002,6 +7024,7 @@ mod tests {
             nested_id: None,
             reserved: false,
             between_tries: false,
+            cancel_asked: false,
         };
         assert_eq!(mirror.holders_of(b, TokenId::new(3)), [holder]);
 
@@ -7073,6 +7096,7 @@ mod tests {
                 nested_id: None,
                 reserved: false,
                 between_tries: false,
+                cancel_asked: false,
             }]
         };
         let launch = |firing: u64, taken: &str| {
@@ -7734,6 +7758,7 @@ mod tests {
             nested_id: None,
             reserved: true,
             between_tries: false,
+            cancel_asked: false,
         };
         let applied = mirror
             .apply(told(

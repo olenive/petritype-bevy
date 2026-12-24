@@ -2394,6 +2394,11 @@ pub(crate) struct InFlightFiring {
     /// its first try's all the same.
     #[serde(default)]
     pub(crate) try_number: Option<u32>,
+    /// Whether its cancel was asked and it has not ended: `true` on the
+    /// wire once it was, the key absent otherwise. It ends as cancelled, so
+    /// that its deadline and its next try are due nowhere (protocol §6.3).
+    #[serde(default)]
+    pub(crate) cancel_asked: bool,
     /// On a batch firing, how many times it does its transition; absent
     /// on any other.
     #[serde(default)]
@@ -2508,6 +2513,10 @@ pub(crate) struct Holder {
     /// is, the key absent otherwise.
     #[serde(default)]
     pub(crate) between_tries: bool,
+    /// Whether its cancel was asked and it has not ended: `true` on the
+    /// wire once it was, the key absent otherwise.
+    #[serde(default)]
+    pub(crate) cancel_asked: bool,
 }
 
 /// One place of a held net whose room changed (protocol §7.1): its new
@@ -2604,7 +2613,9 @@ pub(crate) struct Waiting {
     /// where nothing is.
     #[serde(default)]
     pub(crate) clock: Option<Box<Waiting>>,
-    /// For a free token and a net held still, the token.
+    /// For a free token and a net held still, the token; absent of kind
+    /// `held` where the net inside whose state it is, at `path`, is itself
+    /// held.
     #[serde(default)]
     pub(crate) token: Option<WaitingToken>,
     /// For a free token, what the transition would do with it: `"take"`,
@@ -2644,8 +2655,8 @@ pub(crate) struct WaitingHolder {
     /// The way down to its net; absent for the loaded net.
     #[serde(default)]
     pub(crate) path: Option<Value>,
-    /// How it holds the token: `"reads"`, `"keeps"`, `"in_flight"` or
-    /// `"reserved"`.
+    /// How it holds the token: `"reads"`, `"keeps"`, `"in_flight"`,
+    /// `"reserved"` or `"between_tries"`.
     pub(crate) state: String,
 }
 
@@ -2667,9 +2678,9 @@ impl Waiting {
                 .or_else(|| has("token", self.token.is_some()))
                 .or_else(|| has("use", self.token_use.is_some()))
                 .or_else(|| has("holder", self.holder.is_some())),
-            "held" => {
-                has("token", self.token.is_some()).or_else(|| has("holder", self.holder.is_some()))
-            }
+            // Its `token` is left out where the net the wait is of is itself
+            // held.
+            "held" => has("holder", self.holder.is_some()),
             _ => None,
         };
         if let Some(field) = missing {
@@ -4445,6 +4456,7 @@ mod tests {
                     nested_id: None,
                     reserved: false,
                     between_tries: false,
+                    cancel_asked: false,
                 },
                 Holder {
                     firing: 2,
@@ -4452,6 +4464,7 @@ mod tests {
                     nested_id: Some("5".into()),
                     reserved: true,
                     between_tries: false,
+                    cancel_asked: false,
                 }
             ]
         );
@@ -5273,6 +5286,7 @@ mod tests {
                     nested_id: None,
                     reserved: true,
                     between_tries: false,
+                    cancel_asked: false,
                 }],
                 places: vec![HeldPlace {
                     place: "Slots".into(),
@@ -8098,8 +8112,9 @@ mod tests {
     /// as any message that lacks a field the protocol always sends (DESIGN
     /// §4.1): the state that carries it is not read, and an `idle` or an
     /// `execution_stopped` that carries it is skipped. The fields a wait
-    /// may leave out (`path`, `nested_id`, a launch's `clock`, a token's
-    /// `port`, a holder's `firing` and `path`) are not needed.
+    /// may leave out (`path`, `nested_id`, a launch's `clock`, the `token` of
+    /// a net itself held, a token's `port`, a holder's `firing` and `path`)
+    /// are not needed.
     #[test]
     fn a_wait_that_lacks_a_field_its_kind_always_carries_is_refused_naming_it() {
         let state_with = |waiting: &Value| {
@@ -8132,9 +8147,11 @@ mod tests {
             let object = whole.as_object().expect("a wait");
             for (field, value) in object {
                 // A clock wait's holder is there only where a firing holds
-                // the net.
-                let may_be_left_out =
-                    field == "clock" || (field == "holder" && object["kind"] == "clock");
+                // the net, and a held net's token only where a token
+                // carries it.
+                let may_be_left_out = field == "clock"
+                    || (field == "holder" && object["kind"] == "clock")
+                    || (field == "token" && object["kind"] == "held");
                 if !may_be_left_out {
                     pointers.push(format!("/{field}"));
                 }
@@ -8191,6 +8208,14 @@ mod tests {
             state_with(&launch).is_ok(),
             "a launch with nothing beside it"
         );
+        // A net inside that is itself held says so with no token (protocol
+        // §5 `waiting`, since 2026-12-23).
+        let mut held = whole_waits().pop().expect("a wait");
+        assert_eq!(held["kind"], "held");
+        held.as_object_mut().expect("a wait").remove("token");
+        held["holder"]["state"] = json!("between_tries");
+        let read = state_with(&held).expect("the state reads").waiting;
+        assert!(read.is_some_and(|waits| waits.token.is_none()));
         // A field of the wrong kind does not read.
         let mut odd = whole_waits().remove(5);
         odd["firing"] = json!("two");

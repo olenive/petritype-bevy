@@ -578,6 +578,9 @@ What is open in how the viewer follows and shows a net is in `DESIGN.md` §9.
   function runs, on a thread, inline or async: the inspector says both.
 - Why a place's limit holds a transition back, the room a firing reserved
   and what an arc that takes all left behind: read, and shown nowhere.
+- That a firing's cancel was asked, for one left waiting in a net an
+  abandoned function keeps: such a firing is said with no next try and no
+  deadline, and nothing says why.
 - In the history, the tokens a firing reserved or between tries holds,
   drawn in their places: the activity record does not tell where they stood.
 - Controls of the viewer's own to switch a transition on or off, to cancel

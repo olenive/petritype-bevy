@@ -751,7 +751,8 @@ pub(crate) fn value_json(value: &Value) -> Option<serde_json::Value> {
 /// its own instant, on the net's clock: when it was chosen, its reservation
 /// or, for a transition that does not wait for its launch, its launch,
 /// `None` where the source does not say; the due instant a firing of a
-/// timed transition was chosen for; and its net-time deadline.
+/// timed transition was chosen for; and its net-time deadline, `None` for a
+/// firing whose cancel was asked, which never reaches it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FiringTimes {
     pub(crate) chosen_at: Option<LaunchTime>,
@@ -770,8 +771,9 @@ pub(crate) struct BetweenTries {
     pub(crate) transition: TransitionId,
     /// The tries made so far: 1 after the first failed.
     pub(crate) try_number: u32,
-    /// When its next try is due, on the net's clock; `None` where the
-    /// source wrote a time that does not read.
+    /// When its next try is due, on the net's clock; `None` where its
+    /// cancel was asked, since it launches none, or where the source wrote a
+    /// time that does not read.
     pub(crate) next_try_at: Option<LaunchTime>,
 }
 
@@ -782,7 +784,7 @@ impl BetweenTries {
             firing: each.firing,
             transition: each.transition,
             try_number: each.try_number,
-            next_try_at: Some(each.next_try_at),
+            next_try_at: (!each.cancel_asked).then_some(each.next_try_at),
         }
     }
 }
@@ -1844,7 +1846,7 @@ impl<'a> NetView<'a> {
                             flight.transition,
                             flight.launched_at,
                             flight.due_at,
-                            flight.deadline_at,
+                            flight.deadline_at.filter(|_| !flight.cancel_asked),
                         )
                     });
                 let between = || {
@@ -1856,7 +1858,7 @@ impl<'a> NetView<'a> {
                                 each.transition,
                                 each.launched_at,
                                 each.due_at,
-                                each.deadline_at,
+                                each.deadline_at.filter(|_| !each.cancel_asked),
                             )
                         })
                 };
@@ -3329,6 +3331,7 @@ pub(crate) fn local_holders(net: &Net, holders: Vec<Holder>) -> Vec<WireHolder> 
             nested_id: Some(holder.net.to_string()),
             reserved: holder.reserved,
             between_tries: holder.between_tries,
+            cancel_asked: holder.cancel_asked,
         })
         .collect()
 }

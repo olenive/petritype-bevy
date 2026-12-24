@@ -1702,6 +1702,7 @@ impl RemoteNet {
             nested_id: nested_id.map(str::to_string),
             reserved: matches!(event, Notification::Reserved { .. }),
             between_tries: false,
+            cancel_asked: false,
         };
         let own = match nested_id {
             None => Some(Scope::Outer),

@@ -628,6 +628,9 @@ but where a reserved token stood (protocol §5.2, §6.3, §7.1).
 - **Launching** goes through a control the net declares; the inspector's
   Launch launches the oldest reservation with no value. A batch firing's
   times and a landing's note are told in words.
+- **A firing whose cancel was asked** launches no next try and reaches no
+  deadline (protocol §6.3), so neither is said of it. Open: words for the
+  asking itself, which `cancel_asked` tells.
 - **Not yet: the history.** The history draws a reserved token out of its
   place at the reservation, and a firing between tries out of its place
   too, since `petritype-activity` records no try. Drawing them in place
