@@ -652,6 +652,11 @@ protocol §5, §6.3 and §7.
 - **Coming due with no event.** Over the wire a transition whose `due` the
   reading has passed is shown firable; the frame loop waits no longer than
   the next due instant.
+- **`next due` in doubt** (2026-12-24). The wire tells `next_due` in a state,
+  a `clock`, an `idle` and an `execution_stopped`, not with a `switched` or a
+  firing. After a line that may have changed it the status line says none
+  until one tells it again, rather than an instant that may be untrue; an
+  `enabled` that moves no due instant leaves it. The loop still wakes at it.
 - **Controls**: Advance and Clock, only for a simulated clock, an
   interactive view and a connection that moves a clock (none over a relay).
 - **Activate** on a net in process sleeps where the library's run sleeps on

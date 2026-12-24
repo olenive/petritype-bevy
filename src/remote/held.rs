@@ -456,6 +456,66 @@ mod tests {
         );
     }
 
+    /// A state read before a line that may change what is next due does not
+    /// tell it once it is in; one with nothing heard since it was asked
+    /// does, and so does a `clock` heard after that line.
+    #[test]
+    fn what_is_next_due_is_the_states_unless_a_line_since_may_have_changed_it() {
+        let due = "2027-01-15T09:00:00.000Z";
+        let later = "2027-01-15T09:30:00.000Z";
+        let eight = "2027-01-15T08:00:00.000Z";
+        let state = || {
+            let mut state = transit(1, 3, &[]);
+            state["clock"] =
+                json!({"kind": "simulated", "now": eight, "rate": 0.0, "next_due": due});
+            state
+        };
+        let clock = json!({"method": "clock",
+                           "params": {"now": eight, "rate": 0.0, "next_due": later,
+                                      "marking_stamp": 4, "running": false, "running_stamp": 0}})
+        .to_string();
+        let next_due = |remote: &RemoteNet| remote.clock().and_then(|clock| clock.next_due);
+        for (case, lines, told) in [
+            ("nothing heard", vec![], Some(due)),
+            ("a line that may change it", vec![arrives(9, 4)], None),
+            (
+                "then a clock",
+                vec![arrives(9, 4), clock.clone()],
+                Some(later),
+            ),
+            (
+                "a clock, and the `enabled` it brought",
+                vec![arrives(9, 4), clock.clone(), enabled_board(4, true)],
+                Some(later),
+            ),
+            (
+                "a clock, then an `enabled` with another due instant",
+                vec![clock.clone(), due_board(4, due)],
+                None,
+            ),
+            (
+                "a clock, then a line",
+                vec![clock.clone(), arrives(9, 4)],
+                None,
+            ),
+        ] {
+            let (mut remote, handle) = live_on(state());
+            assert_eq!(next_due(&remote), crate::clock::parse(due), "{case}");
+            let id = gap(&mut remote, &handle);
+            for line in lines {
+                handle.push(line);
+            }
+            respond(&handle, &id, state());
+            remote.pump();
+            assert_eq!(remote.phase(), &Phase::Live, "{case}");
+            assert_eq!(
+                next_due(&remote),
+                told.and_then(crate::clock::parse),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn a_jump_among_what_was_kept_is_a_gap_and_the_state_is_read_again() {
         let (mut remote, handle) = live_on(transit(1, 3, &[]));
@@ -616,6 +676,18 @@ mod tests {
                                                           "waiting_for_free_token": false,
                                                           "firable": firable,
                                                           "waiting_for_thread": false}},
+                          "marking_stamp": stamp, "running": false, "running_stamp": 0}})
+        .to_string()
+    }
+
+    /// The same, enabled and due at `due`.
+    fn due_board(stamp: u64, due: &str) -> String {
+        json!({"method": "enabled",
+               "params": {"transitions": {"Board Depot": {"enabling_degree": 1,
+                                                          "waiting_for_free_token": false,
+                                                          "firable": false,
+                                                          "waiting_for_thread": false,
+                                                          "due": due}},
                           "marking_stamp": stamp, "running": false, "running_stamp": 0}})
         .to_string()
     }

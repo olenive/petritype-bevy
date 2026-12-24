@@ -95,10 +95,12 @@ in process its state counter), the mode, the firings reserved, between tries
 and in flight, the clock where there is something to say of it (`clock 06:10
 x60`, `next due 06:30`), what the net waits for (`waiting: firing 3 of
 Approve waits for its launch`), a refusal or a failure, and the token filter.
-With a firing of its own in flight, a net waits only for what has come due in
-a net a firing holds. A key that could not be worked out again as a landing
-changed the net its token carries is said as `key crates of token 3 at Bays
-failed`; the landing stands. That line, what a net waits for, and why a
+A remote net's `next due` is left out from a line that may have made it
+untrue, a switch or a firing, until its wire tells it again. With a firing of
+its own in flight, a net waits only for what has come due in a net a firing
+holds. A key that could not be worked out again as a landing changed the net
+its token carries is said as `key crates of token 3 at Bays failed`; the
+landing stands. That line, what a net waits for, and why a
 transition of a net in process cannot launch are composed from the answer's
 fields, names from the net and Petri net terms each in a colour of their own;
 hovering shows the library's or runner's own words, in which any other

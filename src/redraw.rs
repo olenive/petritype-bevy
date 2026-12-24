@@ -499,11 +499,17 @@ impl Moving<'_, '_> {
         };
         let clock = view.clock()?;
         let reading = clock.reading(now);
+        // Over the wire, the instant last told though a line since may have
+        // changed it: something of a net inside may come due then.
+        let told = match view.remote() {
+            Some(remote) => remote.next_due_told(),
+            None => clock.next_due,
+        };
         let next = view
             .waiting_for_clock(now)
             .into_iter()
             .map(|(_, due)| due)
-            .chain(clock.next_due.filter(|due| *due > reading))
+            .chain(told.filter(|due| *due > reading))
             .min()?;
         clock.until(next, now)
     }
@@ -694,6 +700,33 @@ mod tests {
             .expect("ten minutes on, to 06:10");
         app.update();
         assert_eq!(app.world().resource::<Time>().elapsed(), before + FRAME);
+    }
+
+    /// The frame loop still wakes at the instant a remote net last told is
+    /// next due once a line may have changed it, though the status line says
+    /// none then: something of a net inside may come due at it.
+    #[test]
+    fn the_loop_wakes_at_a_due_instant_a_line_has_put_in_doubt() {
+        let mut state = crate::remote::testing::city(2);
+        state["clock"] = json!({"kind": "simulated", "now": "2026-12-08T10:00:00.000Z",
+                                "rate": 1.0, "next_due": "2126-12-08T10:00:00.000Z"});
+        let (mut remote, handle) = crate::remote::testing::live_on(state);
+        handle.push(
+            json!({"method": "switched",
+                   "params": {"transition": "Board Depot", "switched_on": false,
+                              "marking_stamp": 3, "running": false, "running_stamp": 0}})
+            .to_string(),
+        );
+        remote.pump();
+        assert_eq!(remote.clock().and_then(|clock| clock.next_due), None);
+        let mut app = app_on(|app| {
+            app.insert_resource(remote);
+        });
+        let until = app
+            .world_mut()
+            .run_system_once(|moving: Moving| moving.until_due(crate::clock::now()))
+            .expect("it runs");
+        assert!(until.is_some(), "a century on");
     }
 
     #[test]

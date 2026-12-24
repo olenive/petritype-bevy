@@ -652,6 +652,58 @@ fn a_recheck_is_said_to_be_next_due_only_while_its_transition_is_switched_on() {
     );
 }
 
+/// `next due` over the wire is what the wire last told, until a line that
+/// may have made it untrue: on the Rust runner a switch and a firing each
+/// take it off the status line, and the `clock` of the next advance tells it
+/// again, as the net in process says at once. The frame loop still wakes at
+/// the instant last told, since something may be due then.
+#[test]
+fn next_due_over_the_wire_is_not_said_after_a_line_that_may_change_it() {
+    use crate::controls::clock_words;
+
+    let mut remote = live_bakery();
+    let words =
+        |remote: &RemoteNet| clock_words(NetView::of_remote(remote).clock(), SystemTime::now());
+    let said = |words: &str| Some(words.to_owned());
+    let ask = |remote: &mut RemoteNet, method: &str, params: serde_json::Value| {
+        remote.request(method, params).expect("sent");
+        remote.pump();
+    };
+    assert_eq!(
+        words(&remote),
+        said("clock 06:00 stands still   next due 06:10"),
+        "as the state tells it"
+    );
+
+    let before = remote.revision();
+    ask(&mut remote, "switch_off", json!({"transition": "Stir"}));
+    assert_eq!(
+        words(&remote),
+        said("clock 06:00 stands still"),
+        "Stir is off, and nothing has told what is due next"
+    );
+    assert!(remote.revision() > before, "drawn again");
+    assert_eq!(remote.next_due_told(), Some(at("06:10")), "woken for");
+    ask(&mut remote, "advance", json!({"by": 60}));
+    assert_eq!(
+        words(&remote),
+        said("clock 06:01 stands still   next due 06:30"),
+        "the advance's `clock` tells it"
+    );
+
+    ask(&mut remote, "advance", json!({}));
+    assert_eq!(
+        words(&remote),
+        said("clock 06:30 stands still   next due 06:30")
+    );
+    ask(&mut remote, "fire", json!({"transition": "Open"}));
+    assert_eq!(
+        words(&remote),
+        said("clock 06:30 stands still"),
+        "Open has fired: 06:30 is no longer what is next due"
+    );
+}
+
 /// E1. An advance that would pass several things due is refused for each,
 /// under both runners: the status line says the runner's whole sentence,
 /// and nothing the answer's `data` tells beside it is left out of it.

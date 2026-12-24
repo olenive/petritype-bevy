@@ -2727,6 +2727,19 @@ impl Mirror {
             .collect()
     }
 
+    /// Whether what an `enabled` tells gives a transition another due
+    /// instant than it has here, none among them.
+    pub(crate) fn moves_a_due(&self, changes: &BTreeMap<String, Enabling>) -> bool {
+        changes.iter().any(|(name, told)| {
+            let held = self
+                .transition_ids
+                .get(name)
+                .and_then(|&id| self.transition(id))
+                .and_then(|record| record.due);
+            held != told.due.as_deref().and_then(crate::clock::parse)
+        })
+    }
+
     /// Applies what an `enabled` notification told: each transition it
     /// names takes the degree, the waiting, the firable, what outranks it
     /// and whether its enabling or its priority failed as it says, and is

@@ -188,6 +188,19 @@ impl ToldWait {
     }
 }
 
+/// Whether the instant the wire last told is next due still is, so far as
+/// the lines heard say: a change of any net of the tree may make it untrue,
+/// and only a state, a `clock`, an `idle` and an `execution_stopped` tell it
+/// afresh (protocol §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct NextDue {
+    /// A line since it was told may have changed it: it is not said.
+    in_doubt: bool,
+    /// The same of a line since the loaded net's state was last asked for,
+    /// with no `clock` told after it: the state may be older than the line.
+    moved_since_asked: bool,
+}
+
 /// Whether an error says the net is busy, which is no
 /// failure of the net or of whatever carries the request: `timeout` or
 /// `net_busy`.
@@ -895,6 +908,8 @@ pub struct RemoteNet {
     /// been heard since its state was last asked for, so that the state's
     /// `waiting` may be older than the mirror.
     waiting_moved: bool,
+    /// What is known of the instant the clock held says is next due.
+    next_due: NextDue,
 }
 
 impl fmt::Debug for RemoteNet {
@@ -971,6 +986,7 @@ impl RemoteNet {
             believed: Believed::default(),
             waiting: None,
             waiting_moved: false,
+            next_due: NextDue::default(),
         }
     }
 
@@ -1432,9 +1448,21 @@ impl RemoteNet {
 
     /// The clock the net goes by, its tree's: as the loaded net's last
     /// state told it, and each `clock`, `idle` and `execution_stopped`
-    /// since; `None` before a state.
+    /// since; `None` before a state. It says nothing is next due from a line
+    /// that may have made what was told untrue until one tells it again.
     pub(crate) fn clock(&self) -> Option<crate::clock::NetClock> {
-        self.outer.mirror.clock
+        let clock = self.outer.mirror.clock?;
+        Some(crate::clock::NetClock {
+            next_due: clock.next_due.filter(|_| !self.next_due.in_doubt),
+            ..clock
+        })
+    }
+
+    /// The earliest instant anything is due in the net's tree as the wire
+    /// last told it, whatever has been heard since: when the frame loop
+    /// wakes, something of a net inside perhaps coming due then.
+    pub(crate) fn next_due_told(&self) -> Option<crate::clock::LaunchTime> {
+        self.outer.mirror.clock?.next_due
     }
 
     /// Whether this connection can move the net's clock: its transport
@@ -2263,6 +2291,7 @@ impl RemoteNet {
             net.drop_held();
             if scope == Scope::Outer {
                 self.waiting_moved = false;
+                self.next_due.moved_since_asked = false;
             }
         }
     }
@@ -2679,6 +2708,7 @@ impl RemoteNet {
             self.bump_canvas();
         }
         self.replay_held(Scope::Outer, held, stamp);
+        self.next_due.in_doubt = self.next_due.moved_since_asked;
         self.read_again_what_moved(Scope::Outer);
     }
 
@@ -2920,7 +2950,34 @@ impl RemoteNet {
     fn tell_next_due(&mut self, next_due: Option<&str>) {
         if let Some(clock) = &mut self.outer.mirror.clock {
             clock.next_due = next_due.and_then(crate::clock::parse);
+            self.next_due.in_doubt = false;
             self.revision += 1;
+        }
+    }
+
+    /// Notes whether a line leaves what is next due as it was told: one
+    /// that may change it puts it in doubt, as it does what the net waits
+    /// for ([`may_change_waiting`]), and a `clock` tells it again. An
+    /// `enabled` of the loaded net that moves none of its due instants leaves
+    /// it, as the one a `clock` brings does (protocol §6.3).
+    fn hear_next_due(&mut self, notification: &Notification) {
+        let moves = match notification {
+            Notification::Enabled { transitions, .. } => self.outer.mirror.moves_a_due(transitions),
+            _ => may_change_waiting(notification, false),
+        };
+        if matches!(notification, Notification::Clock { .. }) {
+            self.next_due.moved_since_asked = false;
+            // The one held until the state is in tells it then.
+            if !self.awaits_state(Scope::Outer) {
+                self.next_due.in_doubt = false;
+            }
+        } else if moves {
+            self.next_due.moved_since_asked = true;
+            // The status line loses it, where it told one.
+            if self.clock().is_some_and(|clock| clock.next_due.is_some()) {
+                self.revision += 1;
+            }
+            self.next_due.in_doubt = true;
         }
     }
 
@@ -2956,6 +3013,7 @@ impl RemoteNet {
             self.waiting = None;
             self.revision += 1;
         }
+        self.hear_next_due(&notification);
         // A fault, told once as it arrives, whatever becomes of the line by
         // the stamp rule.
         self.late_errors.extend(late_error(&notification));
