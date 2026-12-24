@@ -701,6 +701,8 @@ pub(crate) fn net_code(error: &NetError) -> &'static str {
         | NetError::ReachWithoutMost { .. }
         | NetError::NetsShareName { .. } => "invalid_token",
         #[cfg(feature = "serde")]
+        NetError::NoSuchPlaceName { .. } => "unknown_place",
+        #[cfg(feature = "serde")]
         NetError::InvalidToken { .. } => "invalid_token",
         #[cfg(feature = "serde")]
         NetError::ParamNotSerializable { .. } => "invalid_params",
@@ -5298,6 +5300,9 @@ mod tests {
             ("InvalidToken", "invalid_token"),
             ("CannotLoadSubnet", "internal"),
             ("MalformedSave", "internal"),
+            ("NoSuchPlaceName", "unknown_place"),
+            ("IncompleteSave", "internal"),
+            ("BuiltOtherwise", "internal"),
             ("SubnetNotSaved", "internal"),
             ("NotSerializable", "internal"),
             ("CannotSerialize", "internal"),
@@ -5494,6 +5499,19 @@ mod tests {
                 NetError::MalformedSave {
                     what: name(),
                     why: "no".into(),
+                    also: Box::default(),
+                },
+                NetError::NoSuchPlaceName {
+                    name: name(),
+                    also: Box::default(),
+                },
+                NetError::IncompleteSave {
+                    part: "params",
+                    missing: vec![name()],
+                    also: Box::default(),
+                },
+                NetError::BuiltOtherwise {
+                    params: vec![name()],
                     also: Box::default(),
                 },
                 NetError::SubnetNotSaved {

@@ -138,6 +138,10 @@ fn a_net_in_process_reads_its_clock_from_the_library_and_draws_what_the_wire_dra
             vec!["daily at 07:30 +01:00", "waits for launch"],
             vec!["lands by after <proving>"],
             vec![],
+            vec![
+                "[dark]",
+                "reads external state: the daylight, rechecked every 12h"
+            ],
         ]
     );
 

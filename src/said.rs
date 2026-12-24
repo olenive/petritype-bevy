@@ -20,8 +20,8 @@
 use std::fmt;
 
 use petritype::{
-    Event, FreeTokenWaiting, HolderState, Net, NetError, NetId, NotEnabledReason, PathStep,
-    PressError, Waiting, WaitingHolder,
+    DueFirst, Event, FreeTokenWaiting, HolderState, Net, NetError, NetId, NotEnabledReason,
+    PathStep, PressError, Waiting, WaitingHolder,
 };
 
 use crate::reader::local_template;
@@ -246,10 +246,10 @@ fn by_id(outer: &Net, id: NetId) -> Option<&Net> {
 /// way down from `asked`, to a firing that holds or reads a token, to a
 /// transition that found no thread or no executor, or to an abandoned
 /// function; the net around `asked` whose transition holds it still; the net
-/// whose transition or firing has nothing to launch; the carried net with
-/// too little room for a reach; and the way from `outer` to a transition
-/// due. None for a refusal that names no net, and for one of a write, which
-/// [`write_refusal`] words.
+/// whose transition or firing has nothing to launch; and the carried net with
+/// too little room for a reach. None for a refusal that names no net, and for
+/// one of a write or of an advance, which [`write_refusal`] and
+/// [`advance_refusal`] word.
 fn refusal_nets<'a>(
     outer: &'a Net,
     asked: &'a Net,
@@ -270,11 +270,6 @@ fn refusal_nets<'a>(
             NotEnabledReason::NoRoomInCarriedNet { net, .. } => {
                 one("of ", *net).into_iter().collect()
             }
-            _ => Vec::new(),
-        },
-        NetError::DueFirst(due) => match way_to(outer, due.net).as_deref() {
-            Some([only]) => vec![("in ", *only)],
-            Some([first, .., last]) => vec![("in ", *last), ("inside ", *first)],
             _ => Vec::new(),
         },
         _ => Vec::new(),
@@ -308,10 +303,12 @@ fn renamed(words: &str, nets: &[(&str, &Net)], outer: NetId) -> String {
 /// What `error` says, a refusal the net `asked` of the tree `outer` heads
 /// gave: the library's words for a reader outside the process, each net
 /// they name named as the wire names it. A choice that could not be made in
-/// a net inside names that net so too. Something due in `outer` itself,
-/// which refuses an advance, is said without its net, as the library says
-/// it, where a runner names the loaded net.
+/// a net inside names that net so too, and so does each thing due that an
+/// advance would pass.
 pub(crate) fn refusal(outer: &Net, asked: &Net, error: &NetError) -> String {
+    if let NetError::DueFirst(first) = error {
+        return advance_refusal(outer, first);
+    }
     if let NetError::SelectionFailed(failed) = error {
         match failed.nested_id() {
             Some(id) => {
@@ -327,6 +324,24 @@ pub(crate) fn refusal(outer: &Net, asked: &Net, error: &NetError) -> String {
         &refusal_nets(outer, asked, error),
         outer.id(),
     )
+}
+
+/// What an advance of the net `outer` is refused for: `first`, the earliest
+/// thing due that it would pass, then each other after `; also, `, the first
+/// three and how many more, as a runner says them. Something due in `outer`
+/// itself is said without its net, as the library says it, where a runner
+/// names the loaded net.
+fn advance_refusal(outer: &Net, first: &DueFirst) -> String {
+    let said = |due: &DueFirst, follows| {
+        let nets = match way_to(outer, due.net).as_deref() {
+            Some([only]) => vec![("in ", *only)],
+            Some([first, .., last]) => vec![("in ", *last), ("inside ", *first)],
+            _ => Vec::new(),
+        };
+        ((), renamed(&due.words_alone(follows), &nets, outer.id()))
+    };
+    let others = first.also.iter().map(|due| said(due, true));
+    petritype::told_together(std::iter::once(said(first, false)).chain(others).collect())
 }
 
 /// What `error` says, a press of a control of `outer` refused: the net's
@@ -2172,6 +2187,95 @@ mod tests {
         }
     }
 
+    /// A net on a clock standing still at [`START`] with five things due in
+    /// it: `Chime` ten seconds on in the net itself, and in each of two
+    /// tills, built by `template` where one is given, a `Ring` twenty
+    /// seconds on, the first till's `Close` too, and the second's thirty.
+    fn arcade(template: Option<&'static str>) -> Net {
+        let till = |close: u64| {
+            from(template, move || {
+                let mut b = NetBuilder::new();
+                for (name, seconds) in [("Ring", 20), ("Close", close)] {
+                    let bell = b.place::<u32>(format!("{name} bell"));
+                    b.seed(bell, [1]);
+                    b.transition(
+                        name,
+                        (TakeArc::new(bell).named("bell"),),
+                        (),
+                        |_: Lent<u32>| (),
+                    )
+                    .inline()
+                    .timing(Timing::after(Duration::from_secs(seconds)));
+                }
+                b.build().expect("a till")
+            })
+        };
+        let mut b = NetBuilder::new();
+        b.clock(Clock::simulated(start()));
+        let bell = b.place::<u32>("Bell");
+        b.seed(bell, [1]);
+        b.transition(
+            "Chime",
+            (TakeArc::new(bell).named("bell"),),
+            (),
+            |_: Lent<u32>| (),
+        )
+        .inline()
+        .timing(Timing::after(Duration::from_secs(10)));
+        let first = b.place_nested::<Net>("First");
+        let second = b.place_nested::<Net>("Second");
+        b.seed(first, [till(20)]);
+        b.seed(second, [till(30)]);
+        b.build().expect("an arcade")
+    }
+
+    /// An advance that would pass several things due is refused for all of
+    /// them, said in process as the runner sends them: the first three,
+    /// each with its own net named as the wire names it, and how many more.
+    /// Only the net the viewer was given is left out, which a runner names
+    /// as it was loaded.
+    #[test]
+    fn a_refused_advance_names_the_net_of_each_thing_it_would_pass() {
+        for template in [None, Some("Till")] {
+            let mut net = arcade(template);
+            let mut runner = OnRunner::carrying(move || arcade(template));
+            let every = |of: &str, first: &str| {
+                let inside = |transition: &str| {
+                    format!(
+                        "; also, transition \"{transition}\" in {first}, which token 1 at place \
+                         \"First\" carries, is due to fire at 2030-01-01T00:00:20.000Z, before \
+                         the instant asked: it happens when its net next chooses"
+                    )
+                };
+                format!(
+                    "the clock stands still, and transition \"Chime\"{of} is due to fire at \
+                     2030-01-01T00:00:10.000Z, before the instant asked: advance to that first, \
+                     and it happens when its net next chooses{}{}, and 2 more",
+                    inside("Ring"),
+                    inside("Close"),
+                )
+            };
+            let refused = net
+                .advance_to(start() + Duration::from_secs(60))
+                .expect_err("Chime is due first");
+            let local = carried(&NetView::of_local(&net), "First");
+            assert_eq!(
+                refusal(&net, &net, &refused),
+                every("", &wire_name(template, &local)),
+                "in process, {template:?}"
+            );
+            let first = carried(&NetView::of_remote(&runner.remote), "First");
+            assert_eq!(
+                runner.answer("advance", json!({"to": "2030-01-01T00:01:00.000Z"})),
+                Err((
+                    "due_first".to_owned(),
+                    every(" of net \"twin\"", &wire_name(template, &first))
+                )),
+                "the runner, {template:?}"
+            );
+        }
+    }
+
     /// A transition due two nets down is said with its net and the net the
     /// token of the net asked carries, as a firing there is; and one due in
     /// a net whose token a firing took, reserved, in flight or between
@@ -2267,13 +2371,21 @@ mod tests {
             let refused = net
                 .advance_to(start() + Duration::from_secs(30))
                 .expect_err("Ring is due first");
+            // The advance would pass the ship's next try too.
+            let hold_too = if holding == "between tries" {
+                "; also, the next try of firing 1 of transition \"Hold\" is due at \
+                 2030-01-01T00:00:20.000Z, before the instant asked: it happens when its net next \
+                 lands and fails firings"
+            } else {
+                ""
+            };
             assert_eq!(
                 refusal(&net, &net, &refused),
                 format!(
                     "the clock stands still, and transition \"Ring\" in the net with nested_id \
                      {ship}, which token 0 at place \"Yard\" carries, is due to fire at \
                      2030-01-01T00:00:10.000Z, before the instant asked: advance to that first, \
-                     and it happens when its net next chooses"
+                     and it happens when its net next chooses{hold_too}"
                 ),
                 "{holding}"
             );
