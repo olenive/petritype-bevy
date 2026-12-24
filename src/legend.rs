@@ -68,6 +68,8 @@ use crate::key_sheet::{SheetHeading, SheetRow};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane_render::IsInnerWindow;
 use crate::reader::{ControlInfo, Epoch, NetEvents, NetReader, NetView, PressAnswer, PressStatus};
+use crate::remote::TIMEOUT;
+use crate::remote::wire::may_stand;
 use crate::run::ViewMode;
 use crate::selection::Selection;
 use crate::speed::SpeedDraft;
@@ -707,8 +709,15 @@ impl LegendActions<'_> {
             (_, PressStatus::Error(code)) => code.clone(),
             _ => "nothing to do".to_string(),
         };
-        self.log
-            .refuse(crate::marked::Said::composed(answer.line, reason).led(&format!("{label}: ")));
+        // One a relay had no answer to in time goes on, and is no refusal.
+        let failed = matches!(
+            &answer.status,
+            PressStatus::Error(code) if may_stand(code) || code == TIMEOUT
+        );
+        let said = crate::marked::Said::composed(answer.line, reason)
+            .in_full(answer.full)
+            .led(&format!("{label}: "));
+        self.log.tell(said, failed, None);
     }
 
     /// Whether a toggle row is on: a `switch` row's transition's switch,
@@ -3886,7 +3895,13 @@ mod tests {
                 .any(|e| e == entity)
                     && displayed(world, other)
                     && global_z(world, other) > z
-                    && laid_out(world, other).is_some_and(|r| !r.intersect(rect).is_empty())
+                    && laid_out(world, other).is_some_and(|r| {
+                        // What a scrolled list cuts off covers nothing.
+                        let seen = world
+                            .get::<bevy::ui::CalculatedClip>(other)
+                            .map_or(r, |clip| clip.clip.intersect(r));
+                        !seen.intersect(rect).is_empty()
+                    })
             })
             .map(|other| {
                 world
@@ -4784,6 +4799,147 @@ mod tests {
         let under_at = laid_out(app.world(), under).expect("laid out");
         let canvas_right = 1280.0 - crate::PanelWidths::default().inspector;
         assert!(near(under_at.max.x, canvas_right), "{under_at:?}");
+    }
+
+    /// What a person does with the log: a refused press's line, a click on
+    /// it, which opens the window on the refusals alone, whole and beside
+    /// the legend; every line by a button; older lines by the wheel over it;
+    /// *Save log*; a kind turned off in the settings; and `J`, which closes
+    /// it and opens it again on every line.
+    #[test]
+    fn a_click_on_a_refusal_opens_the_log_on_the_refusals_and_j_on_every_line() {
+        use crate::log_window::{LogRoot, LogShows, RefusalLine, SaveLogButton, window_drawn};
+        use crate::viewer_log::{LogKind, LogSettings};
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let directory =
+            std::env::temp_dir().join(format!("petritype-bevy-log-window-{}", std::process::id()));
+        let mut app = local_legend(ViewMode::Interactive);
+        with_ui_layout(&mut app);
+        primary_window(&mut app);
+        app.world_mut()
+            .resource_mut::<crate::thumbnail::RecordSettings>()
+            .directory = directory.clone();
+        let click = |app: &mut App, entity: Entity| {
+            set_interaction(app, entity, Interaction::Pressed);
+            app.update();
+            set_interaction(app, entity, Interaction::None);
+            app.update();
+            app.update();
+        };
+        let shows = |app: &mut App, only: Option<LogKind>| {
+            let world = app.world_mut();
+            world
+                .query::<(Entity, &LogShows)>()
+                .iter(world)
+                .find(|(_, shows)| shows.0 == only)
+                .map(|(entity, _)| entity)
+                .expect("a button")
+        };
+        for nth in 0..50 {
+            app.world_mut()
+                .resource_mut::<ViewerLog>()
+                .warn(format!("warning {nth}"));
+        }
+        app.world_mut()
+            .resource_mut::<ViewerLog>()
+            .refuse("Change: Change is not enabled".to_string());
+        app.update();
+        app.update();
+        assert_eq!(window_drawn(&mut app), None, "closed at first");
+        let line = only::<RefusalLine>(&mut app);
+        click(&mut app, line);
+        assert_eq!(refusal_drawn(&mut app), "", "the click puts the line away");
+        let (rows, count) = window_drawn(&mut app).expect("open");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].ends_with("  refused  the net in process  Change: Change is not enabled")
+                && rows[0].starts_with("clock "),
+            "{rows:?}"
+        );
+        assert_eq!(count, "1 of 51 lines, 0.0 MB of 2 MB");
+
+        let root = only::<LogRoot>(&mut app);
+        let legend = only::<LegendRoot>(&mut app);
+        let legend_at = shown_whole(&mut app, legend).expect("the legend is there");
+        let root_at = shown_whole(&mut app, root).unwrap_or_else(|why| panic!("{why}"));
+        assert!(
+            near(root_at.min.y, crate::BAR_HEIGHT)
+                && near(root_at.min.x, legend_at.max.x + 8.0)
+                && near(root_at.max.x, 1280.0),
+            "{root_at:?} beside {legend_at:?}"
+        );
+
+        // Every line, the newest at the bottom; the wheel, only with the
+        // pointer over the window, goes to older ones and back.
+        let all = shows(&mut app, None);
+        click(&mut app, all);
+        let last = |app: &mut App| {
+            let (rows, count) = window_drawn(app).expect("open");
+            (rows.last().cloned().unwrap_or_default(), count)
+        };
+        assert!(last(&mut app).0.ends_with("Change is not enabled"));
+        let wheel = |app: &mut App, y: f32| {
+            app.world_mut()
+                .write_message(bevy::input::mouse::MouseWheel {
+                    unit: bevy::input::mouse::MouseScrollUnit::Line,
+                    x: 0.0,
+                    y,
+                    window: Entity::PLACEHOLDER,
+                    phase: bevy::input::touch::TouchPhase::Moved,
+                });
+            app.update();
+        };
+        wheel(&mut app, 1.0);
+        assert!(last(&mut app).0.ends_with("Change is not enabled"));
+        set_interaction(&mut app, all, Interaction::Hovered);
+        wheel(&mut app, 1.0);
+        let (row, count) = last(&mut app);
+        assert!(row.ends_with("warning 47"), "three rows back: {row}");
+        assert!(count.ends_with(", 3 newer below"), "{count}");
+        // It holds still as a line comes.
+        app.world_mut()
+            .resource_mut::<ViewerLog>()
+            .warn("a later one");
+        app.update();
+        app.update();
+        let (row, count) = last(&mut app);
+        assert!(row.ends_with("warning 47"), "{row}");
+        assert!(count.ends_with(", 4 newer below"), "{count}");
+        wheel(&mut app, -9.0);
+        assert!(last(&mut app).0.ends_with("a later one"));
+        set_interaction(&mut app, all, Interaction::None);
+
+        let save = only::<SaveLogButton>(&mut app);
+        click(&mut app, save);
+        let (_, count) = last(&mut app);
+        assert!(count.starts_with("saved "), "{count}");
+        let saved: Vec<_> = std::fs::read_dir(&directory)
+            .expect("the directory")
+            .flatten()
+            .map(|entry| std::fs::read_to_string(entry.path()).expect("text"))
+            .collect();
+        std::fs::remove_dir_all(&directory).expect("cleaned up");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].lines().count(), 52, "the whole log");
+
+        // A kind turned off and none of it kept says so.
+        app.world_mut().resource_mut::<LogSettings>().connection = false;
+        let connection = shows(&mut app, Some(LogKind::Connection));
+        click(&mut app, connection);
+        assert_eq!(
+            window_drawn(&mut app).expect("open").0,
+            ["not logged: the activity settings (G) turn it on"]
+        );
+
+        key(&mut app, KeyCode::KeyJ, Key::Character("j".into()));
+        app.update();
+        assert_eq!(window_drawn(&mut app), None);
+        key(&mut app, KeyCode::KeyJ, Key::Character("j".into()));
+        app.update();
+        assert!(
+            last(&mut app).0.ends_with("a later one"),
+            "every line again"
+        );
     }
 
     #[test]

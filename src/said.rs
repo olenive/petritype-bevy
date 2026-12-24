@@ -332,6 +332,12 @@ pub(crate) fn refusal(outer: &Net, asked: &Net, error: &NetError) -> String {
 /// itself is said without its net, as the library says it, where a runner
 /// names the loaded net.
 fn advance_refusal(outer: &Net, first: &DueFirst) -> String {
+    petritype::told_together(advance_reasons(outer, first))
+}
+
+/// Each thing due that an advance of `outer` refused for `first` would pass,
+/// in its words: the one that leads, then each other as it follows.
+fn advance_reasons(outer: &Net, first: &DueFirst) -> Vec<((), String)> {
     let said = |due: &DueFirst, follows| {
         let nets = match way_to(outer, due.net).as_deref() {
             Some([only]) => vec![("in ", *only)],
@@ -341,8 +347,58 @@ fn advance_refusal(outer: &Net, first: &DueFirst) -> String {
         ((), renamed(&due.words_alone(follows), &nets, outer.id()))
     };
     let others = first.also.iter().map(|due| said(due, true));
-    petritype::told_together(std::iter::once(said(first, false)).chain(others).collect())
+    std::iter::once(said(first, false)).chain(others).collect()
 }
+
+/// What `error`, a refusal `outer` gave, says with every reason in it, where
+/// [`refusal`] says the first three of a kind and counts the rest; `None`
+/// where that leaves nothing out.
+pub(crate) fn refusal_in_full(outer: &Net, error: &NetError) -> Option<String> {
+    match error {
+        NetError::DueFirst(first) => in_full(advance_reasons(outer, first)),
+        _ => None,
+    }
+}
+
+/// The same of a press of a control of `outer`, beside [`press_refusal`].
+pub(crate) fn press_refusal_in_full(outer: &Net, error: &PressError) -> Option<String> {
+    match error {
+        PressError::Write(refused) => in_full(write_reasons(outer, refused)),
+        PressError::Fire(refused)
+        | PressError::Launch(refused)
+        | PressError::Cancel(refused)
+        | PressError::Switch(refused)
+        | PressError::SetParam(refused) => refusal_in_full(outer, refused),
+        _ => None,
+    }
+}
+
+/// `reasons` in one sentence, all of them, as the library tells the first
+/// three of a kind ([`told_together`](petritype::told_together)): `None`
+/// where that tells them all.
+fn in_full<K: PartialEq>(reasons: Vec<(K, String)>) -> Option<String> {
+    let counted = reasons
+        .iter()
+        .any(|(kind, _)| reasons.iter().filter(|(other, _)| other == kind).count() > 3);
+    counted.then(|| joined(reasons.iter().map(|(_, words)| words.as_str())))
+}
+
+/// `reasons` in one sentence, `; also, ` between them, each but the last
+/// less a full stop that ends it, as the libraries write them.
+pub(crate) fn joined<'a>(reasons: impl IntoIterator<Item = &'a str>) -> String {
+    let mut text = String::new();
+    for reason in reasons {
+        if !text.is_empty() {
+            text.truncate(text.strip_suffix('.').unwrap_or(&text).len());
+            text.push_str(ALSO);
+        }
+        text.push_str(reason);
+    }
+    text
+}
+
+/// What the libraries write between the reasons of one refusal.
+pub(crate) const ALSO: &str = "; also, ";
 
 /// What `error` says, a press of a control of `outer` refused: the net's
 /// refusal as [`refusal`] says it, and a control's own in its own words.
@@ -363,6 +419,12 @@ pub(crate) fn press_refusal(outer: &Net, error: &PressError) -> String {
 /// kind the first three and how many more, as a runner says them: each net
 /// they name named as the wire names it.
 fn write_refusal(outer: &Net, refused: &NetError) -> String {
+    petritype::told_together(write_reasons(outer, refused))
+}
+
+/// Each reason of a write into `outer` refused, with its kind, in its words:
+/// the first in the words it has alone.
+fn write_reasons(outer: &Net, refused: &NetError) -> Vec<(petritype::ReasonKind, String)> {
     let mut name = |mention: petritype::NetMention<'_>| {
         let named = Named::of_mention(outer, mention.id, mention.name);
         if mention.again {
@@ -371,16 +433,14 @@ fn write_refusal(outer: &Net, refused: &NetError) -> String {
             named.to_string()
         }
     };
-    petritype::told_together(
-        refused
-            .reasons()
-            .enumerate()
-            .map(|(at, reason)| {
-                let words = reason.reason_naming(at > 0, (outer.id(), None), &mut name);
-                (reason.reason_kind(), words)
-            })
-            .collect(),
-    )
+    refused
+        .reasons()
+        .enumerate()
+        .map(|(at, reason)| {
+            let words = reason.reason_naming(at > 0, (outer.id(), None), &mut name);
+            (reason.reason_kind(), words)
+        })
+        .collect()
 }
 
 /// What a launching call, `act`, says where the net's own code panicked
@@ -1138,6 +1198,7 @@ mod tests {
             let pressed = net.press("send", Value::None);
             let answer = PressAnswer::of_local(&net, "send", &pressed);
             assert_eq!(answer.line, None, "the whole sentence is shown");
+            let full = answer.full.clone();
             let reads = |firing: u64| {
                 format!("firing {firing} of transition \"Look\" reads token 0, until it lands")
             };
@@ -1159,6 +1220,19 @@ mod tests {
                 ),
                 "in process, {template:?}"
             );
+            // For the log, the fourth reader too, counted in the sentence.
+            let whole = |net: &str| {
+                Some(said(net).replace(", and 1 more", &format!("; also, {}", reads(4))))
+            };
+            assert_eq!(full, whole(&local), "in process, {template:?}");
+            runner.ask("press", json!({"control": "send"}));
+            let answered = runner
+                .remote
+                .take_outcomes(|outcome| matches!(outcome, Outcome::Press { .. }));
+            let [Outcome::Press { full, .. }] = answered.as_slice() else {
+                panic!("not one press: {answered:?}");
+            };
+            assert_eq!(full, &whole(&boat), "the runner, {template:?}");
             assert_eq!(
                 runner.press_refused("send"),
                 ("below_minimum".to_owned(), said(&boat)),
@@ -2264,6 +2338,12 @@ mod tests {
                 every("", &wire_name(template, &local)),
                 "in process, {template:?}"
             );
+            let full = refusal_in_full(&net, &refused).expect("two counted");
+            assert_eq!(full.matches("; also, transition ").count(), 4, "{full}");
+            for transition in ["Chime", "Ring", "Close"] {
+                assert!(full.contains(&format!("\"{transition}\"")), "{full}");
+            }
+            assert!(!full.contains("more"), "{full}");
             let first = carried(&NetView::of_remote(&runner.remote), "First");
             assert_eq!(
                 runner.answer("advance", json!({"to": "2030-01-01T00:01:00.000Z"})),

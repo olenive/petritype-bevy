@@ -1096,7 +1096,11 @@ fn press_launch_buttons(
             "was refused"
         };
         info!("a launch {became}: {}: {}", refusal.code, refusal.message);
-        log.refuse(crate::marked::Said::composed(refusal.line, refusal.message));
+        log.tell(
+            crate::marked::Said::composed(refusal.line, refusal.message),
+            may_stand(&refusal.code),
+            refusal.within,
+        );
     }
 }
 

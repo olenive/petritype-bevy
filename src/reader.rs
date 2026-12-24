@@ -590,6 +590,9 @@ pub struct PressAnswer {
     /// ([`refusal_line`](crate::marked::refusal_line)), or from either source
     /// a key that failed ([`error_line`](crate::marked::error_line)).
     pub(crate) line: Option<Marked>,
+    /// `reason` with every reason in it, for the viewer's log, where it
+    /// counts some.
+    pub(crate) full: Option<String>,
 }
 
 impl PressAnswer {
@@ -642,11 +645,16 @@ impl PressAnswer {
             ) => crate::marked::refusal_line(net, net, error),
             _ => None,
         };
+        let full = result
+            .as_ref()
+            .err()
+            .and_then(|error| crate::said::press_refusal_in_full(net, error));
         Self {
             control: control.to_string(),
             status,
             reason,
             line,
+            full,
         }
     }
 
@@ -657,6 +665,7 @@ impl PressAnswer {
             status: PressStatus::Error(code.to_string()),
             reason: Some(reason),
             line: None,
+            full: None,
         }
     }
 }
@@ -679,6 +688,8 @@ pub(crate) struct LaunchRefused {
     /// from either source a key that failed
     /// ([`error_line`](crate::marked::error_line)).
     pub(crate) line: Option<Marked>,
+    /// Where the net asked is, for one inside: its breadcrumb.
+    pub(crate) within: Option<String>,
 }
 
 /// The protocol's code for a refusal of the net's (§3, §6.3, §6.6), as the
@@ -3888,11 +3899,13 @@ impl NetEvents<'_> {
                     status,
                     reason,
                     line,
+                    full,
                 } => Some(PressAnswer {
                     control,
                     status,
                     reason,
                     line,
+                    full,
                 }),
                 _ => None,
             })
@@ -3926,10 +3939,16 @@ impl NetEvents<'_> {
         within: Option<InnerViewId>,
         transition: TransitionId,
     ) -> Option<LaunchRefused> {
+        let asked = within.and_then(|view| match (&self.local, &self.remote) {
+            (Some(local), _) => self.views.as_deref()?.breadcrumb(&local.0, view),
+            (None, Some(remote)) => remote.inner_breadcrumb(view),
+            (None, None) => None,
+        });
         let refused = |code: &str, message: String| LaunchRefused {
             code: code.to_string(),
             message,
             line: None,
+            within: asked.clone(),
         };
         match (self.local.as_mut(), self.remote.as_mut()) {
             (Some(local), None) => {
@@ -4033,10 +4052,11 @@ impl NetEvents<'_> {
             .take_outcomes(|outcome| matches!(outcome, Outcome::ReservedLaunchError { .. }))
             .into_iter()
             .filter_map(|outcome| match outcome {
-                Outcome::ReservedLaunchError { error, .. } => Some(LaunchRefused {
+                Outcome::ReservedLaunchError { error, within, .. } => Some(LaunchRefused {
                     line: crate::marked::error_line(&error),
                     code: error.code,
                     message: error.message,
+                    within: within.and_then(|view| remote.inner_breadcrumb(view)),
                 }),
                 _ => None,
             })

@@ -106,7 +106,7 @@ use crate::inner_nets::{Holder, InnerNets, InnerNetsMut, Inners, InnersMut, Peek
 use crate::inner_views::{Hovered, InnerWindows, OpensWindows, SidePanel};
 use crate::key_sheet::{self, KeySheet, SHEET_KEY, SheetHeading, SheetRow};
 use crate::legend::{Legend, LegendDraft};
-use crate::log_window;
+use crate::log_window::{self, LogWindow};
 use crate::marked::{self, Mark, Marked, Said};
 use crate::mirror::{LayoutRes, MirrorSystems};
 use crate::pane::{OuterNotes, Pane, fired_text};
@@ -277,6 +277,10 @@ pub(crate) enum ControlButton {
     /// `]`: opens every group of the view the keys are for
     /// ([`ClosedGroups::open_all`]). A key only, read by [`group_keys`].
     OpenGroups,
+    /// `J`: shows and hides the log window ([`LogWindow::open`]), opened by
+    /// it with every kind of line. A key only, with no button; a click on
+    /// the refusal's line opens it with the refusals alone.
+    Log,
     /// The `?` at the right end of the bar, or `?` typed: opens and closes
     /// the key sheet ([`KeySheet::open`]), every key and what the pointer
     /// does. Lit while it is open.
@@ -338,7 +342,7 @@ const fn bind(
 /// one. `Escape`, which clears the selection or closes the key sheet, and
 /// `?`, read as the character typed, have no entry ([`ESCAPE_ROW`],
 /// [`SHEET_ROW`](crate::key_sheet::SHEET_ROW)).
-pub(crate) const KEYS: [KeyBinding; 24] = [
+pub(crate) const KEYS: [KeyBinding; 25] = [
     bind(
         ControlButton::Fire,
         &[KeyCode::ArrowRight],
@@ -421,6 +425,13 @@ pub(crate) const KEYS: [KeyBinding; 24] = [
         &[KeyCode::KeyM],
         "M",
         "show or hide the thumbnail panel",
+        SheetHeading::View,
+    ),
+    bind(
+        ControlButton::Log,
+        &[KeyCode::KeyJ],
+        "J",
+        "show or hide the viewer's log",
         SheetHeading::View,
     ),
     bind(
@@ -1218,6 +1229,7 @@ pub(crate) struct BarActions<'w> {
     abandoned: Option<Res<'w, Abandoned>>,
     clock: ClockActions<'w>,
     log: ResMut<'w, ViewerLog>,
+    log_window: ResMut<'w, LogWindow>,
 }
 
 /// What the controls of a simulated clock act on.
@@ -1394,6 +1406,8 @@ impl BarActions<'_> {
             }
             ControlButton::HistoryNewest => self.history.jump_newest(),
             ControlButton::KeySheet => self.key_sheet.open = !self.key_sheet.open,
+            ControlButton::Log if self.log_window.open => self.log_window.open = false,
+            ControlButton::Log => self.log_window.show(None),
             // Words, and nothing to press.
             ControlButton::HistoryLine => {}
             // Keys with no button, read by `group_keys` for whichever view
@@ -1474,7 +1488,8 @@ fn press_buttons(
 /// the inspector, `K` the filter bar, `P` the side panel, `L` folds and
 /// unfolds the legend, `M` hides and shows the thumbnail panel, `G` the
 /// activity settings window, `H` turns the thumbnail's history on and off,
-/// `E` flips it between bins and entries, `,` and `.` step it a bin or an
+/// `J` shows and hides the log window, `E` flips the history between bins
+/// and entries, `,` and `.` step it a bin or an
 /// entry back and on, turning it on at the newest first, `Enter` shows the
 /// selected token's first inner net, or the selected subnet place's
 /// subnet, and `Backspace` goes one level back up, `-` makes a move 100 ms
@@ -1673,6 +1688,8 @@ fn style_buttons(
             ControlButton::History => history.is_on(),
             ControlButton::Play => history.is_playing(),
             ControlButton::KeySheet => key_sheet.open,
+            // A key with no button to light.
+            ControlButton::Log => false,
             // Lit over a token they would act on.
             ControlButton::Descend | ControlButton::Window => nest_on,
             ControlButton::Reset
@@ -8046,6 +8063,7 @@ mod tests {
         history: bool,
         history_mode: HistoryMode,
         pace: Pace,
+        log_window: LogWindow,
         resets: usize,
         clock_requests: usize,
     }
@@ -8066,6 +8084,7 @@ mod tests {
             history: world.resource::<History>().is_on(),
             history_mode: world.resource::<History>().mode(),
             pace: *world.resource::<Pace>(),
+            log_window: *world.resource::<LogWindow>(),
             resets: world
                 .resource::<bevy::ecs::message::Messages<ResetNet>>()
                 .len(),
@@ -8121,10 +8140,11 @@ mod tests {
             (ControlButton::CloseGroups, "["),
             (ControlButton::OpenGroups, "]"),
             (ControlButton::Advance, "A"),
+            (ControlButton::Log, "J"),
         ] {
             assert!(names.contains(&named), "{named:?}");
         }
-        assert_eq!(names.len(), 24);
+        assert_eq!(names.len(), 25);
         for KeyBinding {
             button,
             codes,

@@ -28,7 +28,9 @@ use std::fmt;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use bevy::log::{debug, warn};
+use bevy::log::debug;
+
+use crate::viewer_log::warned;
 use petritype::{
     AtMost, Count, Counts, Does, Event, ExternalState, FailureKind, Filter, FiringId, InputToken,
     KeyKind, KeyValue, Keys, Net, Operand, OutputCount, PlaceId, PlacedToken, Query, Removal, Runs,
@@ -963,7 +965,7 @@ fn place_style(place: &str, style: &wire::PlaceStyle) -> Option<PlaceStyle> {
     match style.fill.as_deref() {
         Some("token") => Some(PlaceStyle::fill_token()),
         other => {
-            warn!(
+            warned!(
                 "ignored the style of place {place:?}: its fill {other:?} is not one this viewer knows"
             );
             None
@@ -981,7 +983,7 @@ fn stepping(place: &str, rule: &str) -> Option<Stepping> {
         "outer_first" => Some(Stepping::OuterFirst),
         "passive" => Some(Stepping::Passive),
         other => {
-            warn!(
+            warned!(
                 "ignored the stepping rule of place {place:?}: {other:?} is not one this viewer knows"
             );
             None
@@ -1256,15 +1258,16 @@ impl Mirror {
         for arc in &state.topology.arcs {
             match mirror.arc(arc) {
                 Some(arc) => mirror.arcs.push(arc),
-                None => warn!(
+                None => warned!(
                     "skipped an arc between {:?} and {:?} that the net does not have",
-                    arc.place, arc.transition
+                    arc.place,
+                    arc.transition
                 ),
             }
         }
         for (name, marking) in state.marking.places {
             let Some(&place) = mirror.place_ids.get(&name) else {
-                warn!("skipped the marking of {name:?}, which is not a place of the net");
+                warned!("skipped the marking of {name:?}, which is not a place of the net");
                 continue;
             };
             let is_subnet = mirror
@@ -1278,7 +1281,9 @@ impl Mirror {
             for (port, tokens) in marking.ports {
                 match mirror.port_id(place, &port) {
                     Some(window) => mirror.install_marking(window, &port, tokens),
-                    None => warn!("skipped the marking of {port:?}, which is no port of {name:?}"),
+                    None => {
+                        warned!("skipped the marking of {port:?}, which is no port of {name:?}")
+                    }
                 }
             }
             if let Some(record) = mirror.place_mut(place) {
@@ -1446,7 +1451,7 @@ impl Mirror {
     fn install_marking(&mut self, place: PlaceId, name: &str, marking: wire::PlaceMarking) {
         for token in marking.tokens {
             let Ok(id) = token_id(&token.id) else {
-                warn!(
+                warned!(
                     "skipped token {:?} in {name:?}: its id is not a decimal integer",
                     token.id
                 );
@@ -1759,7 +1764,7 @@ impl Mirror {
                 placeholder: config.placeholder.clone(),
             },
             other => {
-                warn!(
+                warned!(
                     "skipped control {:?}: its kind {other:?} is not one this viewer knows",
                     control.name
                 );
@@ -1774,7 +1779,7 @@ impl Mirror {
             Some("cancel") => Some(Action::Cancel),
             Some("switch") => Some(Action::Switch),
             Some(other) => {
-                warn!(
+                warned!(
                     "skipped control {:?}: its action {other:?} is not one this viewer knows",
                     control.name
                 );
@@ -1791,7 +1796,7 @@ impl Mirror {
                 _ => place.or(transition),
             };
             if found.is_none() {
-                warn!(
+                warned!(
                     "control {:?} names {name:?}, which is not a place or a transition of the net",
                     control.name
                 );
@@ -1837,10 +1842,11 @@ impl Mirror {
                 let word = arc.does.as_deref().unwrap_or("");
                 let does = InputDoes::named(word);
                 if does == InputDoes::Unknown {
-                    warn!(
+                    warned!(
                         "the arc {:?} of {:?} does {word:?}, which this version does not \
                          know: it is drawn as unknown",
-                        arc.name, arc.transition
+                        arc.name,
+                        arc.transition
                     );
                 }
                 Some(ArcSummary::Input {
@@ -2717,7 +2723,7 @@ impl Mirror {
                     ..AbandonedFiring::new(FiringId::new(each.firing), transition)
                 }),
                 None => {
-                    warn!(
+                    warned!(
                         "skipped an abandoned firing of {:?}, which is not a transition of the net",
                         each.transition
                     );
@@ -3953,9 +3959,10 @@ impl Mirror {
                     let keys = self.keys_of(place, token.keys);
                     fresh.push((id, token.label, token.fill, token.nets, keys, token.held_by));
                 }
-                Err(_) => warn!(
+                Err(_) => warned!(
                     "skipped token {:?} in a page of {:?}: its id is not a decimal integer",
-                    token.id, page.place
+                    token.id,
+                    page.place
                 ),
             }
         }
@@ -4493,7 +4500,7 @@ fn instant(told: Option<&str>) -> Option<LaunchTime> {
     let told = told?;
     let read = crate::clock::parse(told);
     if read.is_none() {
-        warn!("ignored an instant that does not read: {told:?}");
+        warned!("ignored an instant that does not read: {told:?}");
     }
     read
 }
@@ -4508,7 +4515,7 @@ pub(crate) fn net_clock(told: &wire::Clock, now: std::time::SystemTime) -> Optio
             match told.rate.filter(|rate| rate.is_finite() && *rate >= 0.0) {
                 Some(rate) => Some(rate),
                 None => {
-                    warn!(
+                    warned!(
                         "ignored a simulated clock with no rate it can have: {:?}",
                         told.rate
                     );
@@ -4544,7 +4551,7 @@ fn thread_limit_of(told: &wire::ThreadLimit) -> ThreadLimit {
 fn at_least_one(transition: &str, field: &str, number: u64) -> Option<u32> {
     let read = u32::try_from(number).ok().filter(|&number| number >= 1);
     if read.is_none() {
-        warn!(
+        warned!(
             "transition {transition:?} has a {field} of {number}, read as not said: \
              it is from 1 to {}",
             u32::MAX
@@ -4563,7 +4570,7 @@ fn runs(transition: &str, runs: &str) -> Option<Runs> {
         _ => None,
     };
     if read.is_none() {
-        warn!(
+        warned!(
             "transition {transition:?} runs {runs:?}, read as not said: it is \"thread\", \
              \"inline\" or \"async\""
         );
@@ -4578,7 +4585,7 @@ fn real_time_limit(transition: &str, seconds: f64) -> Option<Duration> {
         .then(|| Duration::try_from_secs_f64(seconds).ok())
         .flatten();
     if limit.is_none() {
-        warn!("transition {transition:?} has a real_time_limit of {seconds}, which is no limit");
+        warned!("transition {transition:?} has a real_time_limit of {seconds}, which is no limit");
     }
     limit
 }

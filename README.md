@@ -80,6 +80,7 @@ key and what the pointer does; this is the short form:
 | `Enter` (**Descend**), `Backspace` (**Up**) | Into the selected token's net or subnet place, and back up. |
 | `P` (**Panel**), **Window** | The selected net beside the canvas, or in a window of its own. |
 | `H`, `E`, `,`, `.`, `G` | History on or off; by event or by time; a step back or on; activity settings. |
+| `J` | The viewer's [log](#the-viewers-log). |
 | `O`, `[`, `]` | Open or close the selected group; close every group; open every group. |
 | `L`, `1` to `9` | Fold the legend; press its rows. |
 | `Escape` | Close the key sheet, else clear the selection. |
@@ -104,13 +105,32 @@ is, `transit > Depot/#17/cabin`, and counts `fired: 3 inner | 5 outer`.
 A refusal has a line of its own under the status line: a press, a launch or
 an advance the net refused, with every reason, or a firing a press made that
 failed. It stands until the next press that drives the net, or a click on
-it. A key that could not be worked out again as a landing changed the net its
+it, which opens the [log](#the-viewers-log) on the session's refusals. A key that could not be worked out again as a landing changed the net its
 token carries is said there too, `key crates of token 3 at Bays failed`; the
 landing stands. That line, what a net waits for, and why a transition of a
 net in process cannot launch are composed from the answer's fields, names
 from the net and Petri net terms each in a colour of their own; hovering
 shows the library's or runner's own words, in which any other refusal is
 shown.
+
+## The viewer's log
+
+`J` opens a window under the bar with what the viewer has to tell beside what
+the nets do, which the [history](#the-activity-thumbnail) records: refusals,
+each with every reason, those the refusal's line only counts among them; the
+connection's changes (syncing, live, closed and why, a gap in the stream, a
+busy net); and the viewer's own warnings, which go to the console too. A line
+is its time, a word (`refused`, `failed`, `connection`, `warning`), its net
+and its sentence. A refusal's time is the net's clock's, `clock 06:10`; the
+others' is the viewer's own, in UTC, `14:03:22`.
+
+Buttons show one kind alone or all, the wheel goes to older lines and back,
+and **Save log** writes all of it as text beside the records
+(`viewer-<YYYYMMDD-HHMMSS>.log.txt`; not in a page). The activity settings
+(`G`) turn each kind on or off and set the size: 2 MB unless set, the oldest
+lines dropped first. The log is the session's, in memory alone. `ViewerLog`,
+`LogSettings`, `LogWindow` and `SaveLog` are resources and a message for an
+app of its own.
 
 ## Camera and inspector
 
@@ -270,7 +290,7 @@ port is drawn dotted and another place of an exposed net dashed. The
 inspector says which, for every net it describes, and for a net inside an
 encapsulated one names the net that shields it. The viewer writes no token
 itself; an `inject` a host program sends through `RemoteNet::request` that
-the rule refuses is logged as a warning. The conformance net `post-office`
+the rule refuses is a line of the viewer's log. The conformance net `post-office`
 shows an encapsulated post beside an exposed one.
 
 ## A net in another process

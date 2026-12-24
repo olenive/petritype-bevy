@@ -91,6 +91,7 @@ use crate::remote::InnerViewId;
 use crate::run::RunMode;
 use crate::theme::{NODE_ALPHA, Theme};
 use crate::view::PlaceState;
+use crate::viewer_log::ViewerLog;
 
 /// The activity model for every net shown, and the canvas's thumbnail as a
 /// texture. Add it after [`MirrorPlugin`](crate::MirrorPlugin), whose
@@ -2185,6 +2186,7 @@ fn save_record(
     net: NetReader,
     time: Res<Time>,
     mut last: ResMut<LastSave>,
+    mut log: ResMut<ViewerLog>,
 ) {
     if asked.read().count() == 0 {
         return;
@@ -2205,7 +2207,11 @@ fn save_record(
             events.display()
         ),
         (Ok(path), None) => info!("saved the activity record to {}", path.display()),
-        (Err(why), _) => warn!("the activity record was not saved: {why}"),
+        (Err(why), _) => {
+            let said = format!("the activity record was not saved: {why}");
+            warn!("{said}");
+            log.warn(said);
+        }
     }
     *last = LastSave {
         outcome: Some(outcome),

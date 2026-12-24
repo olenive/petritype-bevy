@@ -97,6 +97,8 @@ use values::{AsOf, Change, Heard, ReadValue};
 pub(crate) use wire::Holder as WireHolder;
 use wire::{HeldFilter, Line, Notification};
 
+use crate::viewer_log::{self, LOG_BYTES, Listening, LogKind, Noted, Within, warned};
+
 /// The protocol version this viewer speaks, and the only one it reads
 /// (protocol §10): a runtime that reports another is refused.
 const PROTOCOL_VERSION: u64 = 4;
@@ -116,7 +118,7 @@ const BUSY_RETRY: Duration = Duration::from_secs(5);
 /// request, and the net, running a transition function, did not answer
 /// within the relay's bound. A step, press, start or stop goes on, and its
 /// effect arrives as notifications.
-const TIMEOUT: &str = "timeout";
+pub(crate) const TIMEOUT: &str = "timeout";
 /// The code of a request a relay did not send, since enough requests
 /// already wait behind the transition function the net runs.
 const NET_BUSY: &str = "net_busy";
@@ -513,6 +515,8 @@ pub(crate) enum Outcome {
     /// not be read (`internal`), as `LaunchError`.
     ReservedLaunchError {
         transition: String,
+        /// The inner view asked in, for a net inside.
+        within: Option<InnerViewId>,
         error: wire::ErrorBody,
     },
     /// `fire` or `step` answered that the net is busy (`timeout` or
@@ -529,8 +533,9 @@ pub(crate) enum Outcome {
     ClockError(wire::ErrorBody),
     /// `reset` answered with an error.
     ResetError(String),
-    /// The net process stopped running on its own.
-    ExecutionStopped { reason: String },
+    /// The net process stopped running on its own; `failed` where a failure
+    /// stopped it, rather than nothing left to do or its instant reached.
+    ExecutionStopped { reason: String, failed: bool },
     /// `press` answered (protocol §6.6): `pressed`, `nothing` with its
     /// reason, or an error, its code the status and its message the reason,
     /// with the line composed from its fields, if any.
@@ -539,6 +544,8 @@ pub(crate) enum Outcome {
         status: PressStatus,
         reason: Option<String>,
         line: Option<Marked>,
+        /// The reason with every reason in it, where it counts some.
+        full: Option<String>,
     },
 }
 
@@ -551,6 +558,16 @@ pub(crate) enum Scope {
     /// The net of an inner view. Ids are never reused, so an answer for a
     /// view that has closed finds nothing to go into.
     Inner(InnerViewId),
+}
+
+impl Scope {
+    /// The inner view, where it is one's net.
+    fn inner(self) -> Option<InnerViewId> {
+        match self {
+            Scope::Outer => None,
+            Scope::Inner(view) => Some(view),
+        }
+    }
 }
 
 /// The connection's projection (DESIGN §3.6): the net it is on, the nested
@@ -908,6 +925,9 @@ pub struct RemoteNet {
     /// been heard since its state was last asked for, so that the state's
     /// `waiting` may be older than the mirror.
     waiting_moved: bool,
+    /// What the viewer's log has yet to take: the connection's changes, the
+    /// requests refused and the warnings met.
+    notices: Within<Noted>,
     /// What is known of the instant the clock held says is next due.
     next_due: NextDue,
 }
@@ -965,6 +985,7 @@ impl RemoteNet {
             canvas_generation: 0,
             sync: 0,
             log: VecDeque::new(),
+            notices: Within::default(),
             started: false,
             runtime: None,
             runtime_version: None,
@@ -1800,7 +1821,7 @@ impl RemoteNet {
         {
             Ok(state) => state,
             Err(error) => {
-                warn!("counting a net again failed: {error}");
+                warned!("counting a net again failed: {error}");
                 return;
             }
         };
@@ -1831,7 +1852,7 @@ impl RemoteNet {
     /// stays asked for, so that the same filter is not sent again every
     /// frame; a change of it is sent, and stands or falls on its own.
     fn on_filter_refused(&mut self, scope: Scope, id: &str, error: &wire::ErrorBody) {
-        warn!("`set_filter` failed: {error}");
+        warned!("`set_filter` failed: {error}");
         let Some(net) = self.followed_mut(scope) else {
             return;
         };
@@ -2357,11 +2378,51 @@ impl RemoteNet {
         if self.phase != phase {
             self.phase = phase;
             self.revision += 1;
+            self.note(LogKind::Connection, self.phase.label());
         }
     }
 
     fn is_closed(&self) -> bool {
         matches!(self.phase, Phase::Closed(_))
+    }
+
+    /// Keeps something for the viewer's log, after the warnings heard before
+    /// it.
+    fn note(&mut self, kind: LogKind, text: String) {
+        self.take_heard();
+        self.notices.push(Noted::new(kind, text), LOG_BYTES);
+    }
+
+    /// The same of a request that would change the net, answered with an
+    /// error: a refusal with every reason, or a failure where what was asked
+    /// was done, or may have been.
+    fn note_refused(&mut self, method: &str, error: &wire::ErrorBody) {
+        self.take_heard();
+        let why = error.in_full().unwrap_or_else(|| error.message.clone());
+        let noted = Noted {
+            // One not answered in time goes on, and is no refusal.
+            failed: error.may_stand() || error.code == TIMEOUT,
+            ..Noted::new(LogKind::Refusal, format!("`{method}`: {why}"))
+        };
+        self.notices.push(noted, LOG_BYTES);
+    }
+
+    /// Keeps the warnings heard while the frame's lines are read.
+    fn take_heard(&mut self) {
+        for heard in viewer_log::heard_so_far() {
+            self.notices.push(heard, LOG_BYTES);
+        }
+    }
+
+    /// Whether there is anything for the viewer's log.
+    pub(crate) fn has_notices(&self) -> bool {
+        !self.notices.is_empty()
+    }
+
+    /// What there is for the viewer's log since it last took it, oldest
+    /// first.
+    pub(crate) fn take_notices(&mut self) -> VecDeque<Noted> {
+        self.notices.take()
     }
 
     /// Keeps one line for [`log`](RemoteNet::log), dropping the oldest
@@ -2376,6 +2437,8 @@ impl RemoteNet {
     /// One frame: start if this is the first, apply every line that has
     /// arrived, and keep the stderr.
     pub(crate) fn pump(&mut self) {
+        // What the lines' reading warns of, for the viewer's log.
+        let _listening = Listening::begin();
         self.forget_unread_events();
         self.tape.clear();
         self.late_errors.clear();
@@ -2417,6 +2480,7 @@ impl RemoteNet {
             info!("net process: {line}");
             self.log_line(line);
         }
+        self.take_heard();
     }
 
     /// Reads a response by what its request was for.
@@ -2430,7 +2494,7 @@ impl RemoteNet {
         // outside one.
         self.settle_pending_touches();
         let Some(pending) = self.pending.remove(&id) else {
-            warn!("the net process answered request {id:?}, which was never sent");
+            warned!("the net process answered request {id:?}, which was never sent");
             return;
         };
         // Every answer but `describe`'s says whether the net runs, whatever
@@ -2450,6 +2514,9 @@ impl RemoteNet {
             && busy
         {
             info!("the net is busy: {error}");
+            if !self.busy && !matches!(pending, Pending::SetFilter(..)) {
+                self.note(LogKind::Connection, format!("{BUSY}: {error}"));
+            }
         }
         if !matches!(pending, Pending::SetFilter(..)) && may_end_busy(&outcome) {
             self.note_busy(busy);
@@ -2485,7 +2552,7 @@ impl RemoteNet {
             (Pending::SetFilter(scope, true), Err(error)) => {
                 self.on_filter_refused(scope, &id, &error);
             }
-            (Pending::SetFilter(_, false), Err(error)) => warn!("`set_filter` failed: {error}"),
+            (Pending::SetFilter(_, false), Err(error)) => warned!("`set_filter` failed: {error}"),
             (Pending::Probe(view), outcome) => self.on_probe(view, outcome),
             (Pending::Around(view, path), outcome) => self.on_around(view, &path, outcome),
             (Pending::Record(nested_id), outcome) => {
@@ -2517,26 +2584,30 @@ impl RemoteNet {
             }
             // Answered as a named `fire`; what it launched comes as its
             // notifications.
-            (Pending::ReservedLaunch(_, transition), Ok(result)) => {
+            (Pending::ReservedLaunch(scope, transition), Ok(result)) => {
                 if let Err(message) = wire::decode::<wire::FireResult>("launch", result) {
                     self.outcomes.push(Outcome::ReservedLaunchError {
                         transition,
+                        within: scope.inner(),
                         error: wire::ErrorBody::of("internal", message),
                     });
                 }
             }
-            (Pending::ReservedLaunch(_, transition), Err(error)) => {
+            (Pending::ReservedLaunch(scope, transition), Err(error)) => {
                 let became = error.became();
                 debug!("`launch` of {transition:?} {became}: {error}");
                 self.log_line(format!("`launch` {became}: {error}"));
-                self.outcomes
-                    .push(Outcome::ReservedLaunchError { transition, error });
+                self.outcomes.push(Outcome::ReservedLaunchError {
+                    transition,
+                    within: scope.inner(),
+                    error,
+                });
             }
             // What they did is in `running`, heard above.
             (Pending::Start, Ok(result)) | (Pending::Stop, Ok(result)) => {
                 match wire::decode::<wire::Running>("start or stop", result) {
                     Ok(said) => debug!("the net process answered: {said:?}"),
-                    Err(error) => warn!("{error}"),
+                    Err(error) => warned!("{error}"),
                 }
             }
             // It goes on, and the notifications say when the net runs;
@@ -2553,9 +2624,13 @@ impl RemoteNet {
                 self.outcomes.push(Outcome::ClockError(error));
             }
             (Pending::Stop, Err(error)) if busy => info!("`stop` was answered busy: {error}"),
-            (Pending::Stop, Err(error)) => warn!("`stop` failed: {error}"),
+            (Pending::Stop, Err(error)) => {
+                warn!("`stop` failed: {error}");
+                self.note_refused("stop", &error);
+            }
             (Pending::Reset, Ok(result)) => debug!("`reset` answered: {result}"),
             (Pending::Reset, Err(error)) => {
+                self.note_refused("reset", &error);
                 self.outcomes.push(Outcome::ResetError(error.to_string()));
             }
             (Pending::Press(control), Ok(result)) => {
@@ -2576,6 +2651,7 @@ impl RemoteNet {
                     status,
                     reason,
                     line: None,
+                    full: None,
                 });
             }
             (Pending::Press(control), Err(error)) => {
@@ -2583,20 +2659,23 @@ impl RemoteNet {
                 self.outcomes.push(Outcome::Press {
                     control,
                     line: crate::marked::error_line(&error),
+                    full: error.in_full(),
                     status: PressStatus::Error(error.code),
                     reason: Some(error.message),
                 });
             }
             (Pending::Other(method), Ok(result)) => debug!("`{method}` answered: {result}"),
+            (Pending::Other(method), Err(error)) if !changes_net(&method) => {
+                warned!("`{method}` failed: {error}");
+            }
             (Pending::Other(method), Err(error)) => {
                 warn!("`{method}` failed: {error}");
                 // A change the net refused, an `inject` into a net a firing
                 // holds (`held_by_firing`) among them, or one that failed
                 // and may stand: the runner's words, where a program reads
                 // the connection's notes.
-                if changes_net(&method) {
-                    self.log_line(format!("`{method}` {}: {error}", error.became()));
-                }
+                self.log_line(format!("`{method}` {}: {error}", error.became()));
+                self.note_refused(&method, &error);
             }
         }
     }
@@ -2641,7 +2720,7 @@ impl RemoteNet {
     /// before the answer already asked for it.
     fn on_loaded(&mut self, result: Value) {
         if let Err(error) = wire::decode::<wire::LoadResult>("load", result) {
-            warn!("{error}");
+            warned!("{error}");
         }
         self.set_phase(Phase::Syncing);
         if !self.outer.is_syncing() {
@@ -2769,7 +2848,7 @@ impl RemoteNet {
         let (result, decoded, as_of) = match read {
             Ok(read) => read,
             Err(error) => {
-                warn!("{error}");
+                warned!("{error}");
                 net.unfetchable.insert(token);
                 self.revision += 1;
                 return;
@@ -2823,7 +2902,7 @@ impl RemoteNet {
             Err(error) => {
                 // The mirror's own values stand in; asked again at the next
                 // stamp, not before.
-                warn!("distinct for {key:?} failed: {error}");
+                warned!("distinct for {key:?} failed: {error}");
                 return;
             }
         };
@@ -2837,7 +2916,7 @@ impl RemoteNet {
                 net.distinct.insert(key, answer.values.unwrap_or_default());
                 self.revision += 1;
             }
-            Err(error) => warn!("{error}"),
+            Err(error) => warned!("{error}"),
         }
     }
 
@@ -2857,14 +2936,14 @@ impl RemoteNet {
         let result = match outcome {
             Ok(result) => result,
             Err(error) => {
-                warn!("query failed: {error}");
+                warned!("query failed: {error}");
                 return;
             }
         };
         let answer = match wire::decode::<wire::QueryResult>("query", result) {
             Ok(answer) => answer,
             Err(error) => {
-                warn!("{error}");
+                warned!("{error}");
                 return;
             }
         };
@@ -2912,7 +2991,7 @@ impl RemoteNet {
                 if let (Scope::Inner(view), "unknown_net") = (scope, error.code.as_str()) {
                     return self.inner_gone(view, inner::GONE.to_string());
                 }
-                warn!("get_place_tokens failed: {error}");
+                warned!("get_place_tokens failed: {error}");
                 return;
             }
         };
@@ -2921,7 +3000,7 @@ impl RemoteNet {
         }
         let page = match wire::decode::<wire::PlaceTokens>("get_place_tokens", result) {
             Ok(page) => page,
-            Err(error) => return warn!("{error}"),
+            Err(error) => return warned!("{error}"),
         };
         let stamp = net.mirror.marking_stamp;
         match page.marking_stamp.cmp(&stamp) {
@@ -3131,13 +3210,18 @@ impl RemoteNet {
                 // Which key failed, of one that stopped on a key, by its
                 // fields; then the runner's words.
                 let key = data.map(|key| crate::marked::key_line(&key).text());
+                let failed = !matches!(
+                    reason.as_str(),
+                    "no_enabled_transitions" | "until_reached" | wire::WAITING_REASON
+                );
                 let reason = [Some(reason), key, message]
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>()
                     .join(": ");
                 debug!("the net process stopped running: {reason}");
-                self.outcomes.push(Outcome::ExecutionStopped { reason });
+                self.outcomes
+                    .push(Outcome::ExecutionStopped { reason, failed });
             }
             Notification::Heartbeat {
                 reserved,
@@ -3178,6 +3262,10 @@ impl RemoteNet {
                 // others' once the net is no longer busy.
                 info!("stream gap: {reason}");
                 self.log_line(format!("stream gap: {reason}"));
+                self.note(
+                    LogKind::Connection,
+                    format!("a gap in the stream: {reason}"),
+                );
                 self.forget_running_stamp();
                 match self.phase {
                     Phase::Live => {
@@ -3469,6 +3557,13 @@ impl RemoteNet {
             }
             Err(gap) => {
                 debug!("fetching the whole state again: {gap}");
+                let within = scope.inner().and_then(|view| self.inner_breadcrumb(view));
+                let told = Noted {
+                    within: within.map(String::into_boxed_str),
+                    ..Noted::new(LogKind::Connection, format!("a gap in the stream: {gap}"))
+                };
+                self.take_heard();
+                self.notices.push(told, LOG_BYTES);
                 self.resync(scope);
                 return;
             }

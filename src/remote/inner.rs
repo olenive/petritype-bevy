@@ -38,6 +38,8 @@
 //! what holds the net gives it a higher one.
 
 use bevy::prelude::*;
+
+use crate::viewer_log::warned;
 use petritype::{PlaceId, TokenId};
 use petritype_layout::PlaceKind;
 use serde_json::{Value, json};
@@ -944,7 +946,7 @@ impl RemoteNet {
         let result = match outcome {
             Ok(result) => result,
             Err(error) => {
-                warn!("reading a net around an inner view failed: {error}");
+                warned!("reading a net around an inner view failed: {error}");
                 return;
             }
         };
@@ -1560,7 +1562,7 @@ impl RemoteNet {
     pub(crate) fn on_probe(&mut self, id: InnerViewId, outcome: Result<Value, wire::ErrorBody>) {
         match outcome {
             Err(error) if error.code == "unknown_net" => self.inner_gone(id, GONE.to_string()),
-            Err(error) => warn!("asking after an inner net failed: {error}"),
+            Err(error) => warned!("asking after an inner net failed: {error}"),
             Ok(result) => {
                 let path = result
                     .get("path")
@@ -1999,13 +2001,13 @@ impl RemoteNet {
                 entry.answer = None;
             }
             Err(error) => {
-                warn!("peeking into {nested_id} failed: {error}");
+                warned!("peeking into {nested_id} failed: {error}");
                 return;
             }
             Ok(result) => match wire::decode::<wire::State>("get_state", result) {
                 Ok(state) => entry.answer = Some(peek_of(&state)),
                 Err(error) => {
-                    warn!("{error}");
+                    warned!("{error}");
                     return;
                 }
             },

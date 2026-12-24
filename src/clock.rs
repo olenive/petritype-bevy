@@ -77,10 +77,30 @@ pub(crate) fn parse(text: &str) -> Option<LaunchTime> {
 
 /// The time of day now, by the wall clock, as the library's time.
 pub(crate) fn launch_now() -> LaunchTime {
+    as_launch(now())
+}
+
+/// A time by the wall clock as the library's time.
+pub(crate) fn as_launch(time: SystemTime) -> LaunchTime {
     LaunchTime::UNIX_EPOCH
-        + now()
+        + time
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
+}
+
+/// A time as the protocol writes it, in UTC to the millisecond,
+/// `2026-12-08T10:00:00.000Z`: what [`parse`] reads.
+pub(crate) fn written(time: LaunchTime) -> String {
+    let since = time
+        .duration_since(LaunchTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let seconds = since.as_secs();
+    let (year, month, date) = civil_from_days(seconds / 86_400);
+    let (hour, minute, second) = (seconds / 3_600 % 24, seconds / 60 % 60, seconds % 60);
+    format!(
+        "{year:04}-{month:02}-{date:02}T{hour:02}:{minute:02}:{second:02}.{:03}Z",
+        since.subsec_millis()
+    )
 }
 
 /// The time from `then` to `now`; zero where `now` is the earlier, as a

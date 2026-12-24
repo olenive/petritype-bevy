@@ -26,6 +26,7 @@ use crate::inner_nets::{InnerNets, Inners};
 use crate::pane::OUTER_NOTE_DURATION;
 use crate::reader::{Epoch, NetReader, NetView};
 use crate::remote::{InnerStatus, InnerViewId, PathStep, path_text};
+use crate::viewer_log::ViewerLog;
 
 /// Where the firing of an abandoned function was, seen from the outer net.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -459,7 +460,11 @@ impl LateError {
 /// Each is logged as a warning, and the status line says the last for
 /// [`OUTER_NOTE_DURATION`]. A return that went well tells nothing here.
 /// After the mirror's last drain of each frame, the first's included.
-pub(crate) fn tell_late(inner: InnerNets, mut abandoned: ResMut<Abandoned>) {
+pub(crate) fn tell_late(
+    inner: InnerNets,
+    mut abandoned: ResMut<Abandoned>,
+    mut log: ResMut<ViewerLog>,
+) {
     let Some(inner) = inner.get() else {
         return;
     };
@@ -469,6 +474,7 @@ pub(crate) fn tell_late(inner: InnerNets, mut abandoned: ResMut<Abandoned>) {
     };
     for each in &late {
         warn!("{}", each.text());
+        log.warn(each.text());
     }
     if let Some(last) = late.last() {
         abandoned.late = Some((

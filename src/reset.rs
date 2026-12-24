@@ -21,6 +21,7 @@ use crate::mirror::NetRes;
 use crate::reader::NetView;
 use crate::run::{Generation, Launches, RunMode, Stepper, without_panic};
 use crate::view::ViewIndex;
+use crate::viewer_log::ViewerLog;
 
 /// How to build the net from scratch, for Reset.
 ///
@@ -134,6 +135,7 @@ pub(crate) fn reset_blocker(has_factory: bool, net: &NetView) -> Option<&'static
 /// If the factory fails, the old net stays exactly as it was. Nothing
 /// happens at all unless there is a factory and the current net was
 /// declared resettable.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reset_net(
     mut requests: MessageReader<ResetNet>,
     factory: Option<Res<NetFactory>>,
@@ -142,6 +144,7 @@ pub(crate) fn reset_net(
     mut stepper: ResMut<Stepper>,
     (mut generation, mut launches): (ResMut<Generation>, ResMut<Launches>),
     mut index: ResMut<ViewIndex>,
+    mut log: ResMut<ViewerLog>,
 ) {
     if requests.read().count() == 0 {
         return;
@@ -156,7 +159,9 @@ pub(crate) fn reset_net(
     let mut fresh = match (factory.0)() {
         Ok(fresh) => fresh,
         Err(error) => {
-            warn!("reset failed, keeping the current net: {error}");
+            let why = format!("reset failed, keeping the current net: {error}");
+            warn!("{why}");
+            log.warn(why);
             return;
         }
     };
@@ -169,14 +174,14 @@ pub(crate) fn reset_net(
     // key that fails as what had returned lands first, or a panic of the
     // net's own code, leaves the rest of the cancel done and does not stop
     // the viewer.
-    match without_panic(|| Ok(net.0.cancel_in_flight())) {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            warn!("reset: {}", crate::said::refusal(&net.0, &net.0, &error));
-        }
-        Err(payload) => {
-            warn!("reset: {}", crate::said::landing_panicked(payload.as_ref()));
-        }
+    let met = match without_panic(|| Ok(net.0.cancel_in_flight())) {
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(crate::said::refusal(&net.0, &net.0, &error)),
+        Err(payload) => Some(crate::said::landing_panicked(payload.as_ref())),
+    };
+    if let Some(met) = met {
+        warn!("reset: {met}");
+        log.warn(format!("reset: {met}"));
     }
     fresh.continue_firing_ids(&net.0);
     fresh.continue_abandoned(&net.0);
@@ -240,6 +245,7 @@ mod tests {
         world.init_resource::<Generation>();
         world.init_resource::<Launches>();
         world.init_resource::<ViewIndex>();
+        world.init_resource::<ViewerLog>();
         world.init_resource::<Messages<ResetNet>>();
         world.write_message(ResetNet);
 
@@ -257,6 +263,16 @@ mod tests {
         assert!(
             log.contains("reset failed, keeping the current net: no template named Level"),
             "{log}"
+        );
+        world.init_resource::<crate::viewer_log::LogSettings>();
+        world
+            .run_system_once(crate::viewer_log::keep_lines)
+            .expect("the system runs");
+        let kept = world.resource::<ViewerLog>().lines().next();
+        assert_eq!(
+            kept.map(|line| line.text()),
+            Some("reset failed, keeping the current net: no template named Level"),
+            "in the viewer's log too"
         );
         let net = &world.resource::<NetRes>().0;
         assert_eq!(net.count(net.place_named("Start").expect("Start")), 1);

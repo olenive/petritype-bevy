@@ -286,7 +286,7 @@ fn a_key_that_fails_is_said_alike_in_process_and_from_the_runner() {
     assert!(error.message.contains(SAID), "{error}");
 
     let stopped = outcomes(&mut live(), "start");
-    let [Outcome::ExecutionStopped { reason }] = stopped.as_slice() else {
+    let [Outcome::ExecutionStopped { reason, .. }] = stopped.as_slice() else {
         panic!("{stopped:?}");
     };
     assert!(

@@ -465,7 +465,11 @@ impl Moving<'_, '_> {
         note(
             self.last_save
                 .as_ref()
-                .is_some_and(|last| save_note_showing(last, self.time.elapsed())),
+                .is_some_and(|last| save_note_showing(last, self.time.elapsed()))
+                || self
+                    .log
+                    .as_ref()
+                    .is_some_and(|log| log.save_note(self.time.elapsed()).is_some()),
             Slowly,
             "save note",
         );

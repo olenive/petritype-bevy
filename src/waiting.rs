@@ -122,6 +122,7 @@ impl NetWaits {
             Some(told) => Said {
                 line: Marked::of_plain(lead).then(told.line(reading).cut(chars)),
                 sentence: Some(format!("{lead}{}", self.words)),
+                full: None,
             },
             None => Said::as_is(format!(
                 "{lead}{}",

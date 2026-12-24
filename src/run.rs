@@ -270,7 +270,11 @@ pub(crate) struct SpawnerSeenTo(Option<NetId>);
 /// runs at startup and in every frame, after a reset, and looks once at
 /// each net: the first, one an app swaps into [`NetRes`], and one a reset
 /// builds. A spawner the program takes off a net already shown stays off.
-pub(crate) fn give_spawner(mut net: ResMut<NetRes>, mut seen: ResMut<SpawnerSeenTo>) {
+pub(crate) fn give_spawner(
+    mut net: ResMut<NetRes>,
+    mut seen: ResMut<SpawnerSeenTo>,
+    mut log: ResMut<ViewerLog>,
+) {
     let id = net.0.id();
     if seen.0 == Some(id) {
         return;
@@ -282,6 +286,7 @@ pub(crate) fn give_spawner(mut net: ResMut<NetRes>, mut seen: ResMut<SpawnerSeen
     // A net in a resource is the outermost of its tree, as the call asks.
     if let Err(error) = net.0.set_spawner(bevy_spawner()) {
         warn!("{error}");
+        log.warn(error.to_string());
     }
 }
 
@@ -640,10 +645,11 @@ pub(crate) fn release_failures(
         match &each.then {
             Then::StopRepeatFire(why) if *mode == RunMode::RepeatFire => {
                 info!("Repeat Fire stopped: {why}");
+                log.warn(format!("Repeat Fire stopped: {why}"));
                 *mode = RunMode::Idle;
             }
             Then::StopRepeatFire(why) => debug!("{why}"),
-            Then::TellPress(text) => log.refuse(text.clone()),
+            Then::TellPress(text) => log.fail(text.clone()),
         }
         false
     });
@@ -778,7 +784,7 @@ pub(crate) fn catch_up(
         if *mode == RunMode::RepeatFire && firing.path().is_empty() {
             held.stop_repeat_fire(firing.id(), Some(firing.transition()), failure.to_string());
         } else {
-            stop_on_failure(&mut mode, &failure);
+            stop_on_failure(&mut mode, &mut log, &failure);
         }
     }
 }
@@ -873,7 +879,7 @@ pub(crate) fn activate(
     if !firing.path().is_empty() {
         // A firing inside, launched and landed in the call: this frame's.
         if let Some(failed) = stopping(&firing) {
-            stop_on_failure(&mut mode, &failed);
+            stop_on_failure(&mut mode, &mut log, &failed);
         }
         return;
     }
@@ -987,7 +993,7 @@ pub(crate) fn step(
                 // Fire.
                 if !firing.path().is_empty() {
                     if let Some(failed) = stopping(&firing) {
-                        stop_on_failure(&mut mode, &failed);
+                        stop_on_failure(&mut mode, &mut log, &failed);
                     }
                     stepper.rest = pace.step_tween;
                     continue;
@@ -1164,7 +1170,8 @@ fn refused(mode: &mut RunMode, log: &mut ViewerLog, net: &Net, error: &NetError,
     } else {
         warn!("{what}: {error}");
     }
-    log.refuse(crate::marked::refusal_said(net, net, error));
+    let said = crate::marked::refusal_said(net, net, error);
+    log.tell(said, may_stand(crate::reader::net_code(error)), None);
     *mode = RunMode::Idle;
 }
 
@@ -1238,11 +1245,17 @@ fn refuses_every_launch(error: &NetError) -> bool {
 /// Stops Repeat Fire or Activate on a failed firing, as a failure stops
 /// the core's drivers and a runner's running net; a single Fire or Step
 /// leaves the mode as it was.
-fn stop_on_failure(mode: &mut RunMode, failure: &dyn std::fmt::Display) {
+fn stop_on_failure(mode: &mut RunMode, log: &mut ViewerLog, failure: &dyn std::fmt::Display) {
     if *mode == RunMode::Idle {
         debug!("{failure}");
     } else {
-        info!("{mode:?} stopped: {failure}");
+        let button = match mode {
+            RunMode::RepeatFire => "Repeat Fire",
+            _ => "Activate",
+        };
+        let stopped = format!("{button} stopped: {failure}");
+        info!("{stopped}");
+        log.warn(stopped);
         *mode = RunMode::Idle;
     }
 }

@@ -28,7 +28,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use bevy::log::{debug, warn};
+use bevy::log::debug;
+
+use crate::viewer_log::warned;
 use petritype::{ArcKey, Comparison, Counts, Does, KeyKind, KeyValue, Operand};
 use serde::Deserialize;
 use serde::de::{self, Deserializer};
@@ -117,6 +119,34 @@ impl ErrorBody {
         }
     }
 
+    /// The message with every reason in it (protocol §3), where the message
+    /// says the first three of a kind and counts the rest: its first reason,
+    /// then each of `data.also`. `None` where the message leaves none out.
+    pub(crate) fn in_full(&self) -> Option<String> {
+        use crate::said::{ALSO, joined};
+        let also: Vec<&str> = self
+            .data
+            .as_ref()?
+            .get("also")?
+            .as_array()?
+            .iter()
+            .filter_map(|reason| reason["message"].as_str())
+            .collect();
+        let bare = |reason: &str| reason.trim_end_matches('.').to_string();
+        let following = |reason: &str| self.message.find(&format!("{ALSO}{}", bare(reason)));
+        let Some(first) = following(also.first()?).map(|at| &self.message[..at]) else {
+            // Worded some other way: after the message, what it leaves out.
+            let mut left = also
+                .into_iter()
+                .filter(|reason| !self.message.contains(&bare(reason)))
+                .peekable();
+            left.peek()?;
+            return Some(joined(std::iter::once(self.message.as_str()).chain(left)));
+        };
+        let all = also.iter().all(|reason| following(reason).is_some());
+        (!all).then(|| joined(std::iter::once(first).chain(also)))
+    }
+
     /// The key that failed, for `key_failed`.
     pub(crate) fn key(&self) -> Option<KeyFailure> {
         (self.code == KEY_FAILED).then_some(())?;
@@ -189,12 +219,12 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
     let value: Value = match serde_json::from_str(line) {
         Ok(value) => value,
         Err(error) => {
-            warn!("skipped a line from the net process that is not JSON ({error}): {line}");
+            warned!("skipped a line from the net process that is not JSON ({error}): {line}");
             return None;
         }
     };
     let Value::Object(mut object) = value else {
-        warn!("skipped a line from the net process that is not an object: {line}");
+        warned!("skipped a line from the net process that is not an object: {line}");
         return None;
     };
     if let Some(Value::String(id)) = object.remove("id") {
@@ -219,7 +249,7 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
         return Some(Line::Response { id, outcome });
     }
     let Some(Value::String(method)) = object.remove("method") else {
-        warn!(
+        warned!(
             "skipped a line from the net process that is neither a response nor a notification: {line}"
         );
         return None;
@@ -232,7 +262,7 @@ pub(crate) fn parse_line(line: &str) -> Option<Line> {
             None
         }
         Err(error) => {
-            warn!("skipped a `{method}` notification that could not be read ({error}): {line}");
+            warned!("skipped a `{method}` notification that could not be read ({error}): {line}");
             None
         }
     }
@@ -604,7 +634,7 @@ fn declared_exposed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, 
         None => false,
         Some(Value::Bool(exposed)) => exposed,
         Some(other) => {
-            warn!("ignored a topology's `exposed`, which is neither true nor false: {other}");
+            warned!("ignored a topology's `exposed`, which is neither true nor false: {other}");
             false
         }
     })
@@ -668,7 +698,7 @@ fn controls<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Control>, 
             |value| match serde_json::from_value::<Control>(value.clone()) {
                 Ok(control) => Some(control),
                 Err(error) => {
-                    warn!("skipped a control that could not be read ({error}): {value}");
+                    warned!("skipped a control that could not be read ({error}): {value}");
                     None
                 }
             },
@@ -695,7 +725,7 @@ fn place_style<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Plac
     match serde_json::from_value::<PlaceStyle>(value.clone()) {
         Ok(style) => Ok(Some(style)),
         Err(error) => {
-            warn!("ignored a place style that could not be read ({error}): {value}");
+            warned!("ignored a place style that could not be read ({error}): {value}");
             Ok(None)
         }
     }
@@ -1059,7 +1089,7 @@ fn declared_priority<'de, D: Deserializer<'de>>(
         Value::Number(number) => number.as_f64().map(PrioritySummary::Number),
         Value::String(name) => Some(PrioritySummary::Function { name }),
         other => {
-            warn!("ignored a transition's priority, neither a number nor a name: {other}");
+            warned!("ignored a transition's priority, neither a number nor a name: {other}");
             None
         }
     })
@@ -2214,7 +2244,7 @@ fn path_from(value: Value) -> Option<Vec<PathStep>> {
     match serde_json::from_value::<Vec<PathStep>>(value.clone()) {
         Ok(path) => Some(path),
         Err(error) => {
-            warn!("ignored a path that could not be read ({error}): {value}");
+            warned!("ignored a path that could not be read ({error}): {value}");
             None
         }
     }
@@ -4313,6 +4343,51 @@ mod tests {
     /// A place that declares no type, its tokens with no JSON form.
     fn plain_place(name: &str) -> Value {
         json!({"name": name, "type_name": null, "serializable": false})
+    }
+
+    /// A refusal's message counts the reasons past the third of a kind,
+    /// which `data.also` names: the log's words have them all, the first in
+    /// the words it has alone, whatever way the message is worded.
+    #[test]
+    fn an_error_is_told_in_full_from_its_message_and_the_others_in_its_data() {
+        let error = |message: &str, also: &[&str]| {
+            let also: Vec<Value> = also
+                .iter()
+                .map(|message| json!({"code": "tokens_being_read", "message": message}))
+                .collect();
+            ErrorBody {
+                message: message.to_string(),
+                code: "below_minimum".to_string(),
+                data: Some(json!({ "also": also })),
+                ..ErrorBody::default()
+            }
+        };
+        let told = "the shelf keeps 2; also, a reads; also, b reads; also, c reads, and 2 more";
+        assert_eq!(
+            error(
+                told,
+                &["a reads.", "b reads.", "c reads.", "d reads.", "e reads."]
+            )
+            .in_full()
+            .as_deref(),
+            Some(
+                "the shelf keeps 2; also, a reads; also, b reads; also, c reads; also, d reads; \
+                 also, e reads."
+            )
+        );
+        assert_eq!(
+            error("the shelf keeps 2, and a reads", &["a reads", "b reads"])
+                .in_full()
+                .as_deref(),
+            Some("the shelf keeps 2, and a reads; also, b reads"),
+            "worded another way"
+        );
+        assert_eq!(
+            error("the shelf keeps 2; also, a reads", &["a reads"]).in_full(),
+            None,
+            "none left out"
+        );
+        assert_eq!(ErrorBody::of("not_enabled", "no").in_full(), None);
     }
 
     #[test]

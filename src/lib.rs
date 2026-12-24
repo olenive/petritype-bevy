@@ -189,6 +189,11 @@
 //!   ([`PressAnswer`]) is said on a line of its own under the status line,
 //!   until the next press ([`ViewerLog::refusal`]). The viewer never
 //!   executes a control.
+//! - [`ViewerLog`] keeps what the viewer has to tell beside what the nets
+//!   do, headless too: the session's refusals with every reason, the
+//!   connection's changes and the viewer's own warnings ([`LogLine`]), as
+//!   [`LogSettings`] has it, the oldest dropped first past its size. The
+//!   log window shows it ([`LogWindow`]), and [`SaveLog`] writes it.
 //! - Tokens may carry keys ([`NetView::keys`], [`PlaceSummary`]'s `keys`,
 //!   each a [`KeySummary`] with its kind and whether a token may lack it),
 //!   and the [`TokenFilter`] draws only the tokens of the shown places whose
@@ -553,6 +558,7 @@ pub use remote::{
 };
 // A process to spawn and a socket to open: neither exists in a browser.
 pub use clock_rate::ClockRatePanel;
+pub use log_window::LogWindow;
 #[cfg(not(target_arch = "wasm32"))]
 pub use remote::{ChildTransport, TcpTransport};
 pub use render::{ARC_LAYER, ArcCamera, ArcGizmos, HeldCount, HoldersLit, RenderPlugin};
@@ -575,7 +581,9 @@ pub use view::{
     TokenFill, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
     ViewFilter, ViewIndex,
 };
-pub use viewer_log::ViewerLog;
+pub use viewer_log::{
+    LOG_BYTES, LogKind, LogLine, LogSettings, MOST_LOG_BYTES, SaveLog, ViewerLog,
+};
 
 /// Mirror a net and draw it: [`MirrorPlugin`], [`ThumbnailPlugin`] and
 /// [`RenderPlugin`] together.

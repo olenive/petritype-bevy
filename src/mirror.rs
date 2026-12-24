@@ -42,7 +42,7 @@ use crate::view::{
     TokenFill, TokenOverflow, TokenView, TransitionState, TransitionView, Tween, ViaGhost,
     ViewFilter, ViewIndex,
 };
-use crate::viewer_log::ViewerLog;
+use crate::viewer_log::{self, LogSettings, SaveLog, ViewerLog};
 use crate::waiting::Ready;
 
 /// The z a place or transition is drawn at.
@@ -223,6 +223,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<Executor>()
             .init_resource::<Stepper>()
             .init_resource::<ViewerLog>()
+            .init_resource::<LogSettings>()
             .init_resource::<Launches>()
             .init_resource::<HeldFailures>()
             .init_resource::<run::ClockSleep>()
@@ -238,6 +239,7 @@ impl Plugin for MirrorPlugin {
             .init_resource::<LocalViews>()
             .add_message::<PetritypeEvent>()
             .add_message::<ResetNet>()
+            .add_message::<SaveLog>()
             .add_message::<run::ClockRequest>()
             .add_systems(
                 Startup,
@@ -355,7 +357,14 @@ impl Plugin for MirrorPlugin {
                         // canvas is the net it shows at the end of a frame;
                         // and after the frame's last drain, the abandoned
                         // functions that went wrong as they ended.
-                        (build_view, crate::abandoned::tell_late).chain(),
+                        (
+                            build_view,
+                            crate::abandoned::tell_late,
+                            // What the frame told, for the viewer's log.
+                            viewer_log::keep_lines,
+                            viewer_log::save_log,
+                        )
+                            .chain(),
                     )
                         .chain()
                         .in_set(MirrorSystems::Refresh),

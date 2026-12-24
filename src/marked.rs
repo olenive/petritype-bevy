@@ -130,6 +130,9 @@ pub(crate) struct Said {
     pub(crate) line: Marked,
     /// The sentence it was composed in place of.
     pub(crate) sentence: Option<String>,
+    /// The sentence with every reason in it, for the viewer's log, where it
+    /// says the first few of a kind and counts the rest.
+    pub(crate) full: Option<String>,
 }
 
 impl Said {
@@ -138,6 +141,7 @@ impl Said {
         Said {
             line: Marked::of_plain(sentence),
             sentence: None,
+            full: None,
         }
     }
 
@@ -148,9 +152,25 @@ impl Said {
             Some(line) => Said {
                 line,
                 sentence: Some(sentence),
+                full: None,
             },
             None => Said::as_is(sentence),
         }
+    }
+
+    /// The same, with every reason told in `full`, where its sentence leaves
+    /// some out.
+    pub(crate) fn in_full(self, full: Option<String>) -> Self {
+        Said { full, ..self }
+    }
+
+    /// What the viewer's log keeps of it: every reason, in the library's or
+    /// runner's own words where it has them.
+    pub(crate) fn logged(&self) -> String {
+        self.full
+            .clone()
+            .or_else(|| self.sentence.clone())
+            .unwrap_or_else(|| self.line.text())
     }
 
     /// The same, `lead` before the line and the sentence alike: the label
@@ -159,6 +179,7 @@ impl Said {
         Said {
             line: Marked::of_plain(lead).then(self.line),
             sentence: self.sentence.map(|sentence| format!("{lead}{sentence}")),
+            full: self.full.map(|full| format!("{lead}{full}")),
         }
     }
 }
@@ -926,6 +947,7 @@ pub(crate) fn refusal_said(outer: &Net, asked: &Net, error: &NetError) -> Said {
         refusal_line(outer, asked, error),
         crate::said::refusal(outer, asked, error),
     )
+    .in_full(crate::said::refusal_in_full(outer, error))
 }
 
 /// What the refusal's line says of an answer that is an error, from its

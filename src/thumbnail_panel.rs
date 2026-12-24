@@ -85,6 +85,7 @@ use crate::thumbnail::{
     Activities, History, NetActivity, RecordSettings, ThumbnailImage, ThumbnailSystems,
     blank_picture, paint_picture,
 };
+use crate::viewer_log::LogSettings;
 
 /// How far the panel stands off the canvas's edges, in logical pixels, the
 /// settings window off the bar and the panel, and the history player off
@@ -266,6 +267,7 @@ fn spawn_stack(
     panel: Res<ThumbnailPanel>,
     activities: Option<Res<Activities>>,
     record: Option<Res<RecordSettings>>,
+    log: Res<LogSettings>,
 ) {
     let palette = theme.palette();
     let settings = activities
@@ -287,7 +289,7 @@ fn spawn_stack(
             Name::new("petritype thumbnail stack"),
         ))
         .with_children(|stack| {
-            activity_window::spawn_window(stack, &palette, &settings, &record, &panel);
+            activity_window::spawn_window(stack, &palette, &settings, &record, &panel, &log);
             stack
                 .spawn((
                     ThumbnailPanelRoot,

@@ -63,6 +63,8 @@ use std::collections::BTreeMap;
 
 use bevy::prelude::*;
 
+use crate::viewer_log::LogKind;
+
 use super::mirror::{InsideLine, Told};
 use super::record::{self, NetChange};
 use super::wire::{Enabling, Notification};
@@ -135,6 +137,10 @@ impl RemoteNet {
         );
         warn!("{reason}");
         self.log_line(format!("stream gap: {reason}"));
+        self.note(
+            LogKind::Connection,
+            format!("a gap in the stream: {reason}"),
+        );
         self.resync(scope);
     }
 

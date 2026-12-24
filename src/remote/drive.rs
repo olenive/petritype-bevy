@@ -62,8 +62,11 @@ pub(crate) fn activate(
                 refused(&mut log, &error);
                 !(error.may_stand() && remote.running())
             }
-            Outcome::ExecutionStopped { reason } => {
+            Outcome::ExecutionStopped { reason, failed } => {
                 info!("the net process stopped running: {reason}");
+                if failed && was_active && *mode == RunMode::Activate {
+                    log.warn(format!("Activate stopped: {reason}"));
+                }
                 true
             }
             _ => false,
@@ -78,7 +81,9 @@ pub(crate) fn activate(
     if *mode != *was {
         if *mode == RunMode::Activate {
             if !remote.is_live() {
-                warn!("Activate waits for the connection to the net process to be live");
+                let waits = "Activate waits for the connection to the net process to be live";
+                warn!("{waits}");
+                log.warn(waits);
                 *mode = RunMode::Idle;
             } else if remote.request("start", json!({})).is_err() {
                 *mode = RunMode::Idle;
@@ -217,7 +222,10 @@ pub(crate) fn step(
                 Action::Step => "step",
             };
             if !remote.is_live() {
-                warn!("{method} waits for the connection to the net process to be live");
+                let waits =
+                    format!("{method} waits for the connection to the net process to be live");
+                warn!("{waits}");
+                log.warn(waits);
                 *mode = RunMode::Idle;
                 return;
             }
@@ -461,10 +469,9 @@ pub(crate) fn refused(log: &mut ViewerLog, error: &ErrorBody) {
     } else {
         warn!("{}: {error}", error.became());
     }
-    log.refuse(Said::composed(
-        crate::marked::error_line(error),
-        error.message.clone(),
-    ));
+    let said = Said::composed(crate::marked::error_line(error), error.message.clone())
+        .in_full(error.in_full());
+    log.tell(said, error.may_stand(), None);
 }
 
 /// Says what an answer no request of the machine waits for came to.

@@ -585,7 +585,7 @@ are kept out of every net inside it (protocol §5.1, §12.7).
   2026-11-28).
 - **The viewer writes no token itself**, in process or over the wire; a
   host's `inject` through `RemoteNet::request` that the rule refuses is
-  logged as a warning.
+  a line of the viewer's log (§6).
 
 ### 3.18 A transition's box, its look, and the net's caption
 
@@ -860,6 +860,31 @@ until the next press of a control that drives the net, or a click on it; a
 press that changes only the view leaves it to be read. It stands beside the
 legend where the canvas has the room, and never moves the legend's rows, or
 the next click would land on another one.
+
+**The viewer's log** (the owner, 2026-12-24; `viewer_log.rs`,
+`log_window.rs`) is the session's refusals with every reason, the
+connection's changes and the viewer's own warnings; what the nets did is left
+out, since the history records it. The list of refusals a click on the line
+opens is the log filtered: one mechanism.
+
+- **Finite always.** The lines are held to a size, 2 MB unless set and never
+  over 100 MB, their stamps counted with their text, the oldest going first;
+  what waits to be stamped is held to 2 MB. One warning is cut at 2 KB, since
+  it may quote a line of the wire; a refusal at 64 KB.
+- **Times.** A refusal is about a moment of the net, so it has the net's
+  clock's reading. A connection closing or a warning is not, and a simulated
+  clock that stands still would say nothing of when it came, so those have
+  the viewer's own time, in UTC. A saved line has both where it has both.
+- **Warnings of the wire** are met in deserializers, which take nothing
+  beside their input, so a macro (`warned!`) hands each to what listens on
+  its thread, which a connection does only while it reads a frame's lines.
+- **Not logged**: what is said elsewhere for as long as it holds (why a
+  descend did nothing), what repeats another line, a net process's stderr
+  (`RemoteNet::log`), and the console's news of what the viewer does.
+- **Only the rows in view are drawn**, wrapped by counting characters, since
+  a log may hold tens of thousands of lines.
+- **Not yet**: options set by a page; a save in a page, which has no files;
+  names styled in a refused write, which needs typed fields in `data.also`.
 
 ## 7. What stays
 
