@@ -283,9 +283,10 @@ refused, and the status line says which it speaks; it also names a parameter
 given that the net does not declare, which the runner refuses. The controls
 drive a remote net as they drive one in process: Fire sends `fire`, Step
 `step`, Activate `start` and `stop`, Reset `reset`. A selected token's full
-value comes from `get_token`. The spawned process's stderr is kept in
-`RemoteNet::log`; dropping the `RemoteNet` closes its stdin, and one that
-has not exited two seconds later is killed.
+value comes from `get_token`; a token a host injects with a net in it gives
+that net whole, `built_with` included, as `get_token` does. The spawned
+process's stderr is kept in `RemoteNet::log`; dropping the `RemoteNet`
+closes its stdin, and one that has not exited two seconds later is killed.
 
 ### Tokens that hold nets
 

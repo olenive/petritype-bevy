@@ -673,10 +673,11 @@ protocol §5, §6.3 and §7.
   place (`marked::colour`). A wait or refusal that comes as a finished
   sentence alone is shown as it is.
 - **A refusal says every reason it has** (2026-12-24). A write refused for
-  several is shown in the library's or runner's whole sentence, which says
-  each, of one kind the first three and how many more; the line composed of
-  a refusal says each too, and gives way to the sentence where one has no
-  composed words, so that none is left out.
+  several, and an advance that would pass several things due, are shown in
+  the library's or runner's whole sentence, which says each, of one kind
+  the first three and how many more; the line composed of a refusal says
+  each too, and gives way to the sentence where one has no composed words,
+  so that none is left out.
 - **One wording for both sources** (2026-12-21). A net in process says its
   refusals, failures and what it waits for in the words a runner sends,
   each net named as protocol §3 names it (`net "Ship" (nested_id 9)`) and

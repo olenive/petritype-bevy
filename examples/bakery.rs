@@ -1,6 +1,7 @@
 //! The bakery, on screen, in process, on a simulated clock: dough rests and
-//! rises, a starter is stirred every half hour, the door opens daily, and
-//! buns proof until the bell.
+//! rises, a starter is stirred every half hour, the door opens daily, buns
+//! proof until the bell, and every twelve hours it is asked again whether it
+//! is dark at the window, which it never is.
 //!
 //! The net is petritype-rs's conformance net `bakery`
 //! (`../petritype/PROTOCOL.md` §11), from the Rust runner's example nets in
