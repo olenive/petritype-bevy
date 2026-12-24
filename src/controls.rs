@@ -5819,13 +5819,13 @@ mod tests {
             };
             assert_eq!(
                 (
-                    held.token.name.as_str(),
+                    held.token.as_ref().map(|token| token.name.as_str()),
                     held.holder.name.as_str(),
                     held.holder.state,
                     held.path.len()
                 ),
                 (
-                    "Shelf",
+                    Some("Shelf"),
                     "Inspect",
                     petritype::HolderState::Reads,
                     usize::from(inside)

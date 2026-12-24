@@ -243,13 +243,13 @@ fn by_id(outer: &Net, id: NetId) -> Option<&Net> {
 /// The nets the library's words for `error` name by its own name for each,
 /// in the order they name them, each with the words just before it:
 /// `error` a refusal of `asked`, a net of the tree `outer` heads. Those of a
-/// way down from `asked`, to a firing that holds or reads a token, to one
-/// reserved or in flight, to a transition that found no thread or no
-/// executor, or to an abandoned function; the net around `asked` whose
-/// transition holds it still; the net whose transition or firing has
-/// nothing to launch; the carried net with too little room for a reach;
-/// and the way from `outer` to a transition due. None for a refusal that
-/// names no net.
+/// way down from `asked`, to a firing that holds or reads a token, to a
+/// transition that found no thread or no executor, or to an abandoned
+/// function; the net around `asked` whose transition holds it still; the net
+/// whose transition or firing has nothing to launch; the carried net with
+/// too little room for a reach; and the way from `outer` to a transition
+/// due. None for a refusal that names no net, and for one of a write, which
+/// [`write_refusal`] words.
 fn refusal_nets<'a>(
     outer: &'a Net,
     asked: &'a Net,
@@ -257,10 +257,9 @@ fn refusal_nets<'a>(
 ) -> Vec<(&'static str, &'a Net)> {
     let one = |lead, id| by_id(outer, id).map(|net| (lead, net));
     match error {
-        NetError::CarrierBusy { path, .. }
-        | NetError::TokensBeingRead { path, .. }
-        | NetError::BeingRead { path, .. }
-        | NetError::InFlight { path, .. } => way_nets(asked, path),
+        NetError::CarrierBusy { path, .. } | NetError::TokensBeingRead { path, .. } => {
+            way_nets(asked, path)
+        }
         NetError::FunctionStillRunning(refused) => way_nets(asked, &refused.path),
         NetError::ThreadUnavailable(refused) => way_nets(asked, &refused.path),
         NetError::NoSpawner(refused) => way_nets(asked, &refused.path),
@@ -334,14 +333,39 @@ pub(crate) fn refusal(outer: &Net, asked: &Net, error: &NetError) -> String {
 /// refusal as [`refusal`] says it, and a control's own in its own words.
 pub(crate) fn press_refusal(outer: &Net, error: &PressError) -> String {
     match error {
+        PressError::Write(refused) => write_refusal(outer, refused),
         PressError::Fire(refused)
         | PressError::Launch(refused)
         | PressError::Cancel(refused)
-        | PressError::Write(refused)
         | PressError::Switch(refused)
         | PressError::SetParam(refused) => refusal(outer, outer, refused),
         other => other.to_string(),
     }
+}
+
+/// What a control's write into `outer` is refused for, every reason, the
+/// first in the words it has alone and each other after `; also, `, of one
+/// kind the first three and how many more, as a runner says them: each net
+/// they name named as the wire names it.
+fn write_refusal(outer: &Net, refused: &NetError) -> String {
+    let mut name = |mention: petritype::NetMention<'_>| {
+        let named = Named::of_mention(outer, mention.id, mention.name);
+        if mention.again {
+            named.again()
+        } else {
+            named.to_string()
+        }
+    };
+    petritype::told_together(
+        refused
+            .reasons()
+            .enumerate()
+            .map(|(at, reason)| {
+                let words = reason.reason_naming(at > 0, (outer.id(), None), &mut name);
+                (reason.reason_kind(), words)
+            })
+            .collect(),
+    )
 }
 
 /// What a launching call, `act`, says where the net's own code panicked
@@ -394,10 +418,10 @@ fn panic_words(payload: &(dyn std::any::Any + Send)) -> String {
 
 /// The nets the library's words for `free`, a token in use that `holder`
 /// holds, name, each with the words just before it: where the holder is a
-/// firing in flight or reserved in a net the token carries, that net, ` in
-/// net "NetId(9)"`, and where it is deeper, the net the token carries, `, a
-/// net inside net "Ship"`; where it reads the token across a port, the
-/// subnet, ` of net "Desk"`. None where the holder is in the net of the
+/// firing in flight, reserved or between tries in a net the token carries,
+/// that net, ` in net "NetId(9)"`, and where it is deeper, the net the token
+/// carries, `, a net inside net "Ship"`; where it reads the token across a
+/// port, the subnet, ` of net "Desk"`. None where the holder is in the net of the
 /// transition that waits, or where no path, or one to no net, leads to it.
 fn holder_nets<'a>(
     asked: &'a Net,
@@ -412,7 +436,7 @@ fn holder_nets<'a>(
         return Vec::new();
     };
     match holder.state {
-        HolderState::InFlight | HolderState::Reserved => {
+        HolderState::InFlight | HolderState::Reserved | HolderState::BetweenTries => {
             let busy = nets[nets.len() - 1];
             // The net the token carries is the one its token's step leads
             // to, after a step into a subnet where the token is at a port.
@@ -890,6 +914,244 @@ mod tests {
         }
     }
 
+    /// `Yard`, whose token carries a ship, built by `template` where one is
+    /// given, and `Unload`, inline, which would take it for an order, none
+    /// there yet, and which the control `unload` fires. The ship's `Inspect`
+    /// declines its first try and waits twenty seconds for its second.
+    /// `Sound` waits at `gate` in its function.
+    fn pier(template: Option<&'static str>, gate: &Gate) -> Net {
+        let gate = gate.clone();
+        let ship = from(template, || {
+            let mut b = NetBuilder::new();
+            let hold = b.place::<u32>("Hold");
+            b.seed(hold, [1]);
+            b.transition(
+                "Inspect",
+                (TakeArc::new(hold).named("hold"),),
+                (),
+                |_: Lent<u32>| -> Result<(), std::fmt::Error> { Err(std::fmt::Error) },
+            )
+            .inline()
+            .tries(2)
+            .wait_between_tries(Timing::after(Duration::from_secs(20)));
+            b.build().expect("a ship")
+        });
+        let mut b = NetBuilder::new();
+        b.exposed();
+        b.clock(Clock::simulated(start()));
+        let yard = b.place_nested::<Net>("Yard");
+        b.seed(yard, [ship]);
+        let orders = b.place::<u32>("Orders");
+        b.serializable(orders);
+        let unload = b
+            .transition(
+                "Unload",
+                (
+                    TakeArc::new(yard).named("ship"),
+                    TakeArc::new(orders).named("order"),
+                ),
+                (),
+                |_: Lent<Net>, _: Lent<u32>| (),
+            )
+            .inline()
+            .id();
+        let horn = b.place::<u32>("Horn");
+        b.seed(horn, [1]);
+        b.transition(
+            "Sound",
+            (TakeArc::new(horn).named("horn"),),
+            (),
+            move |_: Lent<u32>| gate.wait(),
+        );
+        b.control(Control::fire("unload", "Unload", unload));
+        b.build().expect("a yard")
+    }
+
+    /// A firing between tries in a net a token carries is said so, not
+    /// reserved, alike in process and by the runner: where a press that would
+    /// take the token is refused and, a firing elsewhere in flight, in what
+    /// the net waits for, naming the net as the wire does, and in the status
+    /// line's words.
+    #[test]
+    fn a_firing_between_tries_in_a_tokens_net_is_said_alike_in_process_and_by_the_runner() {
+        for template in [None, Some("Ship")] {
+            let gate = Gate::default();
+            let mut net = pier(template, &gate);
+            let held = gate.clone();
+            let mut runner = OnRunner::carrying(move || pier(template, &held));
+            let sound = net.transition_named("Sound").expect("Sound");
+            net.fire(sound).expect("Sound fires").expect("named");
+            runner.ask("fire", json!({"transition": "Sound"}));
+            net.fire(None).expect("a deep step").expect("Inspect");
+            let orders = net.place_ref::<u32>("Orders").expect("Orders");
+            net.put(orders, 1);
+            runner.ask("fire", json!({}));
+            runner.ask("inject", json!({"place": "Orders", "token": 1}));
+
+            let local = wire_name(template, &carried(&NetView::of_local(&net), "Yard"));
+            let ship = wire_name(
+                template,
+                &carried(&NetView::of_remote(&runner.remote), "Yard"),
+            );
+            let waits = NetView::of_local(&net).waiting().expect("Unload waits");
+            assert!(
+                waits.words.starts_with(&format!(
+                    "transition \"Unload\" waits for a free token: a firing of transition \
+                     \"Inspect\" is between tries in {local}, which a token it would take"
+                )),
+                "{}",
+                waits.words
+            );
+            assert_eq!(
+                runner.waits_for(),
+                Some(waits.words.replace(&local, &ship)),
+                "{template:?}"
+            );
+            assert_eq!(
+                waits.said(start(), 1000).line.text(),
+                "waiting: Unload waits for a free token: token 0 at Yard, which it would take, \
+                 carrying a net with firing 1 of Inspect between tries in Yard/#0/",
+                "{template:?}"
+            );
+
+            let pressed = net.press("unload", Value::None);
+            let answer = PressAnswer::of_local(&net, "unload", &pressed);
+            assert_eq!(
+                answer.line.as_ref().map(|line| line.text()).as_deref(),
+                Some(
+                    "Unload waits for a free token: a token at Yard carries a net with a firing \
+                     of Inspect between tries"
+                ),
+                "the status line's, from its fields"
+            );
+            let reason = answer.reason.expect("a reason");
+            assert!(
+                reason.contains(&format!(
+                    "a firing of transition \"Inspect\" is between tries in {local}, which a \
+                     token it would take at place \"Yard\" carries"
+                )),
+                "{reason}"
+            );
+            assert_eq!(
+                runner.press_refused("unload"),
+                (
+                    "carrier_busy".to_owned(),
+                    format!(
+                        "a press of \"unload\" is refused: {}",
+                        reason.replace(&local, &ship)
+                    )
+                ),
+                "{template:?}"
+            );
+            gate.open();
+        }
+    }
+
+    /// `Dock`, which keeps one boat and has one, its net built by
+    /// `template` where one is given and holding a `Work` that waits for
+    /// its launch; `Look`, which reads the boat for a ticket and waits for
+    /// its launch, four at once; and the control `send`, which would remove
+    /// the boat.
+    fn dock(template: Option<&'static str>) -> Net {
+        use petritype::{Command, ReadArc};
+        let boat = from(template, || {
+            let mut b = NetBuilder::new();
+            let jobs = b.place::<u32>("Jobs");
+            b.seed(jobs, [1]);
+            b.transition(
+                "Work",
+                (TakeArc::new(jobs).named("job"),),
+                (),
+                |_: Lent<u32>| (),
+            )
+            .waits_for_launch();
+            b.build().expect("a boat")
+        });
+        let mut b = NetBuilder::new();
+        b.exposed();
+        let dock = b.place_nested::<Net>("Dock");
+        b.minimum(dock, 1);
+        b.seed(dock, [boat]);
+        let tickets = b.place::<u32>("Tickets");
+        b.serializable(tickets);
+        b.transition(
+            "Look",
+            (
+                TakeArc::new(tickets).named("ticket"),
+                ReadArc::new(dock).named("boat"),
+            ),
+            (),
+            |_: Lent<u32>, _: &Net| (),
+        )
+        .waits_for_launch()
+        .auto_concurrency(4);
+        b.control(Control::button("send", "Send", move |_, net: &Net| {
+            Ok(net
+                .tokens(dock.id())
+                .next()
+                .map(|(boat, _)| Command::remove(dock, boat)))
+        }));
+        b.build().expect("a dock")
+    }
+
+    /// A press whose write is refused for several reasons is said with every
+    /// one, in process in the words of the runner, of one kind the first
+    /// three and how many more, each net named as the wire names it; and
+    /// answered with the first one's code.
+    #[test]
+    fn a_press_refused_for_several_reasons_says_each_as_the_runner_does() {
+        for template in [None, Some("Boat")] {
+            let mut net = dock(template);
+            let mut runner = OnRunner::carrying(move || dock(template));
+            // Work is reserved in the boat, then four firings read it.
+            net.fire(None).expect("a deep step").expect("Work");
+            runner.ask("fire", json!({}));
+            let tickets = net.place_ref::<u32>("Tickets").expect("Tickets");
+            let look = net.transition_named("Look").expect("Look");
+            for ticket in 0..4_u32 {
+                net.put(tickets, ticket);
+                net.fire(look).expect("Look fires").expect("reserved");
+                runner.ask("inject", json!({"place": "Tickets", "token": ticket}));
+                runner.ask("fire", json!({"transition": "Look"}));
+            }
+            let local = wire_name(template, &carried(&NetView::of_local(&net), "Dock"));
+            let boat = wire_name(
+                template,
+                &carried(&NetView::of_remote(&runner.remote), "Dock"),
+            );
+
+            let pressed = net.press("send", Value::None);
+            let answer = PressAnswer::of_local(&net, "send", &pressed);
+            assert_eq!(answer.line, None, "the whole sentence is shown");
+            let reads = |firing: u64| {
+                format!("firing {firing} of transition \"Look\" reads token 0, until it lands")
+            };
+            let said = |net: &str| {
+                format!(
+                    "place \"Dock\" keeps 1, and it would be left with 0 of the 1 present; also, \
+                     {}; also, {}; also, {}, and 1 more; also, token 0 carries {net}, and firing \
+                     1 of its transition \"Work\" is reserved",
+                    reads(1),
+                    reads(2),
+                    reads(3)
+                )
+            };
+            assert_eq!(
+                (answer.status, answer.reason),
+                (
+                    PressStatus::Error("below_minimum".to_owned()),
+                    Some(said(&local))
+                ),
+                "in process, {template:?}"
+            );
+            assert_eq!(
+                runner.press_refused("send"),
+                ("below_minimum".to_owned(), said(&boat)),
+                "the runner, {template:?}"
+            );
+        }
+    }
+
     /// `Posts`, whose token carries a post, built by `template` where one
     /// is given, encapsulated, its `Inbox` a port and its `Ledger` not;
     /// and `Forge`, inline, which writes into the ledger of the post it
@@ -925,9 +1187,9 @@ mod tests {
     }
 
     /// A firing that fails with a refusal of the library's is told with the
-    /// same text in process and by the runner: the net the refusal names
-    /// as the wire names it, where the library's own message says its
-    /// template alone or its id.
+    /// same text in process and by the runner: every reason the write is
+    /// refused for, the net each names as the wire names it, where the
+    /// library's own message says its template alone or its id.
     #[test]
     fn a_failed_firings_text_is_the_same_in_process_and_from_the_runner() {
         use bevy::ecs::system::RunSystemOnce;
@@ -940,7 +1202,11 @@ mod tests {
                     "cannot put a token into \"Ledger\" from outside {net}, which is \
                      encapsulated: from outside it, tokens are written only at its ports, and \
                      \"Ledger\" is not one. Mark the place as a port, start the net with the \
-                     token in its definition, or declare the net exposed"
+                     token in its definition, or declare the net exposed; also, the arc that \
+                     hands the transition function {net} does not name place \"Ledger\" in its \
+                     reaching, and a transition function changes only the places its arc \
+                     reaches. Name it there, .reaching([\"Ledger\"]), beside any place the arc \
+                     names already"
                 )
             };
 
@@ -1488,7 +1754,7 @@ mod tests {
             refusal(&net, carried_net(&net, "Desk"), &refused),
             "the net is held still, since transition \"Ship\" of the net in process is firable \
              and waits; it launches nothing until that transition has its turn in its net, is \
-             no longer firable or waits only for firings reserved"
+             no longer firable or waits only for firings reserved or between tries"
         );
         assert_eq!(
             crate::marked::refusal_line(&net, carried_net(&net, "Desk"), &refused)

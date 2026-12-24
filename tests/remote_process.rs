@@ -677,6 +677,48 @@ fn python_tells_the_kilns_list_of_1_from_one_token() {
     );
 }
 
+/// On `kiln` again: a press refused for several reasons at once is said
+/// with each (protocol §3).
+#[test]
+fn rust_says_every_reason_a_press_is_refused_for() {
+    run(
+        rust_runner(),
+        "says_every_reason_a_press_is_refused_for",
+        says_every_reason_a_press_is_refused_for,
+    );
+}
+
+/// The same under the Python runner.
+#[test]
+fn python_says_every_reason_a_press_is_refused_for() {
+    run(
+        python_runner_for(KILN_MODULE),
+        "says_every_reason_a_press_is_refused_for",
+        says_every_reason_a_press_is_refused_for,
+    );
+}
+
+/// On `kiln` again, loaded with a parameter it does not declare (protocol
+/// §6.2).
+#[test]
+fn rust_refuses_a_parameter_the_net_does_not_declare() {
+    run(
+        rust_runner(),
+        "refuses_a_parameter_the_net_does_not_declare",
+        refuses_a_parameter_the_net_does_not_declare,
+    );
+}
+
+/// The same under the Python runner.
+#[test]
+fn python_refuses_a_parameter_the_net_does_not_declare() {
+    run(
+        python_runner_for(KILN_MODULE),
+        "refuses_a_parameter_the_net_does_not_declare",
+        refuses_a_parameter_the_net_does_not_declare,
+    );
+}
+
 /// On `depot`, the conformance net of filters as functions and of a key
 /// that may be absent (protocol §11, §13): its filters and keys read as the
 /// net in process declares them, and a parcel with no courier judged,
@@ -3461,7 +3503,8 @@ fn reads_the_kitchens_arcs(runner: &Runner) {
 /// over the wire: `Load` takes a list of 2, `Fire` and `Sell` every pot
 /// with a least of 1, `Pack` a list of 1, its `pot`, beside one crate,
 /// which reaches and is drawn as any take of one, and `Throw` a list of 2
-/// lumps, for one time of its batch, and reads the wheel; drawn so, the
+/// lumps, for one time of its batch, and reads the wheel, and `Inspect`
+/// takes an inspector and reads a pot; drawn so, the
 /// list of 1 and the take of one token each as it declares.
 fn tells_the_kilns_list_of_1_from_one_token(runner: &Runner) {
     use petritype::Count;
@@ -3487,6 +3530,8 @@ fn tells_the_kilns_list_of_1_from_one_token(runner: &Runner) {
         ("pots", every),
         ("lumps", take(Count::Number(2))),
         ("wheel", InputArc::new(InputDoes::Read, Count::One)),
+        ("inspector", one),
+        ("pot", InputArc::new(InputDoes::Read, Count::One)),
     ]
     .map(|(name, arc)| (name.to_string(), arc));
     let net = nets::kiln::kiln(&Params::new()).expect("the net builds");
@@ -3506,6 +3551,95 @@ fn tells_the_kilns_list_of_1_from_one_token(runner: &Runner) {
             .iter()
             .all(|arc| kinds.contains(&ArcViewKind::Input(*arc)))
     });
+}
+
+/// Two pots on the kiln's shelf, which keeps two, and four firings of
+/// `Inspect` reserved that read the older: a press of `break_one`, which
+/// would remove it, is refused for the shelf's minimum and for each reader,
+/// and the answer says the first's code and every reason, of one kind the
+/// first three and how many more. The two runners say the reasons alike but
+/// for their quotes.
+fn says_every_reason_a_press_is_refused_for(runner: &Runner) {
+    fn ask(app: &mut App, method: &str, params: Value) {
+        app.world_mut()
+            .resource_mut::<RemoteNet>()
+            .request(method, params)
+            .expect("sent");
+    }
+    let mut app = spawn_net(runner, "kiln", json!({}));
+    if !live_or_skip(&mut app, "kiln") {
+        return;
+    }
+    fn tokens_at(app: &mut App, name: &str) -> Vec<u64> {
+        let places = read(app, |view| {
+            view.places()
+                .into_iter()
+                .map(|place| {
+                    let tokens = view.tokens(place.id);
+                    (place.name, tokens.into_iter().map(|id| id.get()).collect())
+                })
+                .collect::<Vec<(String, Vec<u64>)>>()
+        });
+        let found = places.into_iter().find(|(place, _)| place == name);
+        found.expect("the place").1
+    }
+    for pot in ["g1", "g2"] {
+        ask(
+            &mut app,
+            "inject",
+            json!({"place": "Greenware", "token": {"id": pot}}),
+        );
+    }
+    ask(&mut app, "fire", json!({"transition": "Load"}));
+    ask(&mut app, "launch", json!({"transition": "Load"}));
+    wait_for(&mut app, "two pots in the kiln", |app| {
+        tokens_at(app, "Kiln").len() == 2
+    });
+    ask(&mut app, "fire", json!({"transition": "Fire"}));
+    wait_for(&mut app, "two pots on the shelf", |app| {
+        tokens_at(app, "Shelf").len() == 2
+    });
+    for inspector in ["i1", "i2", "i3", "i4"] {
+        ask(
+            &mut app,
+            "inject",
+            json!({"place": "Inspectors", "token": {"id": inspector}}),
+        );
+        ask(&mut app, "fire", json!({"transition": "Inspect"}));
+    }
+    let answer = press_over_the_pipe(&mut app, "break_one", ControlValue::None);
+    assert_eq!(answer.status, PressStatus::Error("below_minimum".into()));
+    let reason = answer.reason.expect("the reasons").replace('\'', "\"");
+    let pot = tokens_at(&mut app, "Shelf")[0];
+    let mut every =
+        "place \"Shelf\" keeps 2, and it would be left with 1 of the 2 present".to_string();
+    // Load and Fire fired once each: Inspect's firings are 3 to 6.
+    for firing in 3..6 {
+        every.push_str(&format!(
+            "; also, firing {firing} of transition \"Inspect\" reads token {pot}, until it lands"
+        ));
+    }
+    every.push_str(", and 1 more");
+    assert!(reason.ends_with(&every), "{reason}\nis not\n{every}");
+}
+
+/// A parameter the net does not declare is sent as it was given, and the
+/// runner refuses the load, which closes the connection with words that name
+/// it.
+fn refuses_a_parameter_the_net_does_not_declare(runner: &Runner) {
+    let mut app = spawn_net(runner, "kiln", json!({"heet": 3}));
+    let started = Instant::now();
+    let reason = loop {
+        update(&mut app);
+        if let Phase::Closed(reason) = phase(&app) {
+            break reason;
+        }
+        assert!(started.elapsed() < PATIENCE, "{:?}", phase(&app));
+    };
+    assert!(
+        reason.starts_with("load failed: invalid_params: ") && reason.contains("heet"),
+        "{reason}"
+    );
 }
 
 /// What a process loaded tells of each place's limits, its capacity, its

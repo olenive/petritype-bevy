@@ -264,13 +264,16 @@ pub(crate) enum Holds {
     Keeps,
     InFlight,
     Reserved,
+    BetweenTries,
 }
 
 impl Told {
     /// A remote net's `waiting`, from its fields, which the wire has
     /// checked its kind carries ([`wire::Waiting`]); `None` where the kind,
     /// or a word of `what`, `use` or a holder's `state`, is one this version
-    /// does not know, or a path or the instant does not read.
+    /// does not know, or a path or the instant does not read, and for a net
+    /// inside that is itself held, whose `held` names no token: the status
+    /// line speaks for the outer net alone, which no firing holds.
     pub(crate) fn of_wire(waiting: &wire::Waiting) -> Option<Told> {
         let path = wire_path(waiting.path.as_ref())?;
         let transition = || waiting.transition.clone();
@@ -342,6 +345,7 @@ impl Told {
                     HolderState::Keeps => Holds::Keeps,
                     HolderState::InFlight => Holds::InFlight,
                     HolderState::Reserved => Holds::Reserved,
+                    HolderState::BetweenTries => Holds::BetweenTries,
                     _ => return None,
                 },
             })
@@ -391,7 +395,7 @@ impl Told {
             },
             petritype::Waiting::Held(held) => Told::Held {
                 path: way(&held.path)?,
-                token: token(&held.token),
+                token: token(held.token.as_ref()?),
                 holder: holder(&held.holder)?,
             },
             _ => return None,
@@ -575,6 +579,7 @@ fn wire_holder(holder: &wire::WaitingHolder) -> Option<HolderTold> {
             "keeps" => Holds::Keeps,
             "in_flight" => Holds::InFlight,
             "reserved" => Holds::Reserved,
+            "between_tries" => Holds::BetweenTries,
             _ => return None,
         },
     })
@@ -627,14 +632,15 @@ fn holder_said(holder: &HolderTold, here: &[PathStep]) -> Marked {
     let line = match holder.state {
         Holds::Reads => Marked::of_plain(", read by ").then(firing),
         Holds::Keeps => Marked::of_plain(", kept by the abandoned function of ").then(firing),
-        Holds::InFlight => Marked::of_plain(", carrying a net with ")
-            .then(firing)
-            .plain(" ")
-            .term("in flight"),
-        Holds::Reserved => Marked::of_plain(", carrying a net with ")
-            .then(firing)
-            .plain(" ")
-            .term("reserved"),
+        Holds::InFlight | Holds::Reserved | Holds::BetweenTries => {
+            Marked::of_plain(", carrying a net with ")
+                .then(firing)
+                .plain(" ")
+                .term(under_way(
+                    holder.state == Holds::Reserved,
+                    holder.state == Holds::BetweenTries,
+                ))
+        }
     };
     if holder.path == here {
         line
@@ -647,9 +653,9 @@ fn holder_said(holder: &HolderTold, here: &[PathStep]) -> Marked {
 
 /// The firing that holds the net something due is in, after it: `, its net
 /// held by firing 4 of Move`, whether it reads or took the token that carries
-/// the net or has an arc on a port of it; `, reserved` for one not in flight;
-/// or its function, abandoned. Its own net is said where it is not the net
-/// asked.
+/// the net or has an arc on a port of it; `, reserved` or `, between tries`
+/// for one not in flight; or its function, abandoned. Its own net is said
+/// where it is not the net asked.
 fn net_held_said(holder: &HolderTold) -> Marked {
     let firing = firing_of(holder.firing, &holder.transition);
     let line = Marked::of_plain(", its net held by ");
@@ -658,22 +664,49 @@ fn net_held_said(holder: &HolderTold) -> Marked {
             .plain("the abandoned function of ")
             .then(firing)
             .then(in_net(&holder.path)),
-        Holds::Reserved => line
+        Holds::Reserved | Holds::BetweenTries => line
             .then(firing)
             .then(in_net(&holder.path))
             .plain(", ")
-            .term("reserved"),
+            .term(under_way(
+                holder.state == Holds::Reserved,
+                holder.state == Holds::BetweenTries,
+            )),
         Holds::Reads | Holds::InFlight => line.then(firing).then(in_net(&holder.path)),
+    }
+}
+
+/// What a firing under way still does, as a refusal's two fields or a
+/// holder's state say.
+fn under_way(reserved: bool, between_tries: bool) -> &'static str {
+    match (reserved, between_tries) {
+        (_, true) => "between tries",
+        (true, false) => "reserved",
+        (false, false) => "in flight",
     }
 }
 
 /// Why `asked`, a net of the tree `outer` heads, refused a launch, a fire
 /// or a step, composed from the refusal's fields: for the refusals that say
 /// why a transition cannot launch now, and for a key that failed as what the
-/// call did changed a net its token carries, which is no refusal. `None` for
-/// any other, which is shown in the library's words, and where a way down
-/// leads to no net.
+/// call did changed a net its token carries, which is no refusal. A refusal
+/// with several reasons says each, `; also, ` between them as the library
+/// writes it. `None` for any other, which is shown in the library's words,
+/// one with a reason no line is composed for among them, so that no reason
+/// is left out; and where a way down leads to no net.
 pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option<Marked> {
+    let mut reasons = error
+        .reasons()
+        .map(|reason| reason_line(outer, asked, reason));
+    let first = reasons.next()??;
+    reasons.try_fold(first, |line, reason| {
+        Some(line.plain("; also, ").then(reason?))
+    })
+}
+
+/// One reason of a refusal, as [`refusal_line`] says it, whatever others it
+/// tells.
+fn reason_line(outer: &Net, asked: &Net, error: &NetError) -> Option<Marked> {
     let way = |path: &[petritype::PathStep]| crate::said::wire_path(asked, path);
     Some(match error {
         NetError::NotEnabled { name, reason, .. } => Marked::default()
@@ -764,6 +797,7 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
             name,
             busy_name,
             reserved,
+            between_tries,
             names,
             ..
         } => Marked::default()
@@ -777,7 +811,7 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
             .plain(" of ")
             .name(busy_name)
             .plain(" ")
-            .term(if *reserved { "reserved" } else { "in flight" }),
+            .term(under_way(*reserved, *between_tries)),
         NetError::WaitingForThread(waiting) => {
             let why = if waiting.refused {
                 "the system refuses one".to_string()
@@ -815,23 +849,18 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
         NetError::SubnetHeld {
             place,
             name,
+            firing,
             reserved,
+            between_tries,
             ..
         } => Marked::of_plain("the subnet of ")
             .name(place)
             .plain(" is ")
             .term("held still")
             .plain(": ")
-            .name(name)
-            .plain(", which has an arc on one of its ports, ")
-            .then(if *reserved {
-                Marked::of_plain("has a ")
-                    .term("firing")
-                    .plain(" ")
-                    .term("reserved")
-            } else {
-                Marked::of_plain("is ").term("in flight")
-            }),
+            .then(firing_of(Some(firing.get()), name))
+            .plain(", which has an arc on one of its ports, is ")
+            .term(under_way(*reserved, *between_tries)),
         NetError::WaitWouldBlock(blocked) => Marked::of_plain("a wait for ")
             .then(firing_of(blocked.firing.map(FiringId::get), &blocked.name))
             .then(in_net(&way(&blocked.path)?))
@@ -867,7 +896,7 @@ pub(crate) fn refusal_line(outer: &Net, asked: &Net, error: &NetError) -> Option
             .plain(": no executor took its async transition function"),
         // Of a token at rest: what the call did stands. One refused as it
         // would land is the library's to word.
-        NetError::KeyRefused(refused) => key_failed(
+        NetError::KeyRefused { refused, .. } => key_failed(
             refused.key,
             &refused.token?.get().to_string(),
             &refused.name,
@@ -1083,8 +1112,8 @@ mod tests {
         let (line, sentence) = (said.line.text(), said.sentence);
         assert_eq!(
             line,
-            "the subnet of Desk is held still: Grab, which has an arc on one of its ports, is \
-             in flight"
+            "the subnet of Desk is held still: firing 1 of Grab, which has an arc on one of its \
+             ports, is in flight"
         );
         assert!(
             sentence.is_some_and(|sentence| sentence.contains("is held still while")),
@@ -1092,6 +1121,68 @@ mod tests {
         );
         gate.open();
         net.wait(&[firing]).expect("Grab lands");
+    }
+
+    /// The firing that holds a subnet still is said by its number and by
+    /// what it still does; a refusal with several reasons says each, `;
+    /// also, ` between them, names and terms marked; and one with a reason
+    /// no line is composed for gives none, so that the library's sentence,
+    /// which says every reason, is shown whole.
+    #[test]
+    fn a_composed_refusal_says_every_reason_or_leaves_the_sentence_whole() {
+        use petritype::{NetBuilder, PlaceId, TokenId, TransitionId};
+        let net = NetBuilder::new().build().expect("a net");
+        let held = |firing, (reserved, between_tries), also| NetError::SubnetHeld {
+            place: "Desk".into(),
+            transition: TransitionId::new(0),
+            name: "Grab".into(),
+            firing: FiringId::new(firing),
+            reserved,
+            between_tries,
+            also: Box::new(also),
+        };
+        let said = |firing, does| {
+            format!(
+                "the subnet of Desk is held still: firing {firing} of Grab, which has an arc on \
+                 one of its ports, is {does}"
+            )
+        };
+        for (states, does) in [
+            ((false, false), "in flight"),
+            ((true, false), "reserved"),
+            ((false, true), "between tries"),
+        ] {
+            let line = refusal_line(&net, &net, &held(2, states, Vec::new())).expect("composed");
+            assert_eq!(line.text(), said(2, does));
+            assert!(pieces(&line).contains(&(does, Mark::Term)), "{line:?}");
+        }
+        let several = held(2, (false, true), vec![held(3, (true, false), Vec::new())]);
+        let line = refusal_line(&net, &net, &several).expect("composed");
+        assert_eq!(
+            line.text(),
+            format!(
+                "{}; also, {}",
+                said(2, "between tries"),
+                said(3, "reserved")
+            )
+        );
+        assert!(
+            pieces(&line).contains(&("firing 3", Mark::Term)),
+            "{line:?}"
+        );
+        let full = NetError::NoSuchToken {
+            place: PlaceId::new(0),
+            name: "Inbox".into(),
+            token: TokenId::new(1),
+            also: Box::default(),
+        };
+        let mixed = held(2, (true, false), vec![full]);
+        assert_eq!(refusal_line(&net, &net, &mixed), None);
+        let whole = refusal_said(&net, &net, &mixed).line.text();
+        assert!(
+            whole.contains("firing 2 of transition") && whole.contains("; also, "),
+            "{whole}"
+        );
     }
 
     /// A launch in a subnet refused while a function abandoned outside it,
@@ -1356,7 +1447,7 @@ mod tests {
 
     /// Something due in a net a firing holds is said with that firing before
     /// where it is, the same words whether the firing reads the token that
-    /// carries the net or took it; one reserved says so, and a function
+    /// carries the net or took it; one reserved or between tries says so, and a function
     /// abandoned is said to hold it. A firing in another net than the one
     /// asked says where it is.
     #[test]
@@ -1384,6 +1475,7 @@ mod tests {
             (Holds::Reads, "firing 4 of Move"),
             (Holds::InFlight, "firing 4 of Move"),
             (Holds::Reserved, "firing 4 of Move, reserved"),
+            (Holds::BetweenTries, "firing 4 of Move, between tries"),
             (Holds::Keeps, "the abandoned function of firing 4 of Move"),
         ] {
             assert_eq!(
@@ -1405,6 +1497,50 @@ mod tests {
         ] {
             assert!(marked.contains(&piece), "{piece:?}: {marked:?}");
         }
+    }
+
+    /// The firing that holds a token a transition waits for is said with
+    /// what it still does, as the wire's `state` tells it, `between_tries`
+    /// among them; and a `held` with no token, of a net inside that is itself
+    /// held, composes no line, so that its words are shown.
+    #[test]
+    fn a_waits_holder_is_said_as_its_state_tells_it() {
+        let told = |waiting: Value| {
+            let waiting: wire::Waiting = serde_json::from_value(waiting).expect("a wait");
+            Told::of_wire(&waiting).map(|told| told.line(petritype::SystemTime::UNIX_EPOCH).text())
+        };
+        for (state, held) in [
+            ("reads", "read by firing 4 of Check"),
+            (
+                "keeps",
+                "kept by the abandoned function of firing 4 of Check",
+            ),
+            (
+                "in_flight",
+                "carrying a net with firing 4 of Check in flight",
+            ),
+            ("reserved", "carrying a net with firing 4 of Check reserved"),
+            (
+                "between_tries",
+                "carrying a net with firing 4 of Check between tries",
+            ),
+        ] {
+            assert_eq!(
+                told(serde_json::json!({
+                    "kind": "free_token", "words": "w", "transition": "Unload", "use": "take",
+                    "token": {"place": "Yard", "id": "2"},
+                    "holder": {"firing": 4, "transition": "Check", "state": state}})),
+                Some(format!(
+                    "Unload waits for a free token: token 2 at Yard, which it would take, {held}"
+                ))
+            );
+        }
+        assert_eq!(
+            told(serde_json::json!({
+                "kind": "held", "words": "w", "path": [{"place": "Desk"}], "nested_id": "3",
+                "holder": {"firing": 4, "transition": "Check", "state": "between_tries"}})),
+            None
+        );
     }
 
     /// A transition that waits for a free token another firing holds is

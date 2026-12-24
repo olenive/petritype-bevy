@@ -236,9 +236,10 @@ lists them in declared order with their keys `1` to `9`: buttons, toggles,
 sliders, selects and text boxes. A press names the control and carries its
 value; the runtime that owns the net runs it (`Net::press` in process,
 `press` on the wire), and what it did comes back as the net's own events.
-A refusal or a press that did nothing is said on the status line for three
-seconds. A token whose place declares a style is drawn in its fill, and a
-place styled `fill: token` takes the fill of the one token it holds.
+A refusal, with every reason it has, or a press that did nothing is said on
+the status line for three seconds. A token whose place declares a style is
+drawn in its fill, and a place styled `fill: token` takes the fill of the one
+token it holds.
 
 ## Subnet places
 
@@ -278,10 +279,11 @@ functions are Python, or a Rust net built into a runner binary:
 Nothing blocks: the first frames send `describe`, `load` and `get_state`,
 `RemoteNet::phase` says how far it has got, and the process's notifications
 keep the view from then on. A runtime of another protocol version is
-refused, and the status line says which it speaks. The controls drive a
-remote net as they drive one in process: Fire sends `fire`, Step `step`,
-Activate `start` and `stop`, Reset `reset`. A selected token's full value
-comes from `get_token`. The spawned process's stderr is kept in
+refused, and the status line says which it speaks; it also names a parameter
+given that the net does not declare, which the runner refuses. The controls
+drive a remote net as they drive one in process: Fire sends `fire`, Step
+`step`, Activate `start` and `stop`, Reset `reset`. A selected token's full
+value comes from `get_token`. The spawned process's stderr is kept in
 `RemoteNet::log`; dropping the `RemoteNet` closes its stdin, and one that
 has not exited two seconds later is killed.
 

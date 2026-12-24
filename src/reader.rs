@@ -616,7 +616,7 @@ impl PressAnswer {
                     // A write refused as an `inject` of the token is: a
                     // token of another type does not decode, one a firing
                     // reads stays, and so does one whose net has a firing
-                    // reserved or in flight.
+                    // under way.
                     PressError::Write(NetError::TypeMismatch { .. }) => "invalid_token",
                     PressError::Write(NetError::BeingRead { .. }) => "tokens_being_read",
                     PressError::Write(NetError::InFlight { .. }) => "carrier_busy",
@@ -696,10 +696,14 @@ pub(crate) fn net_code(error: &NetError) -> &'static str {
         NetError::PlaceFull { .. } => "place_full",
         NetError::BelowMinimum { .. } => "below_minimum",
         // A token at rest, whose nets a change made: the change stands.
-        NetError::KeyRefused(refused) if refused.token.is_some() => "key_failed",
-        NetError::KeyRefused(_)
+        NetError::KeyRefused { refused, .. } if refused.token.is_some() => "key_failed",
+        NetError::KeyRefused { .. }
         | NetError::ReachWithoutMost { .. }
         | NetError::NetsShareName { .. } => "invalid_token",
+        #[cfg(feature = "serde")]
+        NetError::InvalidToken { .. } => "invalid_token",
+        #[cfg(feature = "serde")]
+        NetError::ParamNotSerializable { .. } => "invalid_params",
         NetError::FilterRefused(_) => "invalid_params",
         NetError::FunctionStillRunning(_) => "function_still_running",
         NetError::NetHeld(_) => "net_held",
@@ -3420,7 +3424,10 @@ fn press_local(
     }));
     applied.map_err(|payload| match payload.downcast::<KeyRefused>() {
         Ok(refused) => {
-            let error = NetError::KeyRefused(refused);
+            let error = NetError::KeyRefused {
+                refused,
+                also: Box::default(),
+            };
             let said = crate::said::refusal(net, net, &error);
             Box::new(PressAnswer {
                 line: crate::marked::refusal_line(net, net, &error),
@@ -4239,12 +4246,16 @@ mod tests {
             place: "Hold".to_owned(),
             transition: TransitionId::new(0),
             name: "Settle".to_owned(),
+            firing: FiringId::new(1),
             reserved: true,
+            between_tries: false,
+            also: Box::default(),
         };
         assert_eq!(net_code(&held), "held_by_firing", "{held}");
         let twins = NetError::NetsShareName {
             place: "Pairs".to_owned(),
             name: "twin".to_owned(),
+            also: Box::default(),
         };
         assert_eq!(net_code(&twins), "invalid_token", "{twins}");
     }
@@ -5276,10 +5287,15 @@ mod tests {
             ("NotInFlight", "internal"),
             ("NoSuchParam", "unsupported"),
             ("ParamTypeMismatch", "internal"),
+            ("ParamNotSerializable", "invalid_params"),
             ("NoClonePlace", "internal"),
             ("NotNested", "internal"),
             ("NotSubnet", "internal"),
             ("CannotSaveSubnet", "internal"),
+            ("InvalidToken", "invalid_token"),
+            ("CannotLoadSubnet", "internal"),
+            ("MalformedSave", "internal"),
+            ("SubnetNotSaved", "internal"),
             ("NotSerializable", "internal"),
             ("CannotSerialize", "internal"),
             ("NoTemplate", "internal"),
@@ -5406,17 +5422,20 @@ mod tests {
                     place,
                     name: name(),
                     token,
+                    also: Box::default(),
                 },
                 NetError::RemovedAlready {
                     place,
                     name: name(),
                     token,
+                    also: Box::default(),
                 },
                 NetError::TypeMismatch {
                     place,
                     name: name(),
                     expected: "u32",
                     found: "&str",
+                    also: Box::default(),
                 },
                 NetError::ForeignFiring {
                     transition,
@@ -5449,6 +5468,36 @@ mod tests {
                     name: name(),
                     source: "no".into(),
                 },
+                NetError::ParamNotSerializable {
+                    net: name(),
+                    name: name(),
+                    why: "no".into(),
+                    source: None,
+                    also: Box::default(),
+                },
+                NetError::InvalidToken {
+                    place,
+                    name: name(),
+                    expected: "u32",
+                    source: serde_json::from_str::<u32>("no").expect_err("not a number"),
+                    also: Box::default(),
+                },
+                NetError::CannotLoadSubnet {
+                    place,
+                    name: name(),
+                    source: "no".into(),
+                    also: Box::default(),
+                },
+                NetError::MalformedSave {
+                    what: name(),
+                    why: "no".into(),
+                    also: Box::default(),
+                },
+                NetError::SubnetNotSaved {
+                    place,
+                    name: name(),
+                    also: Box::default(),
+                },
                 NetError::NotSerializable {
                     place,
                     name: name(),
@@ -5466,6 +5515,9 @@ mod tests {
                     path: Vec::new(),
                     reserved: true,
                     names: None,
+                    firing: FiringId::new(1),
+                    between_tries: false,
+                    also: Box::default(),
                 },
                 NetError::NotDuplicable { type_name: "Crate" },
                 NetError::CannotDuplicate {
@@ -5483,6 +5535,7 @@ mod tests {
                     place: None,
                     act: "inject",
                     why: EncapsulatedRefusal::NotAPort,
+                    also: Box::default(),
                 },
                 NetError::PlaceFull {
                     place,
@@ -5491,12 +5544,14 @@ mod tests {
                     held: 1,
                     present: 1,
                     adding: 1,
+                    also: Box::default(),
                 },
                 NetError::TooFewTokens {
                     place,
                     name: name(),
                     holds: 0,
                     count: 1,
+                    also: Box::default(),
                 },
                 NetError::BelowMinimum {
                     place,
@@ -5505,6 +5560,7 @@ mod tests {
                     present: 1,
                     left: 0,
                     landing: None,
+                    also: Box::default(),
                 },
                 NetError::ReachWithoutMost {
                     arriving: None,
@@ -5512,10 +5568,12 @@ mod tests {
                     arc: name(),
                     reached: name(),
                     capacity: 1,
+                    also: Box::default(),
                 },
                 NetError::NetsShareName {
                     place: name(),
                     name: name(),
+                    also: Box::default(),
                 },
                 NetError::BeyondReach {
                     net: name(),
@@ -5524,6 +5582,7 @@ mod tests {
                     arc: name(),
                     most: 1,
                     put: 2,
+                    also: Box::default(),
                 },
                 NetError::RemovalBeyondReach {
                     net: name(),
@@ -5532,15 +5591,19 @@ mod tests {
                     arc: name(),
                     most: 1,
                     removed: 1,
+                    also: Box::default(),
                 },
                 NetError::BeingRead {
                     place,
-                    name: name(),
+                    name: name().into(),
                     token,
                     act: "remove",
                     reader: None,
-                    path: Vec::new(),
+                    path: Box::default(),
                     names: None,
+                    firing: None,
+                    abandoned: None,
+                    also: Box::default(),
                 },
                 NetError::TokensBeingRead {
                     transition,
@@ -5557,6 +5620,9 @@ mod tests {
                     transition,
                     name: name(),
                     reserved: true,
+                    firing: FiringId::new(1),
+                    between_tries: false,
+                    also: Box::default(),
                 },
                 NetError::FilterRefused(Box::new(FilterRefusal::KeyNotDeclared {
                     place: name(),

@@ -1205,9 +1205,12 @@ pub(crate) fn without_panic<T>(
 ) -> Result<Result<T, NetError>, Payload> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
         Ok(came_to) => Ok(came_to),
-        Err(payload) => payload
-            .downcast::<KeyRefused>()
-            .map(|refused| Err(NetError::KeyRefused(refused))),
+        Err(payload) => payload.downcast::<KeyRefused>().map(|refused| {
+            Err(NetError::KeyRefused {
+                refused,
+                also: Box::default(),
+            })
+        }),
     }
 }
 

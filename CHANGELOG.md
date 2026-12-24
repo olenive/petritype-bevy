@@ -30,6 +30,10 @@ Follows petritype-rs and petritype past 0.5.0 and 0.7.0: protocol version 4, asy
 - **Repeat Fire on a net in process waits for what is in flight in any net inside it**, and fires what its landing enables, where it went idle.
 - **A token travels the arc its event names**, in process, over a connection and in the history, and several back-arcs between one place and one transition are drawn apart.
 - **A remote token's value is read again** whenever a line tells a change it does not hold.
+- **A write refused for several reasons says every one**: a press of a net in process in the Rust runner's words, `place "Shelf" keeps 2, and it would be left with 1 of the 2 present; also, firing 1 of transition "Inspect" reads token 5, until it lands; also, ...`, of one kind the first three and how many more, each net named as the wire names it; a remote net's in its runner's. The code is the first reason's.
+- **A firing between tries that holds a token's net or a subnet is said so**, `carries a net with a firing of Inspect between tries`, `its net held by firing 4 of Move, between tries`, where it was said to be reserved, and a wait whose `holder` is `between_tries` is composed from its fields. A subnet held still names the firing that holds it: `the subnet of Desk is held still: firing 1 of Grab, which has an arc on one of its ports, is reserved`.
+- **A parameter the net does not declare is refused by the runner**, and the status line names it: `closed: load failed: invalid_params: net "yard" has no parameter "spped"`. `RemoteNet` sends the parameters it is given and no other.
+- **A press that sets a parameter to a value no save keeps is answered `invalid_params`** on a net in process, as the Rust runner answers it.
 - The inspector shows a transition's placement function, and in a page a net's row offers Descend and Panel in place of Window.
 
 ## 0.2.0, 2026-12-15
