@@ -5532,6 +5532,7 @@ mod tests {
                     place,
                     name: name(),
                     source: "no".into(),
+                    also: Box::default(),
                 },
                 NetError::ParamNotSerializable {
                     net: name(),
@@ -5579,12 +5580,14 @@ mod tests {
                 NetError::NotSerializable {
                     place,
                     name: name(),
+                    also: Box::default(),
                 },
                 NetError::CannotSerialize {
                     place,
                     name: name(),
                     token,
                     source: serde_json::from_str::<u32>("no").expect_err("not a number"),
+                    also: Box::default(),
                 },
                 NetError::NoTemplate,
                 NetError::InFlight {
