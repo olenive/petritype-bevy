@@ -314,7 +314,8 @@ fn every_route() -> Vec<(&'static str, Value)> {
             "inject",
             json!({"place": "Posts", "token": {
                 "template": "Post", "marking": {"Inbox": []}, "params": {"slots": 3},
-                "built_with": {"slots": 2}, "switched_on": {"Deliver": true}}}),
+                "built_with": {"slots": 2}, "switched_on": {"Deliver": true},
+                "stepping": {}}}),
         ),
         ("switch_on", json!({"transition": "Dispatch Truck"})),
         ("switch_off", json!({"transition": "Forge"})),

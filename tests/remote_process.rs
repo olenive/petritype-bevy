@@ -5333,7 +5333,8 @@ fn shows_what_a_net_was_built_with_and_takes_it_back(runner: &Runner) {
         "params": {"seats": 4, "capacity": 3},
         "built_with": {"seats": 4, "capacity": 4},
         "switched_on": {"Sit": true, "Go To Door": true, "Close Doors": true,
-                        "Clear Announcement": true}}});
+                        "Clear Announcement": true},
+        "stepping": {}}});
     let first = shown(&mut app, &pod);
     for part in ["params", "built_with"] {
         assert_eq!(first["cabin"][part], pod["cabin"][part], "{part}");

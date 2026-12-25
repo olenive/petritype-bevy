@@ -5358,6 +5358,7 @@ mod tests {
             ("CannotLoadSubnet", "internal"),
             ("MalformedSave", "internal"),
             ("NoSuchPlaceName", "unknown_place"),
+            ("NoSteppingRule", "internal"),
             ("IncompleteSave", "internal"),
             ("BuiltOtherwise", "internal"),
             ("SubnetNotSaved", "internal"),
@@ -5560,6 +5561,10 @@ mod tests {
                     also: Box::default(),
                 },
                 NetError::NoSuchPlaceName {
+                    name: name(),
+                    also: Box::default(),
+                },
+                NetError::NoSteppingRule {
                     name: name(),
                     also: Box::default(),
                 },
